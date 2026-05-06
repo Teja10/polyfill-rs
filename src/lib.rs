@@ -181,6 +181,7 @@ pub mod buffer_pool;
 pub mod client;
 pub mod coinbase;
 pub mod connection_manager;
+pub mod ctf;
 pub mod decode;
 pub mod dns_cache;
 pub mod errors;
