@@ -809,13 +809,49 @@ pub struct Token {
     pub winner: bool,
 }
 
-fn required_nullable_string<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)
+// Preserve the JSON number's digits rather than passing market parameters through f64.
+mod market_decimal {
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serialize};
+    use serde_json::value::RawValue;
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Decimal, D::Error> {
+        let raw = Box::<RawValue>::deserialize(input)?;
+        let text = raw.get();
+        let value = if let Some((mantissa, _)) = text.split_once(['e', 'E']) {
+            // from_scientific can round the mantissa before applying the exponent.
+            Decimal::from_str_exact(mantissa).map_err(serde::de::Error::custom)?;
+            Decimal::from_scientific(text)
+        } else {
+            Decimal::from_str_exact(text)
+        }
+        .map_err(serde::de::Error::custom)?;
+        if value < Decimal::ZERO {
+            return Err(serde::de::Error::custom("negative market parameter"));
+        }
+        Ok(value)
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Decimal,
+        output: S,
+    ) -> Result<S::Ok, S::Error> {
+        RawValue::from_string(value.to_string())
+            .map_err(serde::ser::Error::custom)?
+            .serialize(output)
+    }
+}
+
+fn present_schedule<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<ClobFeeDetails>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(input)?;
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom("fd must be a JSON object"));
+    }
+    serde_json::from_str(raw.get())
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 /// V2 CLOB market information from `/clob-markets/{condition_id}`.
@@ -823,32 +859,40 @@ where
 pub struct ClobMarketDetails {
     #[serde(rename = "c")]
     pub condition_id: String,
-    #[serde(rename = "gst", deserialize_with = "required_nullable_string")]
+    #[serde(rename = "v", skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(rename = "gst")]
     pub game_start_time: Option<String>,
     #[serde(rename = "r")]
     pub rewards: ClobRewards,
     #[serde(rename = "t")]
     pub tokens: Vec<ClobToken>,
-    #[serde(rename = "mos", with = "rust_decimal::serde::float")]
+    #[serde(rename = "mos", with = "market_decimal")]
     pub minimum_order_size: Decimal,
-    #[serde(rename = "mts", with = "rust_decimal::serde::float")]
+    #[serde(rename = "mts", with = "market_decimal")]
     pub minimum_tick_size: Decimal,
-    #[serde(rename = "mbf", with = "rust_decimal::serde::float")]
+    #[serde(rename = "mbf", with = "market_decimal")]
     pub maker_base_fee: Decimal,
-    #[serde(rename = "tbf", with = "rust_decimal::serde::float")]
+    #[serde(rename = "tbf", with = "market_decimal")]
     pub taker_base_fee: Decimal,
     #[serde(rename = "rfqe")]
-    pub rfq_enabled: bool,
+    pub rfq_enabled: Option<bool>,
     #[serde(rename = "itode")]
     pub is_taker_order_delay_enabled: bool,
-    #[serde(rename = "nr", default)]
-    pub neg_risk: bool,
+    #[serde(rename = "nr", skip_serializing_if = "Option::is_none")]
+    pub neg_risk: Option<bool>,
     #[serde(rename = "ibce")]
-    pub is_blockaid_check_enabled: bool,
-    #[serde(rename = "fd")]
-    pub fee_details: ClobFeeDetails,
+    pub is_blockaid_check_enabled: Option<bool>,
+    /// Omission means unknown, not fee-free. A present schedule must be complete.
+    #[serde(
+        rename = "fd",
+        default,
+        deserialize_with = "present_schedule",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fee_details: Option<ClobFeeDetails>,
     #[serde(rename = "oas")]
-    pub minimum_order_age_seconds: u64,
+    pub minimum_order_age_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -878,10 +922,11 @@ pub struct ClobRewardRate {
     pub asset_address: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Match-time fee schedule. The rate is a decimal fraction, not basis points.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClobFeeDetails {
-    #[serde(rename = "r")]
-    pub fee_rate: u32,
+    #[serde(rename = "r", with = "market_decimal")]
+    pub fee_rate: Decimal,
     #[serde(rename = "e")]
     pub fee_exponent: u32,
     #[serde(rename = "to")]

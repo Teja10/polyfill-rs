@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
         )));
     }
     println!(
-        "market-info fetch: condition_id={} tokens={} minimum_tick_size={} minimum_order_size={} neg_risk={}",
+        "market-info fetch: condition_id={} tokens={} minimum_tick_size={} minimum_order_size={} neg_risk={:?}",
         market.condition_id,
         market.tokens.len(),
         market.minimum_tick_size,
@@ -110,7 +110,7 @@ async fn main() -> Result<()> {
     );
     let options = OrderOptions {
         tick_size: Some(market.minimum_tick_size),
-        neg_risk: Some(market.neg_risk),
+        neg_risk: market.neg_risk,
         builder,
     };
     let signed_order = client.create_order(&order_args, 0, Some(&options)).await?;

@@ -170,7 +170,7 @@ pub use crate::stream::{
 pub use crate::transport::{RawMessage, WsTransport};
 
 // Re-export fee estimation
-pub use crate::fees::calculate_taker_fee;
+pub use crate::fees::{calculate_fee, FeeRole};
 
 // Re-export utilities
 pub use crate::utils::{crypto, math, rate_limit, retry, time, url};

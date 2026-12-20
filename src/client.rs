@@ -1939,6 +1939,7 @@ mod tests {
     use crate::{ApiCredentials, PolyfillError};
     use mockito::{Matcher, Server};
     use rust_decimal::Decimal;
+    use serde::Deserialize;
     use std::str::FromStr;
     use tokio;
 
@@ -2271,15 +2272,25 @@ mod tests {
         assert_eq!(market.tokens[1].token_id, "0xno");
         assert_eq!(market.tokens[1].outcome, "No");
         assert_eq!(market.minimum_order_size, Decimal::from_str("5.0").unwrap());
-        assert_eq!(market.minimum_tick_size, Decimal::from_str("0.01").unwrap());
-        assert_eq!(market.fee_details.fee_rate, 25);
-        assert_eq!(market.fee_details.fee_exponent, 2);
-        assert!(!market.fee_details.taker_only);
-        assert!(!market.is_taker_order_delay_enabled);
-        assert!(!market.neg_risk);
-        assert!(market.is_blockaid_check_enabled);
-        assert_eq!(market.minimum_order_age_seconds, 0);
-        assert!(market.rfq_enabled);
+        assert_eq!(market.minimum_tick_size, Decimal::new(1, 3));
+        assert_eq!(market.version.as_deref(), Some("v2"));
+        assert!(market.is_taker_order_delay_enabled);
+        assert_eq!(market.neg_risk, None);
+        assert_eq!(market.game_start_time, None);
+        assert_eq!(market.is_blockaid_check_enabled, None);
+        assert_eq!(market.minimum_order_age_seconds, None);
+        assert_eq!(market.rfq_enabled, None);
+        let schedule = market.fee_details.unwrap();
+        assert_eq!(schedule.fee_rate, Decimal::new(5, 2));
+        assert_eq!(schedule.fee_exponent, 1);
+        assert!(schedule.taker_only);
+        for (role, expected) in [
+            (crate::FeeRole::Taker, Decimal::new(125, 2)),
+            (crate::FeeRole::Maker, Decimal::ZERO),
+        ] {
+            let fee = crate::calculate_fee(Decimal::from(100), Decimal::new(5, 1), &schedule, role);
+            assert_eq!(fee.unwrap(), expected);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2302,6 +2313,9 @@ mod tests {
         assert!(result.is_ok());
         let market = result.unwrap();
         assert_eq!(market.condition_id, "0xcondition-free");
+        let encoded = serde_json::to_value(&market).unwrap();
+        assert!(encoded.get("nr").is_none());
+        assert!(encoded.get("v").is_none());
         assert_eq!(market.tokens.len(), 2);
         assert_eq!(market.tokens[0].token_id, "0xfreeyes");
         assert_eq!(market.tokens[0].outcome, "Yes");
@@ -2312,22 +2326,62 @@ mod tests {
             market.minimum_tick_size,
             Decimal::from_str("0.001").unwrap()
         );
-        assert_eq!(market.fee_details.fee_rate, 0);
-        assert_eq!(market.fee_details.fee_exponent, 0);
-        assert!(!market.fee_details.taker_only);
+        let schedule = market.fee_details.unwrap();
+        assert_eq!(schedule.fee_rate, Decimal::ZERO);
+        assert_eq!(schedule.fee_exponent, 0);
+        assert!(!schedule.taker_only);
         assert_eq!(market.game_start_time, None);
-        assert!(!market.neg_risk);
-        assert!(!market.rfq_enabled);
+        assert_eq!(market.neg_risk, None);
+        assert_eq!(market.rfq_enabled, Some(false));
+        assert_eq!(market.is_blockaid_check_enabled, Some(true));
+        assert_eq!(market.minimum_order_age_seconds, Some(0));
     }
 
     #[test]
-    fn test_clob_market_info_missing_required_field_fails() {
+    fn test_clob_market_info_missing_and_malformed_schedules() {
+        let mut body: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/clob_market_info_fee_enabled.json"
+        ))
+        .unwrap();
+        body.as_object_mut().unwrap().remove("fd");
+        let market = ClobMarketDetails::deserialize(&body).unwrap();
+        assert_eq!(market.fee_details, None);
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!([0.05, 1, true]),
+            serde_json::json!({"r": "invalid", "e": 1, "to": true}),
+            serde_json::json!({"r": -0.05, "e": 1, "to": true}),
+            serde_json::json!({"r": 0.05, "e": 1.5, "to": true}),
+            serde_json::json!({"e": 1, "to": true}),
+            serde_json::json!({"r": 0.05, "e": 1}),
+        ] {
+            body["fd"] = invalid;
+            assert!(ClobMarketDetails::deserialize(&body).is_err());
+        }
+    }
+
+    #[test]
+    fn test_clob_market_info_scientific_rate_requires_exact_mantissa() {
+        let fixture = include_str!("../tests/fixtures/clob_market_info_fee_enabled.json");
+        let body = fixture.replace("0.05", "5e-2");
+        let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
+        assert_eq!(market.fee_details.unwrap().fee_rate, Decimal::new(5, 2));
+
+        let body = fixture.replace("0.05", "0.00000000000000000000000000001e27");
+        assert!(serde_json::from_str::<ClobMarketDetails>(&body).is_err());
+    }
+
+    #[test]
+    fn test_clob_market_info_exact_decimal_rate() {
         let body = include_str!("../tests/fixtures/clob_market_info_fee_enabled.json")
-            .replace(r#"  "gst": "2026-04-27T12:00:00Z","#, "");
-
-        let result = serde_json::from_str::<ClobMarketDetails>(&body);
-
-        assert!(result.is_err());
+            .replace("0.05", "0.05000000000000000001");
+        let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
+        let encoded = serde_json::to_string(&market).unwrap();
+        let decoded: ClobMarketDetails = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.fee_details.unwrap().fee_rate,
+            Decimal::from_str("0.05000000000000000001").unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -10,7 +10,7 @@
 //! - POLYMARKET_SECRET: API secret (optional, will be derived if not set)
 //! - POLYMARKET_PASSPHRASE: API passphrase (optional, will be derived if not set)
 
-use polyfill_rs::{calculate_taker_fee, ClobClient, OrderArgs, OrderType, Result, Side};
+use polyfill_rs::{calculate_fee, ClobClient, FeeRole, OrderArgs, OrderType, Result, Side};
 use rust_decimal_macros::dec;
 use tracing::{error, info, warn};
 
@@ -79,6 +79,10 @@ async fn estimate_fees_from_market_info(client: &ClobClient) -> Result<()> {
         }
 
         let market_info = client.get_clob_market_info(&market.condition_id).await?;
+        let Some(schedule) = market_info.fee_details else {
+            warn!("Skipping market without a fee schedule");
+            continue;
+        };
 
         for token in &market.tokens {
             if token.token_id.is_empty() {
@@ -90,10 +94,10 @@ async fn estimate_fees_from_market_info(client: &ClobClient) -> Result<()> {
                 continue;
             }
 
-            let estimated_fee = calculate_taker_fee(dec!(100), price, &market_info.fee_details);
+            let estimated_fee = calculate_fee(dec!(100), price, &schedule, FeeRole::Taker)?;
             estimated_count += 1;
             info!(
-                "  {} ({}): price={:.4}, fee={} for $100 quote",
+                "  {} ({}): price={:.4}, fee={} for 100 shares",
                 token.outcome,
                 &token.token_id[..20],
                 price,
@@ -215,6 +219,9 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
         })
         .ok_or_else(|| polyfill_rs::PolyfillError::validation("Greenland market not found"))?;
     let market_info = client.get_clob_market_info(&market.condition_id).await?;
+    let schedule = market_info
+        .fee_details
+        .ok_or_else(|| polyfill_rs::PolyfillError::validation("Market fee schedule unavailable"))?;
 
     // Minimum order size is 5 shares on Polymarket
     let min_size = dec!(5);
@@ -265,11 +272,7 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
     info!("\n  [Test 2] Taker Order");
 
     let taker_price = best_ask.price;
-    let estimated_fee = calculate_taker_fee(
-        min_size * taker_price,
-        taker_price,
-        &market_info.fee_details,
-    );
+    let estimated_fee = calculate_fee(min_size, taker_price, &schedule, FeeRole::Taker)?;
     info!(
         "    Price: {}, estimated fee for order: {}",
         taker_price, estimated_fee
