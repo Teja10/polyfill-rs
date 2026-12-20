@@ -1,7 +1,7 @@
 use alloy_primitives::B256;
 use polyfill_rs::errors::OrderErrorKind;
 use polyfill_rs::types::{ApiCredentials, OrderOptions, PostOrder};
-use polyfill_rs::{ClobClient, OrderArgs, OrderType, PolyfillError, Result, Side};
+use polyfill_rs::{CancelScope, ClobClient, OrderArgs, OrderType, PolyfillError, Result, Side};
 use serde_json::Value;
 use std::env;
 use std::str::FromStr;
@@ -136,7 +136,7 @@ async fn main() -> Result<()> {
     match client.get_order(order_id).await {
         Ok(order) => println!("query response: {:?}", order),
         Err(error) => {
-            if let Err(cancel_error) = client.cancel(order_id).await {
+            if let Err(cancel_error) = cancel_confirmed(&client, order_id).await {
                 return Err(PolyfillError::order(
                     format!(
                         "query failed after post: {}; cleanup cancel failed: {}",
@@ -149,8 +149,17 @@ async fn main() -> Result<()> {
         },
     }
 
-    let cancel_response = client.cancel(order_id).await?;
-    println!("cancel response: {}", cancel_response);
+    cancel_confirmed(&client, order_id).await
+}
+
+async fn cancel_confirmed(client: &ClobClient, order_id: &str) -> Result<()> {
+    let response = client.cancel(CancelScope::Order(order_id)).await?;
+    if !response.is_canceled(order_id) {
+        return Err(PolyfillError::order(
+            format!("Cancellation not confirmed: {response:?}"),
+            OrderErrorKind::CancellationFailed,
+        ));
+    }
 
     Ok(())
 }

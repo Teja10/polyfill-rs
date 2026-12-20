@@ -9,6 +9,7 @@ use crate::http_config::{
     create_colocated_client, create_internet_client, create_optimized_client, prewarm_connections,
     prewarm_order_endpoint,
 };
+use crate::types::{CancelResponse, CancelScope};
 use crate::types::{
     OrderOptions, PostOrder, PostOrderArgs, SignedOrderRequest, SignedOrderWithHash, WssAuth,
 };
@@ -21,7 +22,45 @@ use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+
+const BATCH_LIMIT: usize = 500;
+
+#[derive(Deserialize)]
+struct Page<T> {
+    data: Vec<T>,
+    next_cursor: String,
+}
+
+#[derive(serde::Serialize)]
+struct TokenRequest<'a> {
+    token_id: &'a str,
+}
+
+async fn send(request: RequestBuilder) -> Result<reqwest::Response> {
+    let response = request.send().await?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    // Keep the HTTP status and server hint even if the error body is truncated.
+    let message = response
+        .text()
+        .await
+        .unwrap_or_else(|error| error.to_string());
+    Err(PolyfillError::Api {
+        status: status.as_u16(),
+        message,
+        error_code: None,
+        retry_after,
+    })
+}
 
 // Re-export types for compatibility
 pub use crate::types::{ApiCredentials as ApiCreds, OrderType, Side};
@@ -445,18 +484,7 @@ impl ClobClient {
 
     /// Get server time
     pub async fn get_server_time(&self) -> Result<u64> {
-        let response = self
-            .http_client
-            .get(format!("{}/time", self.base_url))
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get server time",
-            ));
-        }
+        let response = send(self.http_client.get(format!("{}/time", self.base_url))).await?;
 
         let time_text = response.text().await?;
         let timestamp = time_text
@@ -469,19 +497,12 @@ impl ClobClient {
 
     /// Get order book for a token
     pub async fn get_order_book(&self, token_id: &str) -> Result<OrderBookSummary> {
-        let response = self
-            .http_client
-            .get(format!("{}/book", self.base_url))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get order book",
-            ));
-        }
+        let response = send(
+            self.http_client
+                .get(format!("{}/book", self.base_url))
+                .query(&[("token_id", token_id)]),
+        )
+        .await?;
 
         let order_book: OrderBookSummary = response.json().await?;
         Ok(order_book)
@@ -489,19 +510,12 @@ impl ClobClient {
 
     /// Get midpoint for a token
     pub async fn get_midpoint(&self, token_id: &str) -> Result<MidpointResponse> {
-        let response = self
-            .http_client
-            .get(format!("{}/midpoint", self.base_url))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get midpoint",
-            ));
-        }
+        let response = send(
+            self.http_client
+                .get(format!("{}/midpoint", self.base_url))
+                .query(&[("token_id", token_id)]),
+        )
+        .await?;
 
         let midpoint: MidpointResponse = response.json().await?;
         Ok(midpoint)
@@ -509,73 +523,30 @@ impl ClobClient {
 
     /// Get spread for a token
     pub async fn get_spread(&self, token_id: &str) -> Result<SpreadResponse> {
-        let response = self
-            .http_client
-            .get(format!("{}/spread", self.base_url))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get spread",
-            ));
-        }
+        let response = send(
+            self.http_client
+                .get(format!("{}/spread", self.base_url))
+                .query(&[("token_id", token_id)]),
+        )
+        .await?;
 
         let spread: SpreadResponse = response.json().await?;
         Ok(spread)
     }
 
-    /// Get spreads for multiple tokens (batch)
-    pub async fn get_spreads(
-        &self,
-        token_ids: &[String],
-    ) -> Result<std::collections::HashMap<String, Decimal>> {
-        let request_data: Vec<std::collections::HashMap<&str, String>> = token_ids
-            .iter()
-            .map(|id| {
-                let mut map = std::collections::HashMap::new();
-                map.insert("token_id", id.clone());
-                map
-            })
-            .collect();
-
-        let response = self
-            .http_client
-            .post(format!("{}/spreads", self.base_url))
-            .json(&request_data)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get batch spreads",
-            ));
-        }
-
-        response
-            .json::<std::collections::HashMap<String, Decimal>>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
+    /// Return available spreads by token ID. A failed batch returns an error.
+    pub async fn get_spreads(&self, token_ids: &[String]) -> Result<HashMap<String, Decimal>> {
+        self.token_values("/spreads", token_ids).await
     }
 
-    /// Get price for a token and side
+    /// Get the best bid (BUY) or ask (SELL) for a token.
     pub async fn get_price(&self, token_id: &str, side: Side) -> Result<PriceResponse> {
-        let response = self
-            .http_client
-            .get(format!("{}/price", self.base_url))
-            .query(&[("token_id", token_id), ("side", side.as_str())])
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get price",
-            ));
-        }
+        let response = send(
+            self.http_client
+                .get(format!("{}/price", self.base_url))
+                .query(&[("token_id", token_id), ("side", side.as_str())]),
+        )
+        .await?;
 
         let price: PriceResponse = response.json().await?;
         Ok(price)
@@ -583,19 +554,12 @@ impl ClobClient {
 
     /// Get tick size for a token
     pub async fn get_tick_size(&self, token_id: &str) -> Result<Decimal> {
-        let response = self
-            .http_client
-            .get(format!("{}/tick-size", self.base_url))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get tick size",
-            ));
-        }
+        let response = send(
+            self.http_client
+                .get(format!("{}/tick-size", self.base_url))
+                .query(&[("token_id", token_id)]),
+        )
+        .await?;
 
         let tick_size_response: Value = response.json().await?;
         let tick_size = tick_size_response["minimum_tick_size"]
@@ -616,20 +580,11 @@ impl ClobClient {
         &self,
         condition_id: &str,
     ) -> Result<crate::types::ClobMarketDetails> {
-        let response = self
-            .http_client
-            .get(format!("{}/clob-markets/{}", self.base_url, condition_id))
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let error_body = response.text().await?;
-            return Err(PolyfillError::api(
-                status,
-                format!("Failed to get CLOB market info: {}", error_body),
-            ));
-        }
+        let response = send(
+            self.http_client
+                .get(format!("{}/clob-markets/{}", self.base_url, condition_id)),
+        )
+        .await?;
 
         Ok(response.json().await?)
     }
@@ -645,13 +600,7 @@ impl ClobClient {
         let req =
             self.create_request_with_headers(Method::POST, "/auth/api-key", headers.into_iter());
 
-        let response = req.send().await?;
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to create API key",
-            ));
-        }
+        let response = send(req).await?;
 
         Ok(response.json::<ApiCreds>().await?)
     }
@@ -670,13 +619,7 @@ impl ClobClient {
             headers.into_iter(),
         );
 
-        let response = req.send().await?;
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to derive API key",
-            ));
-        }
+        let response = send(req).await?;
 
         Ok(response.json::<ApiCreds>().await?)
     }
@@ -685,7 +628,8 @@ impl ClobClient {
     pub async fn create_or_derive_api_key(&self, nonce: Option<U256>) -> Result<ApiCreds> {
         match self.create_api_key(nonce).await {
             Ok(creds) => Ok(creds),
-            Err(_) => self.derive_api_key(nonce).await,
+            Err(PolyfillError::Api { status: 400, .. }) => self.derive_api_key(nonce).await,
+            Err(error) => Err(error),
         }
     }
 
@@ -702,21 +646,8 @@ impl ClobClient {
 
         let method = Method::GET;
         let endpoint = "/auth/api-keys";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response =
+            send(self.signed_request((signer, api_creds), method, endpoint, None)?).await?;
 
         let api_keys_response: crate::types::ApiKeysResponse = response
             .json()
@@ -739,26 +670,30 @@ impl ClobClient {
 
         let method = Method::DELETE;
         let endpoint = "/auth/api-key";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response =
+            send(self.signed_request((signer, api_creds), method, endpoint, None)?).await?;
 
         response
             .text()
             .await
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
+    }
+
+    fn signed_request(
+        &self,
+        (signer, creds): (&PrivateKeySigner, &ApiCreds),
+        method: Method,
+        endpoint: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<RequestBuilder> {
+        let headers = create_l2_headers(signer, creds, method.as_str(), endpoint, body.as_deref())?;
+        let req = self.create_request_with_headers(method, endpoint, headers.into_iter());
+        Ok(match body {
+            Some(bytes) => req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(bytes),
+            None => req,
+        })
     }
 
     /// Helper to create request with headers
@@ -776,19 +711,12 @@ impl ClobClient {
 
     /// Get neg risk for a token
     pub async fn get_neg_risk(&self, token_id: &str) -> Result<bool> {
-        let response = self
-            .http_client
-            .get(format!("{}/neg-risk", self.base_url))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get neg risk",
-            ));
-        }
+        let response = send(
+            self.http_client
+                .get(format!("{}/neg-risk", self.base_url))
+                .query(&[("token_id", token_id)]),
+        )
+        .await?;
 
         let neg_risk_response: Value = response.json().await?;
         let neg_risk = neg_risk_response["neg_risk"]
@@ -812,17 +740,11 @@ impl ClobClient {
         let tick_size = match tick_size {
             Some(t) => t,
             None => {
-                let response = self
-                    .http_client
-                    .get(format!("{}/markets-by-token/{}", self.base_url, token_id))
-                    .send()
-                    .await?;
-                if !response.status().is_success() {
-                    return Err(PolyfillError::api(
-                        response.status().as_u16(),
-                        "Failed to get market by token",
-                    ));
-                }
+                let response = send(
+                    self.http_client
+                        .get(format!("{}/markets-by-token/{}", self.base_url, token_id)),
+                )
+                .await?;
 
                 let token_market: MarketByTokenResponse = response.json().await?;
                 self.get_clob_market_info(&token_market.condition_id)
@@ -975,22 +897,14 @@ impl ClobClient {
         let body =
             PostOrder::with_post_only(order, api_creds.api_key.clone(), order_type, post_only);
 
-        let headers = create_l2_headers(signer, api_creds, "POST", "/order", Some(&body))?;
+        let body = serde_json::to_vec(&body)?;
         let req = self
-            .create_request_with_headers(Method::POST, "/order", headers.into_iter())
+            .signed_request((signer, api_creds), Method::POST, "/order", Some(body))?
             .header("Accept", "application/json")
             .header("Origin", "https://polymarket.com")
             .header("Referer", "https://polymarket.com/");
 
-        let response = req.json(&body).send().await?;
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let error_body = response.text().await?;
-            return Err(PolyfillError::api(
-                status,
-                format!("Failed to post order: {}", error_body),
-            ));
-        }
+        let response = send(req).await?;
 
         Ok(response.json::<Value>().await?)
     }
@@ -1025,22 +939,14 @@ impl ClobClient {
             })
             .collect();
 
-        let headers = create_l2_headers(signer, api_creds, "POST", "/orders", Some(&body))?;
+        let body = serde_json::to_vec(&body)?;
         let req = self
-            .create_request_with_headers(Method::POST, "/orders", headers.into_iter())
+            .signed_request((signer, api_creds), Method::POST, "/orders", Some(body))?
             .header("Accept", "application/json")
             .header("Origin", "https://polymarket.com")
             .header("Referer", "https://polymarket.com/");
 
-        let response = req.json(&body).send().await?;
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let error_body = response.text().await.unwrap_or_default();
-            return Err(PolyfillError::api(
-                status,
-                format!("Failed to post orders: {}", error_body),
-            ));
-        }
+        let response = send(req).await?;
 
         Ok(response.json::<Value>().await?)
     }
@@ -1051,84 +957,79 @@ impl ClobClient {
         self.post_order(order.order, OrderType::GTC).await
     }
 
-    /// Cancel an order
-    pub async fn cancel(&self, order_id: &str) -> Result<Value> {
+    /// Cancel exactly one scope, returning confirmed IDs and per-ID failure reasons.
+    /// Returns an error for empty selectors, authentication, HTTP or decoding failures.
+    pub async fn cancel(&self, scope: CancelScope<'_>) -> Result<CancelResponse> {
+        let (endpoint, body) = match scope {
+            CancelScope::All => ("/cancel-all", None),
+            CancelScope::Orders(ids)
+                if !ids.is_empty() && ids.iter().all(|id| !id.trim().is_empty()) =>
+            {
+                ("/orders", Some(serde_json::to_vec(ids)?))
+            },
+            CancelScope::Order(id) if !id.trim().is_empty() => (
+                "/order",
+                Some(serde_json::to_vec(&serde_json::json!({"orderID":id}))?),
+            ),
+            CancelScope::Market(id) if !id.trim().is_empty() => (
+                "/cancel-market-orders",
+                Some(serde_json::to_vec(&serde_json::json!({"market":id}))?),
+            ),
+            CancelScope::Asset(id) if !id.trim().is_empty() => (
+                "/cancel-market-orders",
+                Some(serde_json::to_vec(&serde_json::json!({"asset_id":id}))?),
+            ),
+            _ => return Err(PolyfillError::validation("Empty cancellation selector")),
+        };
         let signer = self
             .signer
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
+        let creds = self
             .api_creds
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-
-        let body = std::collections::HashMap::from([("orderID", order_id)]);
-
-        let headers = create_l2_headers(signer, api_creds, "DELETE", "/order", Some(&body))?;
-        let req = self.create_request_with_headers(Method::DELETE, "/order", headers.into_iter());
-
-        let response = req.json(&body).send().await?;
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let error_body = response.text().await?;
-            return Err(PolyfillError::api(
-                status,
-                format!("Failed to cancel order: {}", error_body),
-            ));
-        }
-
-        Ok(response.json::<Value>().await?)
+        let req = self.signed_request((signer, creds), Method::DELETE, endpoint, body)?;
+        Ok(send(req).await?.json().await?)
     }
 
-    /// Cancel multiple orders
-    pub async fn cancel_orders(&self, order_ids: &[String]) -> Result<Value> {
+    async fn pages<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        filters: impl serde::Serialize,
+        start: Option<&str>,
+    ) -> Result<Vec<T>> {
         let signer = self
             .signer
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
+        let creds = self
             .api_creds
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-
-        let headers = create_l2_headers(signer, api_creds, "DELETE", "/orders", Some(order_ids))?;
-        let req = self.create_request_with_headers(Method::DELETE, "/orders", headers.into_iter());
-
-        let response = req.json(order_ids).send().await?;
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to cancel orders",
-            ));
+        let mut cursor = start.unwrap_or("MA==").to_owned();
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        while cursor != "LTE=" {
+            let req = self
+                .signed_request((signer, creds), Method::GET, endpoint, None)?
+                .query(&filters)
+                .query(&[("next_cursor", &cursor)]);
+            if cursor.trim().is_empty() || !seen.insert(cursor) {
+                return Err(PolyfillError::parse(
+                    "Empty or repeated pagination cursor",
+                    None,
+                ));
+            }
+            let page: Page<T> = send(req).await?.json().await?;
+            if rows.is_empty() {
+                rows = page.data;
+            } else {
+                rows.extend(page.data);
+            }
+            cursor = page.next_cursor;
         }
-
-        Ok(response.json::<Value>().await?)
-    }
-
-    /// Cancel all orders
-    pub async fn cancel_all(&self) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-
-        let headers = create_l2_headers::<Value>(signer, api_creds, "DELETE", "/cancel-all", None)?;
-        let req =
-            self.create_request_with_headers(Method::DELETE, "/cancel-all", headers.into_iter());
-
-        let response = req.send().await?;
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to cancel all orders",
-            ));
-        }
-
-        Ok(response.json::<Value>().await?)
+        Ok(rows)
     }
 
     /// Get open orders with optional filtering
@@ -1144,72 +1045,12 @@ impl ClobClient {
         params: Option<&crate::types::OpenOrderParams>,
         next_cursor: Option<&str>,
     ) -> Result<Vec<crate::types::OpenOrder>> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-
-        let method = Method::GET;
-        let endpoint = "/data/orders";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let query_params = match params {
-            None => Vec::new(),
-            Some(p) => p.to_query_params(),
-        };
-
-        let mut next_cursor = next_cursor.unwrap_or("MA==").to_string(); // INITIAL_CURSOR
-        let mut output = Vec::new();
-
-        while next_cursor != "LTE=" {
-            // END_CURSOR
-            let req = self
-                .http_client
-                .request(method.clone(), format!("{}{}", self.base_url, endpoint))
-                .query(&query_params)
-                .query(&[("next_cursor", &next_cursor)]);
-
-            let r = headers
-                .clone()
-                .into_iter()
-                .fold(req, |r, (k, v)| r.header(HeaderName::from_static(k), v));
-
-            let resp = r
-                .send()
-                .await
-                .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?
-                .json::<Value>()
-                .await
-                .map_err(|e| {
-                    PolyfillError::parse(format!("Failed to parse response: {}", e), None)
-                })?;
-
-            let new_cursor = resp["next_cursor"]
-                .as_str()
-                .ok_or_else(|| {
-                    PolyfillError::parse("Failed to parse next cursor".to_string(), None)
-                })?
-                .to_owned();
-
-            next_cursor = new_cursor;
-
-            let results = resp["data"].clone();
-            let orders =
-                serde_json::from_value::<Vec<crate::types::OpenOrder>>(results).map_err(|e| {
-                    PolyfillError::parse(
-                        format!("Failed to parse data from order response: {}", e),
-                        None,
-                    )
-                })?;
-            output.extend(orders);
-        }
-
-        Ok(output)
+        self.pages(
+            "/data/orders",
+            params.map(|p| p.to_query_params()).unwrap_or_default(),
+            next_cursor,
+        )
+        .await
     }
 
     /// Get trade history with optional filtering
@@ -1227,65 +1068,14 @@ impl ClobClient {
         trade_params: Option<&crate::types::TradeParams>,
         next_cursor: Option<&str>,
     ) -> Result<Vec<Value>> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-
-        let method = Method::GET;
-        let endpoint = "/data/trades";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let query_params = match trade_params {
-            None => Vec::new(),
-            Some(p) => p.to_query_params(),
-        };
-
-        let mut next_cursor = next_cursor.unwrap_or("MA==").to_string(); // INITIAL_CURSOR
-        let mut output = Vec::new();
-
-        while next_cursor != "LTE=" {
-            // END_CURSOR
-            let req = self
-                .http_client
-                .request(method.clone(), format!("{}{}", self.base_url, endpoint))
-                .query(&query_params)
-                .query(&[("next_cursor", &next_cursor)]);
-
-            let r = headers
-                .clone()
-                .into_iter()
-                .fold(req, |r, (k, v)| r.header(HeaderName::from_static(k), v));
-
-            let resp = r
-                .send()
-                .await
-                .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?
-                .json::<Value>()
-                .await
-                .map_err(|e| {
-                    PolyfillError::parse(format!("Failed to parse response: {}", e), None)
-                })?;
-
-            let new_cursor = resp["next_cursor"]
-                .as_str()
-                .ok_or_else(|| {
-                    PolyfillError::parse("Failed to parse next cursor".to_string(), None)
-                })?
-                .to_owned();
-
-            next_cursor = new_cursor;
-
-            let results = resp["data"].clone();
-            output.push(results);
-        }
-
-        Ok(output)
+        self.pages(
+            "/data/trades",
+            trade_params
+                .map(|p| p.to_query_params())
+                .unwrap_or_default(),
+            next_cursor,
+        )
+        .await
     }
 
     /// Get balance and allowance information for all assets
@@ -1322,22 +1112,11 @@ impl ClobClient {
 
         let method = Method::GET;
         let endpoint = "/balance-allowance";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .query(&query_params)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.signed_request((signer, api_creds), method, endpoint, None)?
+                .query(&query_params),
+        )
+        .await?;
 
         response
             .json::<Value>()
@@ -1365,30 +1144,19 @@ impl ClobClient {
 
         let method = Method::GET;
         let endpoint = "/notifications";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .query(&[(
-                "signature_type",
-                &self
-                    .order_builder
-                    .as_ref()
-                    .expect("OrderBuilder not set")
-                    .get_sig_type()
-                    .to_string(),
-            )])
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.signed_request((signer, api_creds), method, endpoint, None)?
+                .query(&[(
+                    "signature_type",
+                    &self
+                        .order_builder
+                        .as_ref()
+                        .expect("OrderBuilder not set")
+                        .get_sig_type()
+                        .to_string(),
+                )]),
+        )
+        .await?;
 
         response
             .json::<Value>()
@@ -1396,107 +1164,93 @@ impl ClobClient {
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
     }
 
-    /// Get midpoints for multiple tokens in a single request
-    ///
-    /// This is much more efficient than calling get_midpoint() multiple times.
-    /// Instead of N round trips, you make just 1 request and get all the midpoints back.
-    ///
-    /// Midpoints are returned as a HashMap where the key is the token_id and the value
-    /// is the midpoint price (or None if there's no valid midpoint).
-    pub async fn get_midpoints(
+    async fn token_batch<T: serde::de::DeserializeOwned>(
         &self,
-        token_ids: &[String],
-    ) -> Result<std::collections::HashMap<String, Decimal>> {
-        let request_data: Vec<std::collections::HashMap<&str, String>> = token_ids
+        endpoint: &str,
+        ids: &[String],
+    ) -> Result<T> {
+        let body: Vec<_> = ids
             .iter()
-            .map(|id| {
-                let mut map = std::collections::HashMap::new();
-                map.insert("token_id", id.clone());
-                map
-            })
+            .map(|token_id| TokenRequest { token_id })
             .collect();
-
-        let response = self
+        let req = self
             .http_client
-            .post(format!("{}/midpoints", self.base_url))
-            .json(&request_data)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get batch midpoints",
-            ));
-        }
-
-        let midpoints: std::collections::HashMap<String, Decimal> = response.json().await?;
-        Ok(midpoints)
+            .post(format!("{}{endpoint}", self.base_url))
+            .json(&body);
+        Ok(send(req).await?.json().await?)
     }
 
-    /// Get bid/ask/mid prices for multiple tokens in a single request
-    ///
-    /// This gives you the full price picture for multiple tokens at once.
-    /// Much more efficient than individual calls, especially when you're tracking
-    /// a portfolio or comparing multiple markets.
-    ///
-    /// Returns bid (best buy price), ask (best sell price), and mid (average) for each token.
+    async fn token_values(
+        &self,
+        endpoint: &str,
+        ids: &[String],
+    ) -> Result<HashMap<String, Decimal>> {
+        let mut values = HashMap::new();
+        for chunk in ids.chunks(BATCH_LIMIT) {
+            let batch: HashMap<String, Option<Decimal>> = self.token_batch(endpoint, chunk).await?;
+            values.extend(
+                batch
+                    .into_iter()
+                    .filter_map(|(id, value)| value.map(|v| (id, v))),
+            );
+        }
+        Ok(values)
+    }
+
+    /// Return available midpoints by token ID. A failed batch returns an error.
+    pub async fn get_midpoints(&self, token_ids: &[String]) -> Result<HashMap<String, Decimal>> {
+        self.token_values("/midpoints", token_ids).await
+    }
+
+    /// Return available prices by token and side (BUY = best bid, SELL = best ask).
+    /// Missing or null quotes are absent, not zero. A failed batch returns an error.
     pub async fn get_prices(
         &self,
         book_params: &[crate::types::BookParams],
-    ) -> Result<std::collections::HashMap<String, std::collections::HashMap<Side, Decimal>>> {
-        let request_data: Vec<std::collections::HashMap<&str, String>> = book_params
-            .iter()
-            .map(|params| {
-                let mut map = std::collections::HashMap::new();
-                map.insert("token_id", params.token_id.clone());
-                map.insert("side", params.side.as_str().to_string());
-                map
-            })
-            .collect();
-
-        let response = self
-            .http_client
-            .post(format!("{}/prices", self.base_url))
-            .json(&request_data)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to get batch prices",
-            ));
+    ) -> Result<HashMap<String, HashMap<Side, Decimal>>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "UPPERCASE", deny_unknown_fields)]
+        struct Quotes {
+            buy: Option<Decimal>,
+            sell: Option<Decimal>,
         }
 
-        let prices: std::collections::HashMap<String, std::collections::HashMap<Side, Decimal>> =
-            response.json().await?;
+        let mut prices: HashMap<String, HashMap<Side, Decimal>> = HashMap::new();
+        for chunk in book_params.chunks(BATCH_LIMIT) {
+            let req = self
+                .http_client
+                .post(format!("{}/prices", self.base_url))
+                .json(chunk);
+            let batch: HashMap<String, Quotes> = send(req).await?.json().await?;
+            prices.reserve(batch.len());
+            for (id, quotes) in batch {
+                if quotes.buy.is_none() && quotes.sell.is_none() {
+                    continue;
+                }
+                let sides = prices.entry(id).or_default();
+                if let Some(bid) = quotes.buy {
+                    sides.insert(Side::BUY, bid);
+                }
+                if let Some(ask) = quotes.sell {
+                    sides.insert(Side::SELL, ask);
+                }
+            }
+        }
         Ok(prices)
     }
 
-    /// Get order book for multiple tokens (batch) - reference implementation compatible
-    pub async fn get_order_books(&self, token_ids: &[String]) -> Result<Vec<OrderBookSummary>> {
-        let request_data: Vec<std::collections::HashMap<&str, String>> = token_ids
-            .iter()
-            .map(|id| {
-                let mut map = std::collections::HashMap::new();
-                map.insert("token_id", id.clone());
-                map
-            })
-            .collect();
-
-        let response = self
-            .http_client
-            .post(format!("{}/books", self.base_url))
-            .json(&request_data)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-
-        response
-            .json::<Vec<OrderBookSummary>>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
+    /// Return available books keyed by asset ID, omitting missing tokens.
+    /// A failed batch returns an error rather than an incomplete snapshot.
+    pub async fn get_order_books(
+        &self,
+        token_ids: &[String],
+    ) -> Result<HashMap<String, OrderBookSummary>> {
+        let mut books = HashMap::new();
+        for chunk in token_ids.chunks(BATCH_LIMIT) {
+            let batch: Vec<OrderBookSummary> = self.token_batch("/books", chunk).await?;
+            books.extend(batch.into_iter().map(|book| (book.asset_id.clone(), book)));
+        }
+        Ok(books)
     }
 
     /// Get single order by ID
@@ -1512,30 +1266,8 @@ impl ClobClient {
 
         let method = Method::GET;
         let endpoint = &format!("/data/order/{}", order_id);
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let error_body = response.text().await?;
-            return Err(PolyfillError::api(
-                status,
-                format!("Failed to get order: {}", error_body),
-            ));
-        }
+        let response =
+            send(self.signed_request((signer, api_creds), method, endpoint, None)?).await?;
 
         response
             .json::<crate::types::OpenOrder>()
@@ -1545,13 +1277,12 @@ impl ClobClient {
 
     /// Get last trade price for a token
     pub async fn get_last_trade_price(&self, token_id: &str) -> Result<Value> {
-        let response = self
-            .http_client
-            .get(format!("{}/last-trade-price", self.base_url))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.http_client
+                .get(format!("{}/last-trade-price", self.base_url))
+                .query(&[("token_id", token_id)]),
+        )
+        .await?;
 
         response
             .json::<Value>()
@@ -1559,73 +1290,22 @@ impl ClobClient {
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
     }
 
-    /// Get last trade prices for multiple tokens
-    pub async fn get_last_trade_prices(&self, token_ids: &[String]) -> Result<Value> {
-        let request_data: Vec<std::collections::HashMap<&str, String>> = token_ids
-            .iter()
-            .map(|id| {
-                let mut map = std::collections::HashMap::new();
-                map.insert("token_id", id.clone());
-                map
-            })
-            .collect();
-
-        let response = self
-            .http_client
-            .post(format!("{}/last-trades-prices", self.base_url))
-            .json(&request_data)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-
-        response
-            .json::<Value>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
-    }
-
-    /// Cancel market orders with optional filters
-    pub async fn cancel_market_orders(
+    /// Return available last trades by token ID. Missing IDs in returned rows are errors.
+    pub async fn get_last_trade_prices(
         &self,
-        market: Option<&str>,
-        asset_id: Option<&str>,
-    ) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
-
-        let method = Method::DELETE;
-        let endpoint = "/cancel-market-orders";
-        let body = std::collections::HashMap::from([
-            ("market", market.unwrap_or("")),
-            ("asset_id", asset_id.unwrap_or("")),
-        ]);
-
-        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, Some(&body))?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-
-        response
-            .json::<Value>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
+        token_ids: &[String],
+    ) -> Result<HashMap<String, Value>> {
+        let mut prices = HashMap::new();
+        for chunk in token_ids.chunks(BATCH_LIMIT) {
+            let batch: Vec<Value> = self.token_batch("/last-trades-prices", chunk).await?;
+            for trade in batch {
+                let id = trade["token_id"]
+                    .as_str()
+                    .ok_or_else(|| PolyfillError::parse("Missing last trade token_id", None))?;
+                prices.insert(id.to_owned(), trade);
+            }
+        }
+        Ok(prices)
     }
 
     /// Drop (delete) notifications by IDs
@@ -1641,22 +1321,11 @@ impl ClobClient {
 
         let method = Method::DELETE;
         let endpoint = "/notifications";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .query(&[("ids", ids.join(","))])
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.signed_request((signer, api_creds), method, endpoint, None)?
+                .query(&[("ids", ids.join(","))]),
+        )
+        .await?;
 
         response
             .json::<Value>()
@@ -1692,22 +1361,11 @@ impl ClobClient {
 
         let method = Method::GET;
         let endpoint = "/balance-allowance/update";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .query(&query_params)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.signed_request((signer, api_creds), method, endpoint, None)?
+                .query(&query_params),
+        )
+        .await?;
 
         response
             .json::<Value>()
@@ -1728,22 +1386,11 @@ impl ClobClient {
 
         let method = Method::GET;
         let endpoint = "/order-scoring";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .query(&[("order_id", order_id)])
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.signed_request((signer, api_creds), method, endpoint, None)?
+                .query(&[("order_id", order_id)]),
+        )
+        .await?;
 
         let result: Value = response
             .json()
@@ -1769,27 +1416,9 @@ impl ClobClient {
 
         let method = Method::POST;
         let endpoint = "/orders-scoring";
-        let headers = create_l2_headers(
-            signer,
-            api_creds,
-            method.as_str(),
-            endpoint,
-            Some(order_ids),
-        )?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .json(order_ids)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let body = serde_json::to_vec(order_ids)?;
+        let response =
+            send(self.signed_request((signer, api_creds), method, endpoint, Some(body))?).await?;
 
         response
             .json::<std::collections::HashMap<String, bool>>()
@@ -1804,13 +1433,12 @@ impl ClobClient {
     ) -> Result<crate::types::MarketsResponse> {
         let next_cursor = next_cursor.unwrap_or("MA=="); // INITIAL_CURSOR
 
-        let response = self
-            .http_client
-            .get(format!("{}/sampling-markets", self.base_url))
-            .query(&[("next_cursor", next_cursor)])
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.http_client
+                .get(format!("{}/sampling-markets", self.base_url))
+                .query(&[("next_cursor", next_cursor)]),
+        )
+        .await?;
 
         response
             .json::<crate::types::MarketsResponse>()
@@ -1825,13 +1453,12 @@ impl ClobClient {
     ) -> Result<crate::types::SimplifiedMarketsResponse> {
         let next_cursor = next_cursor.unwrap_or("MA=="); // INITIAL_CURSOR
 
-        let response = self
-            .http_client
-            .get(format!("{}/sampling-simplified-markets", self.base_url))
-            .query(&[("next_cursor", next_cursor)])
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.http_client
+                .get(format!("{}/sampling-simplified-markets", self.base_url))
+                .query(&[("next_cursor", next_cursor)]),
+        )
+        .await?;
 
         response
             .json::<crate::types::SimplifiedMarketsResponse>()
@@ -1846,13 +1473,12 @@ impl ClobClient {
     ) -> Result<crate::types::MarketsResponse> {
         let next_cursor = next_cursor.unwrap_or("MA=="); // INITIAL_CURSOR
 
-        let response = self
-            .http_client
-            .get(format!("{}/markets", self.base_url))
-            .query(&[("next_cursor", next_cursor)])
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.http_client
+                .get(format!("{}/markets", self.base_url))
+                .query(&[("next_cursor", next_cursor)]),
+        )
+        .await?;
 
         response
             .json::<crate::types::MarketsResponse>()
@@ -1867,13 +1493,12 @@ impl ClobClient {
     ) -> Result<crate::types::SimplifiedMarketsResponse> {
         let next_cursor = next_cursor.unwrap_or("MA=="); // INITIAL_CURSOR
 
-        let response = self
-            .http_client
-            .get(format!("{}/simplified-markets", self.base_url))
-            .query(&[("next_cursor", next_cursor)])
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.http_client
+                .get(format!("{}/simplified-markets", self.base_url))
+                .query(&[("next_cursor", next_cursor)]),
+        )
+        .await?;
 
         response
             .json::<crate::types::SimplifiedMarketsResponse>()
@@ -1883,12 +1508,11 @@ impl ClobClient {
 
     /// Get single market by condition ID
     pub async fn get_market(&self, condition_id: &str) -> Result<crate::types::Market> {
-        let response = self
-            .http_client
-            .get(format!("{}/markets/{}", self.base_url, condition_id))
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(
+            self.http_client
+                .get(format!("{}/markets/{}", self.base_url, condition_id)),
+        )
+        .await?;
 
         response
             .json::<crate::types::Market>()
@@ -1898,15 +1522,11 @@ impl ClobClient {
 
     /// Get market trades events
     pub async fn get_market_trades_events(&self, condition_id: &str) -> Result<Value> {
-        let response = self
-            .http_client
-            .get(format!(
-                "{}/live-activity/events/{}",
-                self.base_url, condition_id
-            ))
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
+        let response = send(self.http_client.get(format!(
+            "{}/live-activity/events/{}",
+            self.base_url, condition_id
+        )))
+        .await?;
 
         response
             .json::<Value>()
@@ -1936,11 +1556,318 @@ pub type PolyfillClient = ClobClient;
 mod tests {
     use super::{ClobClient, OrderArgs as ClientOrderArgs};
     use crate::types::{ClobMarketDetails, OrderOptions, Side};
-    use crate::{ApiCredentials, PolyfillError};
+    use crate::{ApiCredentials, CancelResponse, CancelScope, PolyfillError};
     use mockito::{Matcher, Server};
     use rust_decimal::Decimal;
+    use serde_json::json;
     use std::str::FromStr;
     use tokio;
+
+    fn reconciliation_client(url: &str) -> ClobClient {
+        let mut client = create_test_client_with_auth(url);
+        client.set_api_creds(ApiCredentials {
+            api_key: "fixture".into(),
+            secret: "dGVzdA==".into(),
+            passphrase: "fixture".into(),
+        });
+        client
+    }
+
+    #[tokio::test]
+    async fn orders_continue_after_empty_page_and_default_missing_trades() {
+        let mut server = Server::new_async().await;
+        let order = json!({"id":"first", "status":"LIVE", "market":"m", "original_size":"5",
+            "outcome":"Yes", "maker_address":"maker", "owner":"owner", "price":"0.45",
+            "side":"BUY", "size_matched":"0", "asset_id":"t", "expiration":"0", "created_at":"1"});
+        let mut last = order.clone();
+        last["id"] = json!("last");
+        last["associate_trades"] = json!(null);
+        let mut mocks = Vec::new();
+        for (cursor, next, data) in [
+            ("MA==", "a", vec![order]),
+            ("a", "b", vec![]),
+            ("b", "LTE=", vec![last]),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", "/data/orders")
+                    .match_query(Matcher::UrlEncoded("next_cursor".into(), cursor.into()))
+                    .with_body(json!({"next_cursor":next,"data":data}).to_string())
+                    .create_async()
+                    .await,
+            );
+        }
+        let client = reconciliation_client(&server.url());
+        let orders = client.get_orders(None, None).await.unwrap();
+        assert_eq!(
+            orders.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["first", "last"]
+        );
+        assert!(orders.iter().all(|o| o.associate_trades.is_empty()));
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn trades_flatten_pages_and_keep_time_bounds() {
+        let mut server = Server::new_async().await;
+        let mut mocks = Vec::new();
+        for (cursor, next, data) in [
+            ("start", "a", json!([{"id":1},{"id":2}])),
+            ("a", "b", json!([])),
+            ("b", "LTE=", json!([{"id":3}])),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", "/data/trades")
+                    .match_query(Matcher::AllOf(vec![
+                        Matcher::UrlEncoded("next_cursor".into(), cursor.into()),
+                        Matcher::UrlEncoded("before".into(), "20".into()),
+                        Matcher::UrlEncoded("after".into(), "10".into()),
+                    ]))
+                    .with_body(json!({"next_cursor":next,"data":data}).to_string())
+                    .create_async()
+                    .await,
+            );
+        }
+        let filters = crate::TradeParams {
+            id: None,
+            maker_address: None,
+            market: None,
+            asset_id: None,
+            before: Some(20),
+            after: Some(10),
+        };
+        let rows = reconciliation_client(&server.url())
+            .get_trades(Some(&filters), Some("start"))
+            .await
+            .unwrap();
+        assert_eq!(rows, [json!({"id":1}), json!({"id":2}), json!({"id":3})]);
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_cycle_fails_before_repeating_request() {
+        let mut server = Server::new_async().await;
+        let first = server
+            .mock("GET", "/data/orders?next_cursor=a")
+            .with_body(r#"{"next_cursor":"b","data":[]}"#)
+            .create_async()
+            .await;
+        let second = server
+            .mock("GET", "/data/orders?next_cursor=b")
+            .with_body(r#"{"next_cursor":"a","data":[]}"#)
+            .create_async()
+            .await;
+        let err = reconciliation_client(&server.url())
+            .get_orders(None, Some("a"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("repeated pagination cursor"));
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[test]
+    fn sparse_cancellation_requires_explicit_confirmation() {
+        let success: CancelResponse = serde_json::from_str(r#"{"canceled":["a"]}"#).unwrap();
+        assert!(success.is_canceled("a"));
+        assert!(!success.is_canceled("missing"));
+
+        let failure: CancelResponse =
+            serde_json::from_str(r#"{"not_canceled":{"a":"matched"}}"#).unwrap();
+        assert_eq!(failure.not_canceled["a"], "matched");
+        assert!(!failure.is_canceled("a"));
+        assert!(!failure.is_canceled("missing"));
+
+        for body in [r#"{}"#, r#"{"success":true}"#, r#"{"canceled":null}"#] {
+            assert!(serde_json::from_str::<CancelResponse>(body).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_requires_explicit_scope_and_reports_partial_outcomes() {
+        let mut server = Server::new_async().await;
+        let client = reconciliation_client(&server.url());
+        let bad_ids = ["a".to_string(), " ".to_string()];
+        for scope in [
+            CancelScope::Market(""),
+            CancelScope::Asset(" "),
+            CancelScope::Order(""),
+            CancelScope::Orders(&[]),
+            CancelScope::Orders(&bad_ids),
+        ] {
+            assert!(client
+                .cancel(scope)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Empty cancellation selector"));
+        }
+        let ids = ["a".to_string(), "b".to_string()];
+        for (scope, path, body) in [
+            (CancelScope::Order("a"), "/order", r#"{"orderID":"a"}"#),
+            (CancelScope::Orders(&ids), "/orders", r#"["a","b"]"#),
+            (
+                CancelScope::Market("m"),
+                "/cancel-market-orders",
+                r#"{"market":"m"}"#,
+            ),
+            (
+                CancelScope::Asset("t"),
+                "/cancel-market-orders",
+                r#"{"asset_id":"t"}"#,
+            ),
+            (CancelScope::All, "/cancel-all", ""),
+        ] {
+            let mock = server
+                .mock("DELETE", path)
+                .match_body(body)
+                .with_body(r#"{"canceled":["a"],"not_canceled":{"b":"already matched"}}"#)
+                .create_async()
+                .await;
+            let result = client.cancel(scope).await.unwrap();
+            assert!(result.is_canceled("a"));
+            assert!(!result.is_canceled("b"));
+            assert!(!result.is_canceled("unknown"));
+            assert_eq!(result.not_canceled["b"], "already matched");
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_write_errors_keep_status_body_and_retry_after_without_replay() {
+        let mut server = Server::new_async().await;
+        let client = reconciliation_client(&server.url());
+        for (status, reason, seconds) in [
+            (425, "restarting", Some(3)),
+            (503, "cancel-only", Some(7)),
+            (503, "unavailable", None),
+        ] {
+            let mut mock = server
+                .mock("DELETE", "/order")
+                .with_status(status)
+                .with_body(reason)
+                .expect(1);
+            if let Some(delay) = seconds {
+                mock = mock.with_header("retry-after", &delay.to_string());
+            }
+            let mock = mock.create_async().await;
+            let err = client.cancel(CancelScope::Order("a")).await.unwrap_err();
+            assert_eq!(
+                err.retry_delay(),
+                seconds.map(std::time::Duration::from_secs)
+            );
+            assert!(
+                matches!(err, PolyfillError::Api { status: actual, message, .. } if actual == status as u16 && message == reason)
+            );
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn split_prices_preserve_zero_missing_and_both_sides() {
+        let mut server = Server::new_async().await;
+        let mut params: Vec<_> = (0..500)
+            .map(|i| crate::BookParams {
+                token_id: i.to_string(),
+                side: Side::BUY,
+            })
+            .collect();
+        params.push(crate::BookParams {
+            token_id: "0".into(),
+            side: Side::SELL,
+        });
+        let first = server
+            .mock("POST", "/prices")
+            .match_body(Matcher::Json(json!(&params[..500])))
+            .with_body(r#"{"499":{"BUY":"0","SELL":null},"0":{"BUY":"0.41"},"2":{"BUY":null}}"#)
+            .create_async()
+            .await;
+        let last = server
+            .mock("POST", "/prices")
+            .match_body(Matcher::Json(json!([{"token_id":"0","side":"SELL"}])))
+            .with_body(r#"{"0":{"BUY":null,"SELL":"0.44"}}"#)
+            .create_async()
+            .await;
+        let prices = create_test_client(&server.url())
+            .get_prices(&params)
+            .await
+            .unwrap();
+        assert_eq!(prices["0"][&Side::BUY], Decimal::new(41, 2));
+        assert_eq!(prices["0"][&Side::SELL], Decimal::new(44, 2));
+        assert_eq!(prices["499"][&Side::BUY], Decimal::ZERO);
+        assert!(!prices["499"].contains_key(&Side::SELL));
+        assert!(!prices.contains_key("1"));
+        assert!(!prices.contains_key("2"));
+        first.assert_async().await;
+        last.assert_async().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn split_books_and_last_trades_are_keyed_not_positional() {
+        let mut server = Server::new_async().await;
+        let ids: Vec<_> = (0..501).map(|i| i.to_string()).collect();
+        let requests: Vec<_> = ids.iter().map(|id| json!({"token_id":id})).collect();
+        let book = |id: &str| {
+            json!({"market":"m","asset_id":id,"hash":id,"timestamp":"1",
+            "bids":[],"asks":[],"min_order_size":"1","tick_size":"0.01","neg_risk":false})
+        };
+        let mut mocks = Vec::new();
+        for (path, first, last) in [
+            (
+                "/books",
+                json!([book("499"), book("0")]),
+                json!([book("500")]),
+            ),
+            (
+                "/last-trades-prices",
+                json!([{"token_id":"499","price":"0"},{"token_id":"0","price":"0.3"}]),
+                json!([{"token_id":"500","price":"1"}]),
+            ),
+            (
+                "/midpoints",
+                json!({"499":"0","1":null}),
+                json!({"500":"1"}),
+            ),
+            ("/spreads", json!({"499":"0"}), json!({"500":"1"})),
+        ] {
+            for (request, response) in [(&requests[..500], first), (&requests[500..], last)] {
+                mocks.push(
+                    server
+                        .mock("POST", path)
+                        .match_body(Matcher::Json(json!(request)))
+                        .with_body(response.to_string())
+                        .create_async()
+                        .await,
+                );
+            }
+        }
+        let client = create_test_client(&server.url());
+        let books = client.get_order_books(&ids).await.unwrap();
+        assert_eq!(books["499"].hash, "499");
+        assert_eq!(books["0"].hash, "0");
+        assert_eq!(books["500"].hash, "500");
+        assert!(!books.contains_key("1"));
+        let trades = client.get_last_trade_prices(&ids).await.unwrap();
+        assert_eq!(trades["499"]["price"], "0");
+        assert_eq!(trades["500"]["price"], "1");
+        assert!(!trades.contains_key("1"));
+        for values in [
+            client.get_midpoints(&ids).await.unwrap(),
+            client.get_spreads(&ids).await.unwrap(),
+        ] {
+            assert_eq!(values["499"], Decimal::ZERO);
+            assert_eq!(values["500"], Decimal::ONE);
+            assert!(!values.contains_key("1"));
+        }
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
 
     fn create_test_client(base_url: &str) -> ClobClient {
         ClobClient::new(base_url)

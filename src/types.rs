@@ -1207,9 +1207,98 @@ impl TradeParams {
     }
 }
 
+/// Exactly one cancellation target. Only All permits an unfiltered request.
+#[derive(Debug, Clone, Copy)]
+pub enum CancelScope<'a> {
+    /// A single exchange order ID.
+    Order(&'a str),
+    /// A nonempty list of exchange order IDs.
+    Orders(&'a [String]),
+    /// Orders for one condition ID.
+    Market(&'a str),
+    /// Orders for one outcome token ID.
+    Asset(&'a str),
+    /// All open orders for the authenticated account.
+    All,
+}
+
+/// Per-order cancellation outcomes; HTTP success alone confirms no individual order.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "CancelOutcomes")]
+pub struct CancelResponse {
+    /// Order IDs confirmed canceled by the exchange.
+    pub canceled: Vec<String>,
+    /// Order IDs rejected by the exchange and their reasons.
+    pub not_canceled: std::collections::HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct CancelOutcomes {
+    #[serde(default, deserialize_with = "present_outcome")]
+    canceled: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_outcome")]
+    not_canceled: Option<std::collections::HashMap<String, String>>,
+    // Flatten forces map decoding; positional arrays cannot confirm cancellations.
+    #[serde(flatten)]
+    _metadata: serde::de::IgnoredAny,
+}
+
+// Only omission is optional; an explicit null is not a valid list or map.
+fn present_outcome<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<CancelOutcomes> for CancelResponse {
+    type Error = &'static str;
+
+    fn try_from(outcomes: CancelOutcomes) -> std::result::Result<Self, Self::Error> {
+        if outcomes.canceled.is_none() && outcomes.not_canceled.is_none() {
+            return Err("expected canceled or not_canceled");
+        }
+        Ok(Self {
+            canceled: outcomes.canceled.unwrap_or_default(),
+            not_canceled: outcomes.not_canceled.unwrap_or_default(),
+        })
+    }
+}
+
+impl CancelResponse {
+    /// Return true only for an explicitly confirmed, unambiguous cancellation of order_id.
+    pub fn is_canceled(&self, order_id: &str) -> bool {
+        !self.not_canceled.contains_key(order_id) && self.canceled.iter().any(|id| id == order_id)
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::CancelResponse;
+
+    #[test]
+    fn rejects_positional_or_duplicate_cancellation_outcomes() {
+        for body in [
+            r#"[["a"],{}]"#,
+            r#"{"canceled":[],"canceled":["a"]}"#,
+            r#"{"not_canceled":{"a":"matched"},"not_canceled":{},"canceled":["a"]}"#,
+        ] {
+            assert!(serde_json::from_str::<CancelResponse>(body).is_err());
+        }
+    }
+}
+
+fn associated_trades<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Open order information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenOrder {
+    #[serde(default, deserialize_with = "associated_trades")]
     pub associate_trades: Vec<String>,
     pub id: String,
     pub status: String,

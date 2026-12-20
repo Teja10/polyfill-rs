@@ -543,7 +543,7 @@ impl PolyfillDemo {
             }
         };
 
-        match retry::with_retry(&retry_config, operation).await {
+        match retry::with_retry(&retry_config, retry::OperationSafety::ReadOnly, operation).await {
             Ok(result) => {
                 info!("Retry operation succeeded: {}", result);
             },

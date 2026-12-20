@@ -10,7 +10,9 @@
 //! - POLYMARKET_SECRET: API secret (optional, will be derived if not set)
 //! - POLYMARKET_PASSPHRASE: API passphrase (optional, will be derived if not set)
 
-use polyfill_rs::{calculate_taker_fee, ClobClient, OrderArgs, OrderType, Result, Side};
+use polyfill_rs::{
+    calculate_taker_fee, CancelScope, ClobClient, OrderArgs, OrderType, Result, Side,
+};
 use rust_decimal_macros::dec;
 use tracing::{error, info, warn};
 
@@ -241,8 +243,11 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
                         info!("    Maker order posted: {}", order_id);
 
                         // Cancel the order immediately
-                        match client.cancel(order_id).await {
-                            Ok(_) => info!("    Maker order cancelled"),
+                        match client.cancel(CancelScope::Order(order_id)).await {
+                            Ok(response) if response.is_canceled(order_id) => {
+                                info!("    Maker order cancelled")
+                            },
+                            Ok(response) => warn!("    Cancellation not confirmed: {response:?}"),
                             Err(e) => warn!("    Failed to cancel: {}", e),
                         }
                     } else {

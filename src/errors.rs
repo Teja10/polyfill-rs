@@ -24,6 +24,8 @@ pub enum PolyfillError {
         status: u16,
         message: String,
         error_code: Option<String>,
+        /// Original Retry-After header (delay seconds or HTTP date), if provided.
+        retry_after: Option<String>,
     },
 
     /// Authentication/authorization errors
@@ -147,8 +149,8 @@ impl PolyfillError {
         match self {
             PolyfillError::Network { .. } => true,
             PolyfillError::Api { status, .. } => {
-                // 5xx errors are typically retryable
-                *status >= 500 && *status < 600
+                // Transient does not imply that replaying an unconfirmed write is safe.
+                matches!(*status, 425 | 429 | 500..=599)
             },
             PolyfillError::Timeout { .. } => true,
             PolyfillError::RateLimit { .. } => true,
@@ -162,15 +164,19 @@ impl PolyfillError {
         }
     }
 
-    /// Get suggested retry delay
+    /// Return the suggested delay, saturating oversized Retry-After values so callers
+    /// can reject them against their retry budget rather than ignoring the hint.
     pub fn retry_delay(&self) -> Option<Duration> {
         match self {
             PolyfillError::Network { .. } => Some(Duration::from_millis(100)),
-            PolyfillError::Api { status, .. } => {
-                if *status >= 500 {
-                    Some(Duration::from_millis(500))
-                } else {
-                    None
+            PolyfillError::Api { retry_after, .. } => {
+                let hint = retry_after.as_deref()?.trim();
+                match hint.parse::<u64>() {
+                    Ok(seconds) => Some(Duration::from_secs(seconds)),
+                    Err(err) if err.kind() == &std::num::IntErrorKind::PosOverflow => {
+                        Some(Duration::MAX)
+                    },
+                    Err(_) => retry_date_delay(hint, chrono::Utc::now()),
                 }
             },
             PolyfillError::Timeout { .. } => Some(Duration::from_millis(50)),
@@ -214,6 +220,13 @@ impl PolyfillError {
     }
 }
 
+fn retry_date_delay(hint: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let date = chrono::DateTime::parse_from_rfc2822(hint)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    Some((date - now).to_std().unwrap_or_default())
+}
+
 // Convenience constructors
 impl PolyfillError {
     pub fn network<E: std::error::Error + Send + Sync + 'static>(
@@ -231,6 +244,7 @@ impl PolyfillError {
             status,
             message: message.into(),
             error_code: None,
+            retry_after: None,
         }
     }
 
@@ -383,10 +397,12 @@ impl Clone for PolyfillError {
                 status,
                 message,
                 error_code,
+                retry_after,
             } => PolyfillError::Api {
                 status: *status,
                 message: message.clone(),
                 error_code: error_code.clone(),
+                retry_after: retry_after.clone(),
             },
             PolyfillError::Auth { message, kind } => PolyfillError::Auth {
                 message: message.clone(),
@@ -439,3 +455,24 @@ impl Clone for PolyfillError {
 
 /// Result type alias for convenience
 pub type Result<T> = std::result::Result<T, PolyfillError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_dates_respect_offsets_and_expiry() {
+        let now = "2025-01-01T00:00:00Z".parse().unwrap();
+        for hint in [
+            "Wed, 01 Jan 2025 00:00:07 GMT",
+            "Wed, 01 Jan 2025 01:00:07 +0100",
+        ] {
+            assert_eq!(retry_date_delay(hint, now), Some(Duration::from_secs(7)));
+        }
+        assert_eq!(
+            retry_date_delay("Tue, 31 Dec 2024 23:59:59 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_date_delay("invalid", now), None);
+    }
+}

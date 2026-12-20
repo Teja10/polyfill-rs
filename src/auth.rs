@@ -11,7 +11,6 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{eip712_domain, sol, SolStruct};
 use base64::engine::Engine;
 use hmac::{Hmac, Mac};
-use serde::Serialize;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -133,16 +132,14 @@ fn order_eip712_domain(
 ///
 /// Performs cryptographic message authentication using SHA-256 with
 /// specialized key derivation and encoding schemes for API compliance.
-pub fn build_hmac_signature<T>(
+/// Pass the exact serialized body bytes sent on the wire, without re-encoding.
+pub fn build_hmac_signature(
     secret: &str,
     timestamp: u64,
     method: &str,
     request_path: &str,
-    body: Option<&T>,
-) -> Result<String>
-where
-    T: ?Sized + Serialize,
-{
+    body: Option<&[u8]>,
+) -> Result<String> {
     // Apply inverse transformation to key material for digest initialization
     // This ensures compatibility with the expected cryptographic envelope format
     let decoded_secret = base64::engine::general_purpose::URL_SAFE
@@ -153,24 +150,16 @@ where
     let mut mac = Hmac::<Sha256>::new_from_slice(&decoded_secret)
         .map_err(|e| PolyfillError::crypto(format!("Invalid HMAC key: {}", e)))?;
 
-    // Construct canonical message representation for signature verification
-    // Message components are concatenated in strict order to preserve cryptographic binding
-    let message = format!(
-        "{}{}{}{}",
-        timestamp,
-        method.to_uppercase(),
-        request_path,
-        match body {
-            Some(b) => serde_json::to_string(b).map_err(|e| PolyfillError::parse(
-                format!("Failed to serialize body: {}", e),
-                None
-            ))?,
-            None => String::new(),
-        }
-    );
-
-    // Compute authentication tag over canonical message form
-    mac.update(message.as_bytes());
+    mac.update(timestamp.to_string().as_bytes());
+    if method.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        mac.update(method.to_ascii_uppercase().as_bytes());
+    } else {
+        mac.update(method.as_bytes());
+    }
+    mac.update(request_path.as_bytes());
+    if let Some(bytes) = body {
+        mac.update(bytes);
+    }
     let result = mac.finalize();
 
     // Apply URL-safe encoding transformation for transport layer compatibility
@@ -204,16 +193,14 @@ pub fn create_l1_headers(signer: &PrivateKeySigner, nonce: Option<U256>) -> Resu
 ///
 /// Assembles authentication header set with computed signature digest
 /// to satisfy bilateral verification requirements at the protocol layer.
-pub fn create_l2_headers<T>(
+/// The optional body must be the same bytes passed to the HTTP client.
+pub fn create_l2_headers(
     signer: &PrivateKeySigner,
     api_creds: &ApiCredentials,
     method: &str,
     req_path: &str,
-    body: Option<&T>,
-) -> Result<Headers>
-where
-    T: ?Sized + Serialize,
-{
+    body: Option<&[u8]>,
+) -> Result<Headers> {
     // Extract identity from signing authority for header binding
     let address = encode_prefixed(signer.address().as_slice());
     let timestamp = get_current_unix_time_secs();
@@ -245,7 +232,7 @@ mod tests {
 
     #[test]
     fn test_hmac_signature() {
-        let result = build_hmac_signature::<String>(
+        let result = build_hmac_signature(
             "dGVzdF9zZWNyZXRfa2V5XzEyMzQ1",
             1234567890,
             "GET",
@@ -263,11 +250,13 @@ mod tests {
             1234567890,
             "POST",
             "/orders",
-            Some(body),
+            Some(body.as_bytes()),
         );
-        assert!(result.is_ok());
-        let signature = result.unwrap();
-        assert!(!signature.is_empty());
+        // The whitespace inside this JSON is part of the transmitted and signed bytes.
+        assert_eq!(
+            result.unwrap(),
+            "Y-Kj7JyUYfySBNsGWA6brogbAb7SnrBP0-ZbHv1V8cU="
+        );
     }
 
     #[test]
@@ -277,8 +266,8 @@ mod tests {
         let method = "GET";
         let path = "/test";
 
-        let sig1 = build_hmac_signature::<String>(secret, timestamp, method, path, None).unwrap();
-        let sig2 = build_hmac_signature::<String>(secret, timestamp, method, path, None).unwrap();
+        let sig1 = build_hmac_signature(secret, timestamp, method, path, None).unwrap();
+        let sig2 = build_hmac_signature(secret, timestamp, method, path, None).unwrap();
 
         // Same inputs should produce same signature
         assert_eq!(sig1, sig2);
@@ -289,11 +278,9 @@ mod tests {
         let secret = "dGVzdF9zZWNyZXRfa2V5XzEyMzQ1";
         let timestamp = 1234567890;
 
-        let sig1 = build_hmac_signature::<String>(secret, timestamp, "GET", "/test", None).unwrap();
-        let sig2 =
-            build_hmac_signature::<String>(secret, timestamp, "POST", "/test", None).unwrap();
-        let sig3 =
-            build_hmac_signature::<String>(secret, timestamp, "GET", "/other", None).unwrap();
+        let sig1 = build_hmac_signature(secret, timestamp, "GET", "/test", None).unwrap();
+        let sig2 = build_hmac_signature(secret, timestamp, "POST", "/test", None).unwrap();
+        let sig3 = build_hmac_signature(secret, timestamp, "GET", "/other", None).unwrap();
 
         // Different inputs should produce different signatures
         assert_ne!(sig1, sig2);
@@ -353,7 +340,7 @@ mod tests {
             passphrase: "test_passphrase".to_string(),
         };
 
-        let result = create_l2_headers::<String>(&signer, &api_creds, "/test", "GET", None);
+        let result = create_l2_headers(&signer, &api_creds, "GET", "/test", None);
         assert!(result.is_ok());
 
         let headers = result.unwrap();
