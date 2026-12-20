@@ -198,10 +198,6 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
         best_bid.map(|b| b.price)
     );
 
-    // Get tick size
-    let tick_size = client.get_tick_size(GREENLAND_YES_TOKEN).await?;
-    info!("  Tick size: {}", tick_size);
-
     let market = client
         .get_sampling_markets(None)
         .await?
@@ -215,8 +211,9 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
         })
         .ok_or_else(|| polyfill_rs::PolyfillError::validation("Greenland market not found"))?;
     let market_info = client.get_clob_market_info(&market.condition_id).await?;
-
-    // Minimum order size is 5 shares on Polymarket
+    let options = market_info.order_options(&market.condition_id, GREENLAND_YES_TOKEN)?;
+    let tick_size = market_info.minimum_tick_size;
+    info!("  Tick size: {}", tick_size);
     let min_size = dec!(5);
 
     // Test 1: Maker order (passive, resting on book)
@@ -231,7 +228,7 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
 
     let maker_order_args = OrderArgs::new(GREENLAND_YES_TOKEN, maker_price, min_size, Side::BUY);
 
-    match client.create_order(&maker_order_args, 0, None).await {
+    match client.create_order(&maker_order_args, 0, &options).await {
         Ok(signed_order) => {
             info!("    Created maker order: salt={}", signed_order.order.salt);
 
@@ -277,7 +274,7 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
 
     let taker_order_args = OrderArgs::new(GREENLAND_YES_TOKEN, taker_price, min_size, Side::BUY);
 
-    match client.create_order(&taker_order_args, 0, None).await {
+    match client.create_order(&taker_order_args, 0, &options).await {
         Ok(signed_order) => {
             info!("    Created taker order: salt={}", signed_order.order.salt);
 

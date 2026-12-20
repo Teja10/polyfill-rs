@@ -139,7 +139,8 @@ let client = ClobClient::with_l2_headers(host, private_key, chain_id, api_creds)
 
 // Create and submit order
 let order_args = OrderArgs::new("token_id", dec!(0.75), dec!(100.0), Side::BUY);
-let result = client.create_and_post_order(&order_args).await?;
+let options = polyfill_rs::OrderOptions::new(polyfill_rs::OrderProtocol::Ctf);
+let result = client.create_and_post_order(&order_args, &options).await?;
 ```
 
 Polymarket applies fees at match time. Signed orders do not include fee information; query
@@ -292,7 +293,10 @@ polyfill-rs = "0.2.1"
 
 ### If You're Coming From polymarket-rs-client
 
-Good news: your existing code should work without changes. I kept the same API.
+Order creation now requires `&OrderOptions`. Parse the market's Gamma `version` with
+`version.parse::<polyfill_rs::OrderProtocol>()?` and pass it to `OrderOptions::new`.
+Use a `clobTokenIds` entry for `v1` (CTF) or a `positionIds` entry for `v2`.
+Missing or unsupported versions must not fall back to CTF.
 
 ```rust
 use polyfill_rs::{ClobClient, OrderArgs, Side};
@@ -317,7 +321,8 @@ let order_args = OrderArgs::new(
     Side::BUY,
 );
 
-let result = client.create_and_post_order(&order_args).await?;
+let options = polyfill_rs::OrderOptions::new(polyfill_rs::OrderProtocol::Ctf);
+let result = client.create_and_post_order(&order_args, &options).await?;
 ```
 
 Order creation does not accept or serialize fees. Fee parameters come from

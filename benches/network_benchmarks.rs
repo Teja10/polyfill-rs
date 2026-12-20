@@ -69,7 +69,8 @@ fn benchmark_real_order_creation(c: &mut Criterion) {
                 );
 
                 // This is the real EIP-712 signing + network request
-                let result = client.create_order(&order_args, 0, None).await;
+                let options = polyfill_rs::OrderOptions::new(polyfill_rs::OrderProtocol::Ctf);
+                let result = client.create_order(&order_args, 0, &options).await;
                 black_box(result)
             })
         })

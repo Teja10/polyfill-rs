@@ -13,7 +13,7 @@
 //! # Quick Start
 //!
 //! ```rust,no_run
-//! use polyfill_rs::{ClobClient, OrderArgs, Side};
+//! use polyfill_rs::{ClobClient, OrderArgs, OrderOptions, OrderProtocol, Side};
 //! use rust_decimal::Decimal;
 //! use std::str::FromStr;
 //!
@@ -38,7 +38,8 @@
 //!         Side::BUY,
 //!     );
 //!
-//!     let result = client.create_and_post_order(&order_args).await.unwrap();
+//!     let options = OrderOptions::new(OrderProtocol::Ctf);
+//!     let result = client.create_and_post_order(&order_args, &options).await?;
 //!     println!("Order posted: {:?}", result);
 //!
 //!     Ok(())
@@ -124,6 +125,8 @@ pub use crate::types::{
     OrderBook,
     OrderBookSummary,
     OrderDelta,
+    OrderOptions,
+    OrderProtocol,
     OrderRequest,
     OrderStatus,
     OrderSummary,

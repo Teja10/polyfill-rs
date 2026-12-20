@@ -1,6 +1,6 @@
 use alloy_primitives::B256;
 use polyfill_rs::errors::OrderErrorKind;
-use polyfill_rs::types::{ApiCredentials, OrderOptions, PostOrder};
+use polyfill_rs::types::{ApiCredentials, PostOrder};
 use polyfill_rs::{ClobClient, OrderArgs, OrderType, PolyfillError, Result, Side};
 use serde_json::Value;
 use std::env;
@@ -83,18 +83,10 @@ async fn main() -> Result<()> {
     let market = client
         .get_clob_market_info(&required_env.condition_id)
         .await?;
-    if !market
-        .tokens
-        .iter()
-        .any(|token| token.token_id == required_env.token_id)
-    {
-        return Err(PolyfillError::validation(format!(
-            "POLYMARKET_TOKEN_ID {} is not in market {}",
-            required_env.token_id, required_env.condition_id
-        )));
-    }
+    let mut options = market.order_options(&required_env.condition_id, &required_env.token_id)?;
+    options.builder = builder;
     println!(
-        "market-info fetch: condition_id={} tokens={} minimum_tick_size={} minimum_order_size={} neg_risk={}",
+        "market-info fetch: condition_id={} tokens={} minimum_tick_size={} minimum_order_size={} neg_risk={:?}",
         market.condition_id,
         market.tokens.len(),
         market.minimum_tick_size,
@@ -108,12 +100,7 @@ async fn main() -> Result<()> {
         market.minimum_order_size,
         Side::BUY,
     );
-    let options = OrderOptions {
-        tick_size: Some(market.minimum_tick_size),
-        neg_risk: Some(market.neg_risk),
-        builder,
-    };
-    let signed_order = client.create_order(&order_args, 0, Some(&options)).await?;
+    let signed_order = client.create_order(&order_args, 0, &options).await?;
     let body = PostOrder::with_post_only(
         signed_order.order.clone(),
         api_creds.api_key.clone(),
@@ -182,4 +169,68 @@ fn verify_v2_body(body: &PostOrder) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polyfill_rs::{ClobMarketDetails, OrderProtocol};
+    use serde::Deserialize;
+    use serde_json::json;
+
+    #[test]
+    fn signing_requires_exact_market_version() {
+        let mut wire: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/clob_market_info_fee_enabled.json"
+        ))
+        .unwrap();
+        wire.as_object_mut().unwrap().remove("v");
+        wire["nr"] = json!(false);
+        let parse = |wire: &Value| {
+            ClobMarketDetails::deserialize(wire)?.order_options("0xcondition", "0xyes")
+        };
+
+        assert!(matches!(
+            parse(&wire),
+            Err(PolyfillError::Validation { .. })
+        ));
+        wire["v"] = Value::Null;
+        assert!(matches!(
+            parse(&wire),
+            Err(PolyfillError::Validation { .. })
+        ));
+        wire["v"] = json!(2);
+        assert!(ClobMarketDetails::deserialize(&wire).is_err());
+        for version in ["", "V1", "v2 ", "v3"] {
+            wire["v"] = json!(version);
+            assert!(
+                matches!(parse(&wire), Err(PolyfillError::UnsupportedProtocolVersion(value)) if value == version)
+            );
+        }
+        for (version, protocol) in [("v1", OrderProtocol::Ctf), ("v2", OrderProtocol::V2)] {
+            wire["v"] = json!(version);
+            let options = parse(&wire).unwrap();
+            assert_eq!(options.protocol, protocol);
+            assert_eq!(options.neg_risk, Some(false));
+        }
+    }
+
+    #[test]
+    fn signing_checks_market_membership_and_ctf_exchange() {
+        let mut market: ClobMarketDetails = serde_json::from_str(include_str!(
+            "../tests/fixtures/clob_market_info_fee_enabled.json"
+        ))
+        .unwrap();
+        market.version = Some("v2".into());
+        assert!(market.order_options("0xother", "0xyes").is_err());
+        assert!(market.order_options("0xcondition", "0xother").is_err());
+        let options = market.order_options("0xcondition", "0xno").unwrap();
+        assert_eq!(options.neg_risk, None);
+
+        market.version = Some("v1".into());
+        assert!(market.order_options("0xcondition", "0xno").is_err());
+        market.neg_risk = Some(true);
+        let options = market.order_options("0xcondition", "0xno").unwrap();
+        assert_eq!(options.neg_risk, Some(true));
+    }
 }

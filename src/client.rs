@@ -802,14 +802,9 @@ impl ClobClient {
     async fn get_filled_order_options(
         &self,
         token_id: &str,
-        options: Option<&OrderOptions>,
+        options: &OrderOptions,
     ) -> Result<OrderOptions> {
-        let (tick_size, neg_risk, builder) = match options {
-            Some(o) => (o.tick_size, o.neg_risk, o.builder),
-            None => (None, None, alloy_primitives::B256::ZERO),
-        };
-
-        let tick_size = match tick_size {
+        let tick_size = match options.tick_size {
             Some(t) => t,
             None => {
                 let response = self
@@ -830,15 +825,15 @@ impl ClobClient {
                     .minimum_tick_size
             },
         };
-        let neg_risk = match neg_risk {
-            Some(nr) => nr,
-            None => self.get_neg_risk(token_id).await?,
+        let neg_risk = match (options.protocol, options.neg_risk) {
+            (crate::types::OrderProtocol::Ctf, None) => Some(self.get_neg_risk(token_id).await?),
+            (_, value) => value,
         };
 
         Ok(OrderOptions {
             tick_size: Some(tick_size),
-            neg_risk: Some(neg_risk),
-            builder,
+            neg_risk,
+            ..*options
         })
     }
 
@@ -854,7 +849,7 @@ impl ClobClient {
         &self,
         order_args: &OrderArgs,
         expiration: u64,
-        options: Option<&OrderOptions>,
+        options: &OrderOptions,
     ) -> Result<SignedOrderWithHash> {
         let order_builder = self
             .order_builder
@@ -917,7 +912,7 @@ impl ClobClient {
     pub async fn create_market_order(
         &self,
         order_args: &crate::types::MarketOrderArgs,
-        options: Option<&OrderOptions>,
+        options: &OrderOptions,
     ) -> Result<SignedOrderWithHash> {
         let order_builder = self
             .order_builder
@@ -1046,8 +1041,12 @@ impl ClobClient {
     }
 
     /// Create and post an order in one call
-    pub async fn create_and_post_order(&self, order_args: &OrderArgs) -> Result<Value> {
-        let order = self.create_order(order_args, 0, None).await?;
+    pub async fn create_and_post_order(
+        &self,
+        order_args: &OrderArgs,
+        options: &OrderOptions,
+    ) -> Result<Value> {
+        let order = self.create_order(order_args, 0, options).await?;
         self.post_order(order.order, OrderType::GTC).await
     }
 
@@ -1922,13 +1921,6 @@ pub use crate::types::{
     OrderSummary, PriceResponse, Rewards, SpreadResponse, TickSizeResponse, Token,
 };
 
-// Compatibility types that need to stay in client.rs
-#[derive(Debug, Default)]
-pub struct CreateOrderOptions {
-    pub tick_size: Option<Decimal>,
-    pub neg_risk: Option<bool>,
-}
-
 // Re-export for compatibility
 pub type PolyfillClient = ClobClient;
 
@@ -2276,7 +2268,7 @@ mod tests {
         assert_eq!(market.fee_details.fee_exponent, 2);
         assert!(!market.fee_details.taker_only);
         assert!(!market.is_taker_order_delay_enabled);
-        assert!(!market.neg_risk);
+        assert_eq!(market.neg_risk, None);
         assert!(market.is_blockaid_check_enabled);
         assert_eq!(market.minimum_order_age_seconds, 0);
         assert!(market.rfq_enabled);
@@ -2316,7 +2308,7 @@ mod tests {
         assert_eq!(market.fee_details.fee_exponent, 0);
         assert!(!market.fee_details.taker_only);
         assert_eq!(market.game_start_time, None);
-        assert!(!market.neg_risk);
+        assert_eq!(market.neg_risk, None);
         assert!(!market.rfq_enabled);
     }
 
@@ -2370,12 +2362,8 @@ mod tests {
             Decimal::from_str("10").unwrap(),
             Side::BUY,
         );
-        let options = OrderOptions {
-            tick_size: None,
-            neg_risk: None,
-            builder: alloy_primitives::B256::ZERO,
-        };
-        let result = client.create_order(&order_args, 0, Some(&options)).await;
+        let options = OrderOptions::new(crate::types::OrderProtocol::Ctf);
+        let result = client.create_order(&order_args, 0, &options).await;
 
         markets_by_token_mock.assert_async().await;
         clob_market_mock.assert_async().await;

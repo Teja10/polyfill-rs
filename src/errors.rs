@@ -10,6 +10,10 @@ use thiserror::Error;
 /// Main error type for the Polymarket client
 #[derive(Error, Debug)]
 pub enum PolyfillError {
+    /// The market version cannot select a supported signing domain.
+    #[error("Unsupported order protocol version: {0:?}")]
+    UnsupportedProtocolVersion(String),
+
     /// Network-related errors (retryable)
     #[error("Network error: {message}")]
     Network {
@@ -208,7 +212,9 @@ impl PolyfillError {
             PolyfillError::Timeout { .. } => "timeout",
             PolyfillError::RateLimit { .. } => "rate_limit",
             PolyfillError::Stream { .. } => "stream",
-            PolyfillError::Validation { .. } => "validation",
+            PolyfillError::Validation { .. } | PolyfillError::UnsupportedProtocolVersion(_) => {
+                "validation"
+            },
             PolyfillError::Internal { .. } => "internal",
         }
     }
@@ -375,6 +381,9 @@ impl From<tokio_tungstenite::tungstenite::Error> for PolyfillError {
 impl Clone for PolyfillError {
     fn clone(&self) -> Self {
         match self {
+            Self::UnsupportedProtocolVersion(version) => {
+                Self::UnsupportedProtocolVersion(version.clone())
+            },
             PolyfillError::Network { message, source: _ } => PolyfillError::Network {
                 message: message.clone(),
                 source: None,

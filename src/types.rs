@@ -518,12 +518,47 @@ pub struct ApiCredentials {
     pub passphrase: String,
 }
 
+/// Market protocol, distinct from the exchange's EIP-712 domain version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderProtocol {
+    /// Gamma `v1`: use a CTF token ID.
+    Ctf,
+    /// Gamma `v2`: use a position ID.
+    V2,
+}
+
+impl std::str::FromStr for OrderProtocol {
+    type Err = crate::errors::PolyfillError;
+
+    fn from_str(version: &str) -> Result<Self> {
+        match version {
+            "v1" => Ok(Self::Ctf),
+            "v2" => Ok(Self::V2),
+            _ => Err(Self::Err::UnsupportedProtocolVersion(version.to_owned())),
+        }
+    }
+}
+
 /// Configuration for order creation
 #[derive(Debug, Clone)]
 pub struct OrderOptions {
+    /// Explicit market protocol; never inferred from the asset ID.
+    pub protocol: OrderProtocol,
     pub tick_size: Option<Decimal>,
     pub neg_risk: Option<bool>,
     pub builder: B256,
+}
+
+impl OrderOptions {
+    /// Select `protocol`, requesting market settings from the client and no builder attribution.
+    pub fn new(protocol: OrderProtocol) -> Self {
+        Self {
+            protocol,
+            tick_size: None,
+            neg_risk: None,
+            builder: B256::ZERO,
+        }
+    }
 }
 
 /// Market order arguments
@@ -821,6 +856,9 @@ where
 /// V2 CLOB market information from `/clob-markets/{condition_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClobMarketDetails {
+    /// Raw market protocol version, required for signing but not for fee queries.
+    #[serde(rename = "v", skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(rename = "c")]
     pub condition_id: String,
     #[serde(rename = "gst", deserialize_with = "required_nullable_string")]
@@ -841,14 +879,51 @@ pub struct ClobMarketDetails {
     pub rfq_enabled: bool,
     #[serde(rename = "itode")]
     pub is_taker_order_delay_enabled: bool,
-    #[serde(rename = "nr", default)]
-    pub neg_risk: bool,
+    /// CTF exchange selector; omission does not imply the standard exchange.
+    #[serde(rename = "nr", skip_serializing_if = "Option::is_none")]
+    pub neg_risk: Option<bool>,
     #[serde(rename = "ibce")]
     pub is_blockaid_check_enabled: bool,
     #[serde(rename = "fd")]
     pub fee_details: ClobFeeDetails,
     #[serde(rename = "oas")]
     pub minimum_order_age_seconds: u64,
+}
+
+impl ClobMarketDetails {
+    /// Return signing options for `token_id` in the requested `condition_id`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects mismatched markets or tokens, missing or unknown versions, and CTF
+    /// markets without an explicit negative-risk flag.
+    pub fn order_options(&self, condition_id: &str, token_id: &str) -> Result<OrderOptions> {
+        use crate::errors::PolyfillError;
+
+        if self.condition_id != condition_id {
+            return Err(PolyfillError::validation(
+                "Market info condition ID mismatch",
+            ));
+        }
+        if !self.tokens.iter().any(|token| token.token_id == token_id) {
+            return Err(PolyfillError::validation(format!(
+                "Token {token_id} is not in market {condition_id}"
+            )));
+        }
+        let protocol = self
+            .version
+            .as_deref()
+            .ok_or_else(|| PolyfillError::validation("Market info missing protocol version `v`"))?
+            .parse()?;
+        if protocol == OrderProtocol::Ctf && self.neg_risk.is_none() {
+            return Err(PolyfillError::validation("CTF market info missing `nr`"));
+        }
+        Ok(OrderOptions {
+            tick_size: Some(self.minimum_tick_size),
+            neg_risk: self.neg_risk,
+            ..OrderOptions::new(protocol)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1456,5 +1531,4 @@ pub type Result<T> = std::result::Result<T, crate::errors::PolyfillError>;
 
 // Type aliases for 100% compatibility with baseline implementation
 pub type ApiCreds = ApiCredentials;
-pub type CreateOrderOptions = OrderOptions;
 pub type OrderArgs = OrderRequest;

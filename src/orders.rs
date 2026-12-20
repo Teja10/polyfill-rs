@@ -3,10 +3,12 @@
 //! This module handles the complex process of creating and signing orders
 //! for the Polymarket CLOB, including EIP-712 signature generation.
 
-use crate::auth::{hash_order_message, sign_order_message};
+use crate::auth::sign_order_message;
 use crate::client::OrderArgs;
 use crate::errors::{PolyfillError, Result};
-use crate::types::{MarketOrderArgs, OrderOptions, Side, SignedOrderRequest, SignedOrderWithHash};
+use crate::types::{
+    MarketOrderArgs, OrderOptions, OrderProtocol, Side, SignedOrderRequest, SignedOrderWithHash,
+};
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use rand::Rng;
@@ -94,19 +96,70 @@ static ROUNDING_CONFIG: LazyLock<HashMap<Decimal, RoundConfig>> = LazyLock::new(
     ])
 });
 
-/// Get contract configuration for chain
-pub fn get_contract_config(chain_id: u64, neg_risk: bool) -> Option<ContractConfig> {
-    let exchange = match (chain_id, neg_risk) {
-        (137, false) => EXCHANGE_V2,
-        (137, true) => NEG_RISK_EXCHANGE_V2,
-        _ => return None,
-    };
+fn rounding_config(options: &OrderOptions) -> Result<&'static RoundConfig> {
+    let tick_size = options
+        .tick_size
+        .ok_or_else(|| PolyfillError::validation("Cannot create order without tick size"))?;
+    ROUNDING_CONFIG
+        .get(&tick_size)
+        .ok_or_else(|| PolyfillError::validation(format!("Unsupported tick size: {tick_size}")))
+}
 
+fn ctf_exchange(neg_risk: bool) -> &'static str {
+    if neg_risk {
+        NEG_RISK_EXCHANGE_V2
+    } else {
+        EXCHANGE_V2
+    }
+}
+
+/// Resolve the exchange and domain version together for Polygon orders.
+/// CTF requires a risk selection; all Protocol V2 positions use ExchangeV3.
+pub(crate) fn order_eip712_domain(
+    chain_id: u64,
+    options: &OrderOptions,
+) -> Result<alloy_sol_types::Eip712Domain> {
+    if chain_id != 137 {
+        return Err(PolyfillError::config(format!(
+            "Unsupported order chain: {chain_id}"
+        )));
+    }
+    let (exchange, version) = match (options.protocol, options.neg_risk) {
+        (OrderProtocol::Ctf, Some(neg_risk)) => (ctf_exchange(neg_risk), "2"),
+        (OrderProtocol::Ctf, None) => {
+            return Err(PolyfillError::validation(
+                "Cannot create CTF order without neg_risk",
+            ));
+        },
+        (OrderProtocol::V2, _) => ("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "3"),
+    };
+    let address = Address::from_str(exchange)
+        .map_err(|e| PolyfillError::config(format!("Invalid exchange address: {e}")))?;
+    Ok(alloy_sol_types::eip712_domain!(
+        name: "Polymarket CTF Exchange",
+        version: version,
+        chain_id: chain_id,
+        verifying_contract: address,
+    ))
+}
+
+/// Return the CTF contracts for `chain_id` and `neg_risk`, or None outside Polygon.
+pub fn get_contract_config(chain_id: u64, neg_risk: bool) -> Option<ContractConfig> {
+    if chain_id != 137 {
+        return None;
+    }
     Some(ContractConfig {
-        exchange: exchange.to_string(),
+        exchange: ctf_exchange(neg_risk).to_owned(),
         collateral: COLLATERAL_PUSD.to_string(),
         conditional_tokens: CONDITIONAL_TOKENS.to_string(),
     })
+}
+
+fn current_timestamp_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("Time went backwards")
+        .as_millis()
 }
 
 /// Generate a random seed for order salt
@@ -246,33 +299,19 @@ impl OrderBuilder {
         price: Decimal,
         options: &OrderOptions,
     ) -> Result<SignedOrderWithHash> {
-        let tick_size = options
-            .tick_size
-            .ok_or_else(|| PolyfillError::validation("Cannot create order without tick size"))?;
-
         let (maker_amount, taker_amount) =
-            self.get_market_order_amounts(order_args.amount, price, &ROUNDING_CONFIG[&tick_size]);
-
-        let neg_risk = options
-            .neg_risk
-            .ok_or_else(|| PolyfillError::validation("Cannot create order without neg_risk"))?;
-
-        let contract_config = get_contract_config(chain_id, neg_risk).ok_or_else(|| {
-            PolyfillError::config("No contract found with given chain_id and neg_risk")
-        })?;
-
-        let exchange_address = Address::from_str(&contract_config.exchange)
-            .map_err(|e| PolyfillError::config(format!("Invalid exchange address: {}", e)))?;
+            self.get_market_order_amounts(order_args.amount, price, rounding_config(options)?);
 
         self.build_signed_order(
-            order_args.token_id.clone(),
+            &order_args.token_id,
             Side::BUY,
             chain_id,
-            exchange_address,
+            options,
             maker_amount,
             taker_amount,
             0,
-            options.builder,
+            generate_seed(),
+            current_timestamp_ms(),
         )
     }
 
@@ -284,37 +323,23 @@ impl OrderBuilder {
         expiration: u64,
         options: &OrderOptions,
     ) -> Result<SignedOrderWithHash> {
-        let tick_size = options
-            .tick_size
-            .ok_or_else(|| PolyfillError::validation("Cannot create order without tick size"))?;
-
         let (maker_amount, taker_amount) = self.get_order_amounts(
             order_args.side,
             order_args.size,
             order_args.price,
-            &ROUNDING_CONFIG[&tick_size],
+            rounding_config(options)?,
         );
 
-        let neg_risk = options
-            .neg_risk
-            .ok_or_else(|| PolyfillError::validation("Cannot create order without neg_risk"))?;
-
-        let contract_config = get_contract_config(chain_id, neg_risk).ok_or_else(|| {
-            PolyfillError::config("No contract found with given chain_id and neg_risk")
-        })?;
-
-        let exchange_address = Address::from_str(&contract_config.exchange)
-            .map_err(|e| PolyfillError::config(format!("Invalid exchange address: {}", e)))?;
-
         self.build_signed_order(
-            order_args.token_id.clone(),
+            &order_args.token_id,
             order_args.side,
             chain_id,
-            exchange_address,
+            options,
             maker_amount,
             taker_amount,
             expiration,
-            options.builder,
+            generate_seed(),
+            current_timestamp_ms(),
         )
     }
 
@@ -322,22 +347,17 @@ impl OrderBuilder {
     #[allow(clippy::too_many_arguments)]
     fn build_signed_order(
         &self,
-        token_id: String,
+        token_id: &str,
         side: Side,
         chain_id: u64,
-        exchange: Address,
+        options: &OrderOptions,
         maker_amount: u32,
         taker_amount: u32,
         expiration: u64,
-        builder: B256,
+        seed: u64,
+        timestamp: u128,
     ) -> Result<SignedOrderWithHash> {
-        let seed = generate_seed();
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_millis();
-        let zero_hash = B256::ZERO;
-        let u256_token_id = U256::from_str_radix(&token_id, 10)
+        let u256_token_id = U256::from_str_radix(token_id, 10)
             .map_err(|e| PolyfillError::validation(format!("Incorrect tokenId format: {}", e)))?;
 
         let order = crate::auth::Order {
@@ -350,28 +370,28 @@ impl OrderBuilder {
             side: side as u8,
             signatureType: self.sig_type as u8,
             timestamp: U256::from(timestamp),
-            metadata: zero_hash,
-            builder,
+            metadata: B256::ZERO,
+            builder: options.builder,
         };
 
-        let expected_order_id = hash_order_message(order.clone(), chain_id, exchange)?;
-        let signature = sign_order_message(&self.signer, order, chain_id, exchange)?;
+        let (expected_order_id, signature) =
+            sign_order_message(&self.signer, &order, chain_id, options)?;
 
         Ok(SignedOrderWithHash {
             expected_order_id,
             order: SignedOrderRequest {
                 salt: seed,
-                maker: self.funder.to_checksum(None),
-                signer: self.signer.address().to_checksum(None),
-                token_id,
+                maker: order.maker.to_checksum(None),
+                signer: order.signer.to_checksum(None),
+                token_id: token_id.to_owned(),
                 maker_amount: maker_amount.to_string(),
                 taker_amount: taker_amount.to_string(),
                 expiration: expiration.to_string(),
                 side: side.as_str().to_string(),
-                signature_type: self.sig_type as u8,
+                signature_type: order.signatureType,
                 timestamp: timestamp.to_string(),
-                metadata: zero_hash.to_string(),
-                builder: builder.to_string(),
+                metadata: order.metadata.to_string(),
+                builder: order.builder.to_string(),
                 signature,
             },
         })
@@ -449,6 +469,27 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_tick_size_is_rejected_before_signing() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, None, None);
+        let mut options = OrderOptions::new(OrderProtocol::V2);
+        options.tick_size = Some(Decimal::new(5, 3));
+        let price = Decimal::new(5, 1);
+        let limit = OrderArgs::new("123456", price, Decimal::from(5), Side::BUY);
+        let market = MarketOrderArgs {
+            token_id: "123456".to_owned(),
+            amount: Decimal::from(5),
+        };
+
+        for result in [
+            builder.create_order(137, &limit, 0, &options),
+            builder.create_market_order(137, &market, price, &options),
+        ] {
+            assert!(matches!(result, Err(PolyfillError::Validation { .. })));
+        }
+    }
+
+    #[test]
     fn test_signed_order_timestamp_is_millis_and_expiration_is_wire_only() {
         let signer: PrivateKeySigner =
             "0x1234567890123456789012345678901234567890123456789012345678901234"
@@ -462,6 +503,7 @@ mod tests {
             Side::BUY,
         );
         let options = OrderOptions {
+            protocol: OrderProtocol::Ctf,
             tick_size: Some(Decimal::from_str("0.01").unwrap()),
             neg_risk: Some(false),
             builder: B256::ZERO,
@@ -495,59 +537,94 @@ mod tests {
     }
 
     #[test]
-    fn test_signed_order_uses_nonzero_builder() {
-        let signer: PrivateKeySigner =
-            "0x1234567890123456789012345678901234567890123456789012345678901234"
-                .parse()
+    fn signing_domains_match_independent_vectors_before_post() {
+        // eth-account 0.13.7: Account.sign_message(encode_typed_data(domain, types, message)).
+        // Reuse the same synthetic decimal ID so only the signing domain changes.
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, None, None);
+        let id = "987654321012345678909876543210123456789098765432101234567890";
+        let vectors = [
+            (
+                "v1",
+                Some(false),
+                "0xc8418207db1ca68ca71e0f67ecd440fab5e791df922cdaa8a810965805d12b2e",
+                concat!(
+                    "0xf9a7a95054bfaca8cc56e22a07d7969d9d55cfff802ccd344f9961018b578464",
+                    "109b53094a34f8c17459078ecae12061d5d6c1dcbf92316b68f59864fd5b56871c"
+                ),
+            ),
+            (
+                "v1",
+                Some(true),
+                "0x0571a1f4995938a8790f31aeb510c8a23c6f9b77be084413171137585821dba0",
+                concat!(
+                    "0xcd6b12a67ba7f69290f73d339b0a1bca228175f03c93b2ab05131109c25f01ba",
+                    "71c1dea8d8a7dd7c62e86ab9ac9dea00c3c6a85883ec4fdb1efb3b0deb8f3c4f1c"
+                ),
+            ),
+            (
+                "v2",
+                None,
+                "0x61f966134d5784d85cc38d6d50773a5756fea73d43dd4f5260ec04f4ddaf1e18",
+                concat!(
+                    "0x4b2b4998943e09b06d95857adb1302dfde2d22e37c3897a3351589a9927c0fa0",
+                    "67fdbfbc9e5374582ad08686de7eccc12008e04551b7fdaf642542014ce11c851c"
+                ),
+            ),
+        ];
+        for (version, neg_risk, expected_id, signature) in vectors {
+            let options = OrderOptions {
+                protocol: version.parse().unwrap(),
+                tick_size: None,
+                neg_risk,
+                builder: B256::from([7; 32]),
+            };
+            let signed = builder
+                .build_signed_order(
+                    id,
+                    Side::BUY,
+                    137,
+                    &options,
+                    1_000_000,
+                    2_000_000,
+                    0,
+                    12_345_678_901,
+                    1_777_000_000_123,
+                )
                 .unwrap();
-        let order_builder = OrderBuilder::new(signer, None, None);
-        let builder = B256::from([7; 32]);
-        let order = order_builder
-            .build_signed_order(
-                "123456".to_string(),
-                Side::BUY,
-                137,
-                Address::from_str(EXCHANGE_V2).unwrap(),
-                1_000_000,
-                2_000_000,
-                0,
-                builder,
-            )
-            .unwrap();
-
-        assert_eq!(
-            order.order.builder,
-            "0x0707070707070707070707070707070707070707070707070707070707070707"
-        );
-        assert_eq!(
-            order.order.metadata,
-            "0x0000000000000000000000000000000000000000000000000000000000000000"
-        );
+            assert_eq!(signed.expected_order_id, expected_id);
+            assert_eq!(signed.order.signature, signature);
+            assert_eq!(signed.order.token_id, id);
+            assert_eq!(signed.order.builder, options.builder.to_string());
+            assert_eq!(signed.order.metadata, B256::ZERO.to_string());
+        }
     }
 
     #[test]
-    fn test_signed_order_includes_expected_order_id() {
-        let signer: PrivateKeySigner =
-            "0x1234567890123456789012345678901234567890123456789012345678901234"
-                .parse()
-                .unwrap();
-        let order_builder = OrderBuilder::new(signer, None, None);
-        let signed = order_builder
-            .build_signed_order(
-                "123456".to_string(),
-                Side::BUY,
-                137,
-                Address::from_str(EXCHANGE_V2).unwrap(),
-                1_000_000,
-                2_000_000,
-                0,
-                B256::ZERO,
-            )
-            .unwrap();
+    fn unsupported_versions_cannot_construct_signing_options() {
+        for version in ["", "v3", "2", "3", "V2", "v1 "] {
+            assert!(matches!(
+                version.parse::<OrderProtocol>().map(OrderOptions::new),
+                Err(PolyfillError::UnsupportedProtocolVersion(value)) if value == version
+            ));
+        }
+    }
 
-        assert!(signed.expected_order_id.starts_with("0x"));
-        assert_eq!(signed.expected_order_id.len(), 66);
-        assert_eq!(signed.order.signature.len(), 132);
+    #[test]
+    fn signing_domain_rejects_missing_ctf_risk_and_unsupported_chains() {
+        let ctf = OrderOptions::new(OrderProtocol::Ctf);
+        assert!(matches!(
+            order_eip712_domain(137, &ctf),
+            Err(PolyfillError::Validation { .. })
+        ));
+        let mut v2 = OrderOptions::new(OrderProtocol::V2);
+        assert!(matches!(
+            order_eip712_domain(1, &v2),
+            Err(PolyfillError::Config { .. })
+        ));
+        let domain = order_eip712_domain(137, &v2).unwrap();
+        v2.neg_risk = Some(true);
+        assert_eq!(order_eip712_domain(137, &v2).unwrap(), domain);
     }
 
     #[test]
