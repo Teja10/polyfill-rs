@@ -101,12 +101,12 @@ async fn main() -> Result<()> {
         Side::BUY,
     );
     let signed_order = client.create_order(&order_args, 0, &options).await?;
-    let body = PostOrder::with_post_only(
+    let body = PostOrder::new(
         signed_order.order.clone(),
         api_creds.api_key.clone(),
         OrderType::GTC,
         true,
-    );
+    )?;
     verify_v2_body(&body)?;
     println!("V1-field absence check: taker=false nonce=false feeRateBps=false");
 

@@ -6,11 +6,18 @@
 //!
 //! Required environment variables:
 //! - PRIVATE_KEY: Ethereum private key for signing orders
+//! - MINIMUM_MARKET_BUY_CASH: applicable USD minimum for the test market
+//! - MARKET_BUY_MAX_PRICE: explicit maximum USD per share, strictly between 0 and 1.
+//!   The displayed ask is only a snapshot. Filling across levels and rounding shares
+//!   down can raise the signed cash per share. The SDK rejects orders above your cap.
 //! - POLYMARKET_API_KEY: API key (optional, will be derived if not set)
 //! - POLYMARKET_SECRET: API secret (optional, will be derived if not set)
 //! - POLYMARKET_PASSPHRASE: API passphrase (optional, will be derived if not set)
 
-use polyfill_rs::{calculate_taker_fee, ClobClient, OrderArgs, OrderType, Result, Side};
+use polyfill_rs::{
+    calculate_taker_fee, ClobClient, MarketOrderArgs, OrderArgs, OrderType, Result, Side,
+};
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tracing::{error, info, warn};
 
@@ -41,14 +48,21 @@ async fn main() -> Result<()> {
     info!("\n[Part B] Live Order Submission Test");
     info!("------------------------------------");
 
-    match setup_authenticated_client().await {
-        Ok(auth_client) => {
-            test_order_submission(&auth_client).await?;
-        },
-        Err(e) => {
-            warn!("Skipping order submission test: {}", e);
-            warn!("Set PRIVATE_KEY environment variable to enable order testing");
-        },
+    if let Ok(private_key) = std::env::var("PRIVATE_KEY") {
+        let buy = market_buy_args(
+            std::env::var("MARKET_BUY_MAX_PRICE").ok().as_deref(),
+            std::env::var("MINIMUM_MARKET_BUY_CASH").ok().as_deref(),
+        )?;
+        info!(
+            "Live market BUY: ${} at most ${} per share",
+            buy.amount, buy.max_price
+        );
+        match setup_authenticated_client(&private_key).await {
+            Ok(auth_client) => test_order_submission(&auth_client, &buy).await?,
+            Err(e) => warn!("Skipping order submission test: {}", e),
+        }
+    } else {
+        warn!("Set PRIVATE_KEY environment variable to enable order testing");
     }
 
     info!("\nFee test completed successfully!");
@@ -119,14 +133,34 @@ async fn estimate_fees_from_market_info(client: &ClobClient) -> Result<()> {
     Ok(())
 }
 
-/// Set up authenticated client for order submission
-async fn setup_authenticated_client() -> std::result::Result<ClobClient, String> {
-    let private_key = std::env::var("PRIVATE_KEY").map_err(|_| "PRIVATE_KEY not set")?;
+fn market_buy_args(max_price: Option<&str>, cash: Option<&str>) -> Result<MarketOrderArgs> {
+    let max_price = max_price
+        .and_then(|value| Decimal::from_str_exact(value).ok())
+        .filter(|price| *price > Decimal::ZERO && *price < Decimal::ONE)
+        .ok_or_else(|| {
+            polyfill_rs::PolyfillError::validation(
+                "Set MARKET_BUY_MAX_PRICE to a decimal strictly between 0 and 1",
+            )
+        })?;
+    let amount = cash
+        .and_then(|value| Decimal::from_str_exact(value).ok())
+        .filter(|amount| *amount > dec!(0) && amount.normalize().scale() <= 2)
+        .ok_or_else(|| {
+            polyfill_rs::PolyfillError::validation("Set MINIMUM_MARKET_BUY_CASH in whole cents")
+        })?;
+    Ok(MarketOrderArgs {
+        token_id: GREENLAND_YES_TOKEN.to_owned(),
+        amount,
+        max_price,
+    })
+}
 
+/// Set up authenticated client for order submission
+async fn setup_authenticated_client(private_key: &str) -> std::result::Result<ClobClient, String> {
     // Create client with L1 headers for order signing
     let mut client = ClobClient::with_l1_headers(
         "https://clob.polymarket.com",
-        &private_key,
+        private_key,
         137, // Polygon mainnet
     );
 
@@ -178,18 +212,16 @@ async fn setup_authenticated_client() -> std::result::Result<ClobClient, String>
 }
 
 /// Test maker and taker order submission
-async fn test_order_submission(client: &ClobClient) -> Result<()> {
+async fn test_order_submission(client: &ClobClient, buy: &MarketOrderArgs) -> Result<()> {
     info!("Testing order submission on Greenland market...");
 
     // Get order book to find current prices
     let order_book = client.get_order_book(GREENLAND_YES_TOKEN).await?;
 
-    if order_book.asks.is_empty() {
+    let Some(best_ask) = order_book.asks.iter().min_by_key(|ask| ask.price) else {
         warn!("No asks in order book, skipping taker order test");
         return Ok(());
-    }
-
-    let best_ask = &order_book.asks[0];
+    };
     let best_bid = order_book.bids.first();
 
     info!(
@@ -211,10 +243,11 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
         })
         .ok_or_else(|| polyfill_rs::PolyfillError::validation("Greenland market not found"))?;
     let market_info = client.get_clob_market_info(&market.condition_id).await?;
-    let options = market_info.order_options(&market.condition_id, GREENLAND_YES_TOKEN)?;
+    let mut options = market_info.order_options(&market.condition_id, GREENLAND_YES_TOKEN)?;
+    options.minimum_market_buy_cash = Some(buy.amount);
     let tick_size = market_info.minimum_tick_size;
     info!("  Tick size: {}", tick_size);
-    let min_size = dec!(5);
+    let min_size = market_info.minimum_order_size;
 
     // Test 1: Maker order (passive, resting on book)
     info!("\n  [Test 1] Maker Order");
@@ -261,20 +294,13 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
     // Test 2: Taker order (crossing, taking liquidity)
     info!("\n  [Test 2] Taker Order");
 
-    let taker_price = best_ask.price;
-    let estimated_fee = calculate_taker_fee(
-        min_size * taker_price,
-        taker_price,
-        &market_info.fee_details,
-    );
+    let estimated_fee = calculate_taker_fee(buy.amount, best_ask.price, &market_info.fee_details);
     info!(
-        "    Price: {}, estimated fee for order: {}",
-        taker_price, estimated_fee
+        "    Displayed ask: {}, estimated fee at ask: {}, maximum signed USD/share: {}",
+        best_ask.price, estimated_fee, buy.max_price
     );
 
-    let taker_order_args = OrderArgs::new(GREENLAND_YES_TOKEN, taker_price, min_size, Side::BUY);
-
-    match client.create_order(&taker_order_args, 0, &options).await {
+    match client.create_market_order(buy, &options).await {
         Ok(signed_order) => {
             info!("    Created taker order: salt={}", signed_order.order.salt);
 
@@ -306,4 +332,46 @@ async fn test_order_submission(client: &ClobClient) -> Result<()> {
 
     info!("\nOrder submission tests completed!");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::B256;
+    use alloy_signer_local::PrivateKeySigner;
+    use polyfill_rs::{orders::OrderBuilder, OrderOptions, OrderProtocol};
+
+    #[test]
+    fn requires_an_exact_in_range_ceiling() {
+        for cap in [
+            None,
+            Some(""),
+            Some("invalid"),
+            Some("-0.01"),
+            Some("0"),
+            Some("1"),
+            Some("1.01"),
+            Some("0.52000205941409668949183957169"),
+        ] {
+            assert!(market_buy_args(cap, Some("1.01")).is_err(), "{cap:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_ceiling_must_cover_the_rounded_signed_price() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, None, None);
+        let options = OrderOptions {
+            tick_size: Some(dec!(0.01)),
+            minimum_market_buy_cash: Some(dec!(1.01)),
+            ..OrderOptions::new(OrderProtocol::V2)
+        };
+        let sign = |cap| {
+            let buy = market_buy_args(Some(cap), Some("1.01")).unwrap();
+            builder.create_market_order(137, &buy, dec!(0.52), &options)
+        };
+        assert!(sign("0.52").is_err());
+        assert!(sign("0.520001").is_err());
+        assert!(sign("0.52001").is_ok());
+    }
 }

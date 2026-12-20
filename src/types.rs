@@ -545,6 +545,10 @@ pub struct OrderOptions {
     /// Explicit market protocol; never inferred from the asset ID.
     pub protocol: OrderProtocol,
     pub tick_size: Option<Decimal>,
+    /// Minimum shares from CLOB market metadata (`mos`).
+    pub minimum_order_size: Option<Decimal>,
+    /// Applicable minimum USD spend, supplied separately for market buys.
+    pub minimum_market_buy_cash: Option<Decimal>,
     pub neg_risk: Option<bool>,
     pub builder: B256,
 }
@@ -555,6 +559,8 @@ impl OrderOptions {
         Self {
             protocol,
             tick_size: None,
+            minimum_order_size: None,
+            minimum_market_buy_cash: None,
             neg_risk: None,
             builder: B256::ZERO,
         }
@@ -566,20 +572,25 @@ impl OrderOptions {
 pub struct MarketOrderArgs {
     pub token_id: String,
     pub amount: Decimal,
+    /// Inclusive ceiling on signed USD per share after rounding, strictly between zero and one.
+    pub max_price: Decimal,
 }
 
-/// Signed order request ready for submission
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Signed order request ready for submission. Keep the input denomination
+/// locally: the wire amounts alone cannot distinguish cash and share targets.
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedOrderRequest {
+    #[serde(skip)]
+    pub(crate) market_buy: bool,
     pub salt: u64,
     pub maker: String,
     pub signer: String,
-    pub token_id: String,
-    pub maker_amount: String,
-    pub taker_amount: String,
+    pub(crate) token_id: String,
+    pub(crate) maker_amount: String,
+    pub(crate) taker_amount: String,
     pub expiration: String,
-    pub side: String,
+    pub(crate) side: String,
     pub signature_type: u8,
     pub timestamp: String,
     pub metadata: String,
@@ -587,48 +598,119 @@ pub struct SignedOrderRequest {
     pub signature: String,
 }
 
+impl SignedOrderRequest {
+    /// Return the signed market asset identifier.
+    pub fn token_id(&self) -> &str {
+        &self.token_id
+    }
+
+    /// Return the signed maker amount in base units.
+    pub fn maker_amount(&self) -> &str {
+        &self.maker_amount
+    }
+
+    /// Return the signed taker amount in base units.
+    pub fn taker_amount(&self) -> &str {
+        &self.taker_amount
+    }
+
+    /// Return the signed wire side (`BUY` or `SELL`).
+    pub fn side(&self) -> &str {
+        &self.side
+    }
+}
+
 /// Signed order request plus the deterministic CLOB V2 order hash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SignedOrderWithHash {
     pub order: SignedOrderRequest,
     pub expected_order_id: String,
 }
 
-/// Post order wrapper
+pub(crate) fn unix_seconds() -> Result<u64> {
+    u64::try_from(Utc::now().timestamp())
+        .map_err(|_| crate::errors::PolyfillError::validation("System clock before Unix epoch"))
+}
+
+pub(crate) fn validate_gtd(expiration: u64, now: u64) -> Result<()> {
+    if expiration.saturating_sub(now) < 180 {
+        return Err(crate::errors::PolyfillError::validation(
+            "GTD expiration must be at least 180 seconds in the future",
+        ));
+    }
+    Ok(())
+}
+
+/// Return the GTD Unix expiration for a desired effective lifetime in seconds.
+/// The exchange expires orders about 60 seconds early. Reject lifetimes below
+/// two minutes and timestamps that cannot be represented.
+pub fn gtd_expiration(now: u64, lifetime_seconds: u64) -> Result<u64> {
+    let expiration = now
+        .checked_add(lifetime_seconds)
+        .and_then(|time| time.checked_add(60))
+        .ok_or_else(|| crate::errors::PolyfillError::validation("GTD expiration overflow"))?;
+    validate_gtd(expiration, now)?;
+    Ok(expiration)
+}
+
+/// Validated order body, ready for authentication.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostOrder {
-    pub order: SignedOrderRequest,
-    pub owner: String,
-    pub order_type: OrderType,
-    pub defer_exec: bool,
-    pub post_only: bool,
+    order: SignedOrderRequest,
+    owner: String,
+    order_type: OrderType,
+    defer_exec: bool,
+    post_only: bool,
 }
 
 impl PostOrder {
-    pub fn new(order: SignedOrderRequest, owner: String, order_type: OrderType) -> Self {
-        Self {
-            order,
-            owner,
-            order_type,
-            defer_exec: false,
-            post_only: false,
-        }
-    }
-
-    pub fn with_post_only(
+    /// Build a body for `owner`, rejecting incompatible order types,
+    /// post-only flags and expired or too-near GTD deadlines.
+    pub fn new(
         order: SignedOrderRequest,
         owner: String,
         order_type: OrderType,
         post_only: bool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Self::at(order, owner, order_type, post_only, unix_seconds()?)
+    }
+
+    pub(crate) fn at(
+        mut order: SignedOrderRequest,
+        owner: String,
+        order_type: OrderType,
+        post_only: bool,
+        now: u64,
+    ) -> Result<Self> {
+        use crate::errors::PolyfillError;
+
+        let immediate = matches!(order_type, OrderType::FAK | OrderType::FOK);
+        if post_only && immediate {
+            return Err(PolyfillError::validation("Post-only requires GTC or GTD"));
+        }
+        if order.side == "BUY" && order.market_buy != immediate {
+            return Err(PolyfillError::validation(
+                "Immediate buys require cash; resting buys require shares",
+            ));
+        }
+        if order_type == OrderType::GTD {
+            let expiration = order
+                .expiration
+                .parse::<u64>()
+                .map_err(|_| PolyfillError::validation("Invalid GTD Unix expiration"))?;
+            validate_gtd(expiration, now)?;
+        } else {
+            order.expiration.clear();
+            order.expiration.push('0');
+        }
+        Ok(Self {
             order,
             owner,
             order_type,
             defer_exec: false,
             post_only,
-        }
+        })
     }
 }
 
@@ -657,6 +739,7 @@ mod signed_order_tests {
 
     fn signed_order_request() -> SignedOrderRequest {
         SignedOrderRequest {
+            market_buy: false,
             salt: 123,
             maker: "0x0000000000000000000000000000000000000001".to_string(),
             signer: "0x0000000000000000000000000000000000000002".to_string(),
@@ -672,6 +755,42 @@ mod signed_order_tests {
             builder: "0x0000000000000000000000000000000000000000000000000000000000000000"
                 .to_string(),
             signature: "0xsig".to_string(),
+        }
+    }
+
+    #[test]
+    fn gtd_boundary_and_effective_lifetime() {
+        let now = 1_800_000_000;
+        assert_eq!(gtd_expiration(now, 120).unwrap(), now + 180);
+        assert!(gtd_expiration(now, 119).is_err());
+        assert!(gtd_expiration(u64::MAX - 120, 120).is_err());
+        let mut order = signed_order_request();
+        for expiration in ["invalid".into(), "0".into(), (now + 179).to_string()] {
+            order.expiration = expiration;
+            assert!(
+                PostOrder::at(order.clone(), String::new(), OrderType::GTD, true, now).is_err()
+            );
+        }
+        order.expiration = (now + 180).to_string();
+        let body = PostOrder::at(order.clone(), String::new(), OrderType::GTD, true, now).unwrap();
+        assert_eq!(body.order.expiration, order.expiration);
+        assert!(PostOrder::at(order, String::new(), OrderType::GTD, false, now + 1).is_err());
+    }
+
+    #[test]
+    fn non_gtd_clears_expiration_and_checks_input_denomination() {
+        let mut order = signed_order_request();
+        order.expiration = "1900000000".into();
+        for kind in [OrderType::GTC, OrderType::FOK, OrderType::FAK] {
+            order.market_buy = kind != OrderType::GTC;
+            let body = PostOrder::at(order.clone(), String::new(), kind, false, 100).unwrap();
+            assert_eq!(body.order.expiration, "0");
+            assert_eq!(
+                PostOrder::at(order.clone(), String::new(), kind, true, 100).is_ok(),
+                kind == OrderType::GTC
+            );
+            order.market_buy = !order.market_buy;
+            assert!(PostOrder::at(order.clone(), String::new(), kind, false, 100).is_err());
         }
     }
 
@@ -706,11 +825,15 @@ mod signed_order_tests {
 
     #[test]
     fn post_order_serializes_v2_order_body() {
-        let value = serde_json::to_value(PostOrder::new(
-            signed_order_request(),
-            "owner-key".to_string(),
-            OrderType::GTC,
-        ))
+        let value = serde_json::to_value(
+            PostOrder::new(
+                signed_order_request(),
+                "owner-key".to_string(),
+                OrderType::GTC,
+                false,
+            )
+            .unwrap(),
+        )
         .unwrap();
 
         assert_eq!(
@@ -746,12 +869,15 @@ mod signed_order_tests {
 
     #[test]
     fn post_order_serializes_post_only_v2_order_body() {
-        let value = serde_json::to_value(PostOrder::with_post_only(
-            signed_order_request(),
-            "owner-key".to_string(),
-            OrderType::GTC,
-            true,
-        ))
+        let value = serde_json::to_value(
+            PostOrder::new(
+                signed_order_request(),
+                "owner-key".to_string(),
+                OrderType::GTC,
+                true,
+            )
+            .unwrap(),
+        )
         .unwrap();
 
         assert_eq!(
@@ -920,6 +1046,7 @@ impl ClobMarketDetails {
         }
         Ok(OrderOptions {
             tick_size: Some(self.minimum_tick_size),
+            minimum_order_size: Some(self.minimum_order_size),
             neg_risk: self.neg_risk,
             ..OrderOptions::new(protocol)
         })
@@ -1452,6 +1579,13 @@ pub struct BookParams {
 
 #[derive(Debug, Deserialize)]
 pub struct OrderBookSummary {
+    /// The book omits `version` for CTF and reports `"v2"` for Protocol V2.
+    #[serde(
+        rename = "version",
+        default = "ctf_book",
+        deserialize_with = "book_protocol"
+    )]
+    pub protocol: OrderProtocol,
     pub market: String,
     pub asset_id: String,
     pub hash: String,
@@ -1464,6 +1598,19 @@ pub struct OrderBookSummary {
     #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
     pub tick_size: Decimal,
     pub neg_risk: bool,
+}
+
+fn ctf_book() -> OrderProtocol {
+    OrderProtocol::Ctf
+}
+
+fn book_protocol<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<OrderProtocol, D::Error> {
+    match String::deserialize(deserializer)?.as_str() {
+        "v2" => Ok(OrderProtocol::V2),
+        version => Err(serde::de::Error::unknown_variant(version, &["v2"])),
+    }
 }
 
 #[derive(Debug, Deserialize)]

@@ -13,10 +13,7 @@ use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use rand::Rng;
 use rust_decimal::Decimal;
-use rust_decimal::RoundingStrategy::{AwayFromZero, MidpointTowardZero, ToZero};
-use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Signature types for orders
@@ -30,11 +27,11 @@ pub enum SigType {
     PolyGnosisSafe = 2,
 }
 
-/// Rounding configuration for different tick sizes
-pub struct RoundConfig {
-    price: u32,
-    size: u32,
-    amount: u32,
+/// Validated six-decimal units. Only market buys target cash instead of shares.
+struct OrderAmounts {
+    maker: u64,
+    taker: u64,
+    market_buy: bool,
 }
 
 /// Contract configuration
@@ -58,51 +55,99 @@ pub struct OrderBuilder {
     funder: Address,
 }
 
-/// Rounding configurations for different tick sizes
-static ROUNDING_CONFIG: LazyLock<HashMap<Decimal, RoundConfig>> = LazyLock::new(|| {
-    HashMap::from([
-        (
-            Decimal::from_str("0.1").unwrap(),
-            RoundConfig {
-                price: 1,
-                size: 2,
-                amount: 3,
-            },
-        ),
-        (
-            Decimal::from_str("0.01").unwrap(),
-            RoundConfig {
-                price: 2,
-                size: 2,
-                amount: 4,
-            },
-        ),
-        (
-            Decimal::from_str("0.001").unwrap(),
-            RoundConfig {
-                price: 3,
-                size: 2,
-                amount: 5,
-            },
-        ),
-        (
-            Decimal::from_str("0.0001").unwrap(),
-            RoundConfig {
-                price: 4,
-                size: 2,
-                amount: 6,
-            },
-        ),
-    ])
-});
-
-fn rounding_config(options: &OrderOptions) -> Result<&'static RoundConfig> {
-    let tick_size = options
+/// Prices are always representable in ten-thousandths. The second result is
+/// the smallest allowed market-buy share increment in millionths of a share.
+fn price_grid(price: Decimal, options: &OrderOptions) -> Result<(u64, u64)> {
+    let tick = options
         .tick_size
-        .ok_or_else(|| PolyfillError::validation("Cannot create order without tick size"))?;
-    ROUNDING_CONFIG
-        .get(&tick_size)
-        .ok_or_else(|| PolyfillError::validation(format!("Unsupported tick size: {tick_size}")))
+        .ok_or_else(|| PolyfillError::validation("Missing tick size"))?;
+    let tick_units = scaled_units(tick, 4)?;
+    let quantum = match tick_units {
+        1000 | 100 | 10 | 1 => tick_units,
+        50 => 10,
+        25 => 1,
+        _ => {
+            return Err(PolyfillError::validation(format!(
+                "Unsupported tick size: {tick}"
+            )))
+        },
+    };
+    let units = scaled_units(price, 4)?;
+    if units >= 10_000 || units % tick_units != 0 {
+        return Err(PolyfillError::validation(format!(
+            "Price {price} is off grid for tick {tick}"
+        )));
+    }
+    Ok((units, quantum))
+}
+
+fn amount_overflow() -> PolyfillError {
+    PolyfillError::validation("Order amount exceeds supported range")
+}
+
+fn scaled_units(value: Decimal, decimals: u32) -> Result<u64> {
+    let value = value.normalize();
+    if value <= Decimal::ZERO || value.scale() > decimals {
+        return Err(PolyfillError::validation(format!(
+            "Expected positive value with at most {decimals} decimals, got {value}"
+        )));
+    }
+    u64::try_from(value.mantissa())
+        .ok()
+        .and_then(|n| n.checked_mul(10_u64.pow(decimals - value.scale())))
+        .ok_or_else(amount_overflow)
+}
+
+fn input_units(value: Decimal, minimum: Option<Decimal>, unit: &str) -> Result<u64> {
+    let minimum = minimum
+        .filter(|min| *min > Decimal::ZERO)
+        .ok_or_else(|| PolyfillError::validation(format!("Missing positive minimum in {unit}")))?;
+    if value < minimum {
+        return Err(PolyfillError::validation(format!(
+            "Order below minimum {minimum} {unit}"
+        )));
+    }
+    scaled_units(value, 2)?
+        .checked_mul(10_000)
+        .ok_or_else(amount_overflow)
+}
+
+impl OrderAmounts {
+    fn limit(args: &OrderArgs, options: &OrderOptions) -> Result<Self> {
+        let (price, _) = price_grid(args.price, options)?;
+        let shares = input_units(args.size, options.minimum_order_size, "shares")?;
+        // Shares are multiples of 10_000 and price is below 10_000, so this is exact
+        // and the result cannot exceed shares.
+        let cash = (shares / 10_000) * price;
+        let (maker, taker) = match args.side {
+            Side::BUY => (cash, shares),
+            Side::SELL => (shares, cash),
+        };
+        Ok(Self {
+            maker,
+            taker,
+            market_buy: false,
+        })
+    }
+
+    fn market_buy(amount: Decimal, price: Decimal, options: &OrderOptions) -> Result<Self> {
+        let (price, quantum) = price_grid(price, options)?;
+        let cash = input_units(amount, options.minimum_market_buy_cash, "USD")?;
+        // Widen before scaling; integer division floors only the derived share count.
+        let numerator = u128::from(cash) * 10_000;
+        let shares = u64::try_from(numerator / u128::from(price)).map_err(|_| amount_overflow())?;
+        let shares = shares - shares % quantum;
+        if numerator >= u128::from(shares) * u128::from(price + 1) {
+            return Err(PolyfillError::validation(
+                "Market buy rounding crosses the next price increment",
+            ));
+        }
+        Ok(Self {
+            maker: cash,
+            taker: shares,
+            market_buy: true,
+        })
+    }
 }
 
 fn ctf_exchange(neg_risk: bool) -> &'static str {
@@ -173,15 +218,6 @@ fn generate_seed() -> u64 {
     (timestamp as f64 * y) as u64
 }
 
-/// Convert decimal to token units (multiply by 1e6)
-fn decimal_to_token_u32(amt: Decimal) -> u32 {
-    let mut amt = Decimal::from_scientific("1e6").expect("1e6 is not scientific") * amt;
-    if amt.scale() > 0 {
-        amt = amt.round_dp_with_strategy(0, MidpointTowardZero);
-    }
-    amt.try_into().expect("Couldn't round decimal to integer")
-}
-
 impl OrderBuilder {
     /// Create a new order builder
     pub fn new(
@@ -204,79 +240,24 @@ impl OrderBuilder {
         self.sig_type as u8
     }
 
-    /// Fix amount rounding according to configuration
-    fn fix_amount_rounding(&self, mut amt: Decimal, round_config: &RoundConfig) -> Decimal {
-        if amt.scale() > round_config.amount {
-            amt = amt.round_dp_with_strategy(round_config.amount + 4, AwayFromZero);
-            if amt.scale() > round_config.amount {
-                amt = amt.round_dp_with_strategy(round_config.amount, ToZero);
-            }
-        }
-        amt
-    }
-
-    /// Get order amounts (maker and taker) for a regular order
-    fn get_order_amounts(
-        &self,
-        side: Side,
-        size: Decimal,
-        price: Decimal,
-        round_config: &RoundConfig,
-    ) -> (u32, u32) {
-        let raw_price = price.round_dp_with_strategy(round_config.price, MidpointTowardZero);
-
-        match side {
-            Side::BUY => {
-                let raw_taker_amt = size.round_dp_with_strategy(round_config.size, ToZero);
-                let raw_maker_amt = raw_taker_amt * raw_price;
-                let raw_maker_amt = self.fix_amount_rounding(raw_maker_amt, round_config);
-                (
-                    decimal_to_token_u32(raw_maker_amt),
-                    decimal_to_token_u32(raw_taker_amt),
-                )
-            },
-            Side::SELL => {
-                let raw_maker_amt = size.round_dp_with_strategy(round_config.size, ToZero);
-                let raw_taker_amt = raw_maker_amt * raw_price;
-                let raw_taker_amt = self.fix_amount_rounding(raw_taker_amt, round_config);
-
-                (
-                    decimal_to_token_u32(raw_maker_amt),
-                    decimal_to_token_u32(raw_taker_amt),
-                )
-            },
-        }
-    }
-
-    /// Get order amounts for a market order
-    fn get_market_order_amounts(
-        &self,
-        amount: Decimal,
-        price: Decimal,
-        round_config: &RoundConfig,
-    ) -> (u32, u32) {
-        let raw_maker_amt = amount.round_dp_with_strategy(round_config.size, ToZero);
-        let raw_price = price.round_dp_with_strategy(round_config.price, MidpointTowardZero);
-
-        let raw_taker_amt = raw_maker_amt / raw_price;
-        let raw_taker_amt = self.fix_amount_rounding(raw_taker_amt, round_config);
-
-        (
-            decimal_to_token_u32(raw_maker_amt),
-            decimal_to_token_u32(raw_taker_amt),
-        )
-    }
-
-    /// Calculate market price from order book levels
+    /// Return the marginal ask for a USD spend, walking best-first asks.
+    /// Reject invalid levels, arithmetic overflow and insufficient liquidity.
     pub fn calculate_market_price(
         &self,
-        positions: &[crate::types::BookLevel],
+        positions: &[crate::types::OrderSummary],
         amount_to_match: Decimal,
     ) -> Result<Decimal> {
         let mut sum = Decimal::ZERO;
 
         for level in positions {
-            sum += level.size * level.price;
+            if level.price <= Decimal::ZERO || level.size <= Decimal::ZERO {
+                return Err(PolyfillError::validation("Invalid ask level"));
+            }
+            sum = level
+                .size
+                .checked_mul(level.price)
+                .and_then(|cost| sum.checked_add(cost))
+                .ok_or_else(amount_overflow)?;
             if sum >= amount_to_match {
                 return Ok(level.price);
             }
@@ -291,7 +272,8 @@ impl OrderBuilder {
         ))
     }
 
-    /// Create a market order
+    /// Sign a market BUY at `price` using the chain and market settings provided.
+    /// Reject invalid amounts, prices and ceilings, including rounding above the ceiling.
     pub fn create_market_order(
         &self,
         chain_id: u64,
@@ -299,16 +281,29 @@ impl OrderBuilder {
         price: Decimal,
         options: &OrderOptions,
     ) -> Result<SignedOrderWithHash> {
-        let (maker_amount, taker_amount) =
-            self.get_market_order_amounts(order_args.amount, price, rounding_config(options)?);
+        let amounts = OrderAmounts::market_buy(order_args.amount, price, options)?;
+        let cap = order_args.max_price;
+        if cap <= Decimal::ZERO || cap >= Decimal::ONE {
+            return Err(PolyfillError::validation(
+                "Market buy ceiling must be between 0 and 1",
+            ));
+        }
+        // A 64-bit amount times a 28-place decimal can exceed u128. Compare exactly
+        // after flooring shares, without rounding the effective price to a Decimal.
+        if U256::from(amounts.maker) * U256::from(10_u128.pow(cap.scale()))
+            > U256::from(amounts.taker) * U256::from(cap.mantissa().unsigned_abs())
+        {
+            return Err(PolyfillError::validation(
+                "Market buy exceeds maximum price",
+            ));
+        }
 
         self.build_signed_order(
             &order_args.token_id,
             Side::BUY,
             chain_id,
             options,
-            maker_amount,
-            taker_amount,
+            amounts,
             0,
             generate_seed(),
             current_timestamp_ms(),
@@ -323,20 +318,17 @@ impl OrderBuilder {
         expiration: u64,
         options: &OrderOptions,
     ) -> Result<SignedOrderWithHash> {
-        let (maker_amount, taker_amount) = self.get_order_amounts(
-            order_args.side,
-            order_args.size,
-            order_args.price,
-            rounding_config(options)?,
-        );
+        let amounts = OrderAmounts::limit(order_args, options)?;
+        if expiration != 0 {
+            crate::types::validate_gtd(expiration, crate::types::unix_seconds()?)?;
+        }
 
         self.build_signed_order(
             &order_args.token_id,
             order_args.side,
             chain_id,
             options,
-            maker_amount,
-            taker_amount,
+            amounts,
             expiration,
             generate_seed(),
             current_timestamp_ms(),
@@ -351,8 +343,7 @@ impl OrderBuilder {
         side: Side,
         chain_id: u64,
         options: &OrderOptions,
-        maker_amount: u32,
-        taker_amount: u32,
+        amounts: OrderAmounts,
         expiration: u64,
         seed: u64,
         timestamp: u128,
@@ -365,8 +356,8 @@ impl OrderBuilder {
             maker: self.funder,
             signer: self.signer.address(),
             tokenId: u256_token_id,
-            makerAmount: U256::from(maker_amount),
-            takerAmount: U256::from(taker_amount),
+            makerAmount: U256::from(amounts.maker),
+            takerAmount: U256::from(amounts.taker),
             side: side as u8,
             signatureType: self.sig_type as u8,
             timestamp: U256::from(timestamp),
@@ -384,8 +375,9 @@ impl OrderBuilder {
                 maker: order.maker.to_checksum(None),
                 signer: order.signer.to_checksum(None),
                 token_id: token_id.to_owned(),
-                maker_amount: maker_amount.to_string(),
-                taker_amount: taker_amount.to_string(),
+                maker_amount: amounts.maker.to_string(),
+                taker_amount: amounts.taker.to_string(),
+                market_buy: amounts.market_buy,
                 expiration: expiration.to_string(),
                 side: side.as_str().to_string(),
                 signature_type: order.signatureType,
@@ -401,11 +393,147 @@ impl OrderBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
+
+    fn options(tick: Decimal) -> OrderOptions {
+        OrderOptions {
+            tick_size: Some(tick),
+            minimum_order_size: Some(dec!(5)),
+            minimum_market_buy_cash: Some(dec!(1)),
+            ..OrderOptions::new(OrderProtocol::V2)
+        }
+    }
 
     #[test]
-    fn test_decimal_to_token_u32() {
-        let result = decimal_to_token_u32(Decimal::from_str("1.5").unwrap());
-        assert_eq!(result, 1_500_000);
+    fn limit_grid_and_exact_signed_ratios() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, None, None);
+        for tick in [
+            dec!(0.1),
+            dec!(0.01),
+            dec!(0.005),
+            dec!(0.0025),
+            dec!(0.001),
+            dec!(0.0001),
+        ] {
+            for price in [tick, Decimal::ONE - tick] {
+                let args = OrderArgs::new("123", price, dec!(5), Side::BUY);
+                assert!(OrderAmounts::limit(&args, &options(tick)).is_ok());
+            }
+        }
+        let grid = options(dec!(0.0025));
+        for side in [Side::BUY, Side::SELL] {
+            let mut args = OrderArgs::new("123", dec!(0.5025), dec!(10.12), side);
+            let signed = builder.create_order(137, &args, 0, &grid).unwrap().order;
+            let (cash, shares) = match side {
+                Side::BUY => (signed.maker_amount, signed.taker_amount),
+                Side::SELL => (signed.taker_amount, signed.maker_amount),
+            };
+            assert_eq!(cash, "5085300");
+            assert_eq!(shares, "10120000");
+            assert!(builder
+                .create_order(137, &args, 0, &options(dec!(0.005)))
+                .is_err());
+            for size in [
+                dec!(10.123),
+                dec!(4.99),
+                Decimal::ZERO,
+                Decimal::MAX,
+                Decimal::MIN,
+            ] {
+                args.size = size;
+                assert!(builder.create_order(137, &args, 0, &grid).is_err());
+            }
+        }
+        let mut args = OrderArgs::new("123", dec!(0.5), dec!(10000), Side::BUY);
+        let signed = builder.create_order(137, &args, 0, &grid).unwrap().order;
+        assert_eq!(signed.maker_amount, "5000000000");
+        assert_eq!(signed.taker_amount, "10000000000");
+        for price in [Decimal::ZERO, Decimal::ONE, Decimal::MAX, dec!(0.50251)] {
+            args.price = price;
+            assert!(OrderAmounts::limit(&args, &grid).is_err());
+        }
+    }
+
+    #[test]
+    fn market_buy_floors_derived_shares_not_spend() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, None, None);
+        let grid = options(dec!(0.01));
+        let mut args = MarketOrderArgs {
+            token_id: "123".into(),
+            amount: dec!(1.01),
+            max_price: dec!(0.52001),
+        };
+        let signed = builder
+            .create_market_order(137, &args, dec!(0.52), &grid)
+            .unwrap()
+            .order;
+        assert_eq!(signed.maker_amount, "1010000");
+        assert_eq!(signed.taker_amount, "1942300");
+        for amount in [dec!(1.011), dec!(0.99), Decimal::MAX, Decimal::MIN] {
+            args.amount = amount;
+            assert!(builder
+                .create_market_order(137, &args, dec!(0.52), &grid)
+                .is_err());
+        }
+        for (tick, price, expected) in [
+            (dec!(0.01), dec!(0.52), 19_230_700),
+            (dec!(0.005), dec!(0.505), 19_801_980),
+            (dec!(0.0025), dec!(0.5025), 19_900_497),
+        ] {
+            assert_eq!(
+                OrderAmounts::market_buy(dec!(10), price, &options(tick))
+                    .unwrap()
+                    .taker,
+                expected
+            );
+        }
+        assert!(OrderAmounts::market_buy(dec!(1.01), dec!(0.9), &options(dec!(0.1))).is_err());
+        assert!(
+            OrderAmounts::market_buy(dec!(10000000000), dec!(0.0001), &options(dec!(0.0001)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn market_buy_bounds_signed_price_at_full_decimal_precision() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, None, None);
+        let grid = options(dec!(0.01));
+        let buy = |price, max_price| {
+            let args = MarketOrderArgs {
+                token_id: "123".into(),
+                amount: dec!(1.01),
+                max_price,
+            };
+            builder.create_market_order(137, &args, price, &grid)
+        };
+        assert!(buy(dec!(0.50), dec!(0.50)).is_ok());
+        for cap in [
+            dec!(-1),
+            Decimal::ZERO,
+            Decimal::ONE,
+            Decimal::MAX,
+            dec!(0.52),
+            dec!(0.5200020594140966894918395716),
+        ] {
+            assert!(buy(dec!(0.52), cap).is_err());
+        }
+        assert!(buy(dec!(0.52), dec!(0.5200020594140966894918395717)).is_ok());
+    }
+
+    #[test]
+    fn applicable_minimum_is_required() {
+        let mut grid = options(dec!(0.01));
+        grid.minimum_order_size = None;
+        let args = OrderArgs::new("123", dec!(0.5), dec!(10), Side::BUY);
+        assert!(OrderAmounts::limit(&args, &grid).is_err());
+        assert!(OrderAmounts::market_buy(dec!(1), args.price, &grid).is_ok());
+        grid.minimum_order_size = Some(dec!(10));
+        grid.minimum_market_buy_cash = None;
+        assert!(OrderAmounts::limit(&args, &grid).is_ok());
+        assert!(OrderAmounts::market_buy(dec!(100), args.price, &grid).is_err());
     }
 
     #[test]
@@ -413,21 +541,6 @@ mod tests {
         let seed1 = generate_seed();
         let seed2 = generate_seed();
         assert_ne!(seed1, seed2);
-    }
-
-    #[test]
-    fn test_decimal_to_token_u32_edge_cases() {
-        // Test zero
-        let result = decimal_to_token_u32(Decimal::ZERO);
-        assert_eq!(result, 0);
-
-        // Test small decimal
-        let result = decimal_to_token_u32(Decimal::from_str("0.000001").unwrap());
-        assert_eq!(result, 1);
-
-        // Test large number
-        let result = decimal_to_token_u32(Decimal::from_str("1000.0").unwrap());
-        assert_eq!(result, 1_000_000_000);
     }
 
     #[test]
@@ -473,12 +586,15 @@ mod tests {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
         let builder = OrderBuilder::new(signer, None, None);
         let mut options = OrderOptions::new(OrderProtocol::V2);
-        options.tick_size = Some(Decimal::new(5, 3));
+        options.tick_size = Some(Decimal::new(3, 3));
+        options.minimum_order_size = Some(Decimal::ONE);
+        options.minimum_market_buy_cash = Some(Decimal::ONE);
         let price = Decimal::new(5, 1);
         let limit = OrderArgs::new("123456", price, Decimal::from(5), Side::BUY);
         let market = MarketOrderArgs {
             token_id: "123456".to_owned(),
             amount: Decimal::from(5),
+            max_price: price,
         };
 
         for result in [
@@ -505,6 +621,8 @@ mod tests {
         let options = OrderOptions {
             protocol: OrderProtocol::Ctf,
             tick_size: Some(Decimal::from_str("0.01").unwrap()),
+            minimum_order_size: Some(Decimal::from(5)),
+            minimum_market_buy_cash: None,
             neg_risk: Some(false),
             builder: B256::ZERO,
         };
@@ -513,8 +631,9 @@ mod tests {
             .unwrap()
             .as_millis();
 
+        let expiration = crate::types::unix_seconds().unwrap() + 3600;
         let order = builder
-            .create_order(137, &order_args, 123, &options)
+            .create_order(137, &order_args, expiration, &options)
             .unwrap();
 
         let after = SystemTime::now()
@@ -525,7 +644,7 @@ mod tests {
         assert!(timestamp >= before);
         assert!(timestamp <= after);
         assert!(timestamp >= 1_000_000_000_000);
-        assert_eq!(order.order.expiration, "123");
+        assert_eq!(order.order.expiration, expiration.to_string());
         assert_eq!(
             order.order.builder,
             "0x0000000000000000000000000000000000000000000000000000000000000000"
@@ -574,10 +693,9 @@ mod tests {
         ];
         for (version, neg_risk, expected_id, signature) in vectors {
             let options = OrderOptions {
-                protocol: version.parse().unwrap(),
-                tick_size: None,
                 neg_risk,
                 builder: B256::from([7; 32]),
+                ..OrderOptions::new(version.parse().unwrap())
             };
             let signed = builder
                 .build_signed_order(
@@ -585,8 +703,11 @@ mod tests {
                     Side::BUY,
                     137,
                     &options,
-                    1_000_000,
-                    2_000_000,
+                    OrderAmounts {
+                        maker: 1_000_000,
+                        taker: 2_000_000,
+                        market_buy: false,
+                    },
                     0,
                     12_345_678_901,
                     1_777_000_000_123,

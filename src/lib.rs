@@ -86,6 +86,7 @@ pub fn init() {
 
 // Re-export main types
 pub use crate::types::{
+    gtd_expiration,
     ApiCredentials,
     // Additional compatibility types
     ApiKeysResponse,
@@ -114,6 +115,7 @@ pub use crate::types::{
     LiveDataSubscription,
     LiveTopic,
     Market,
+    MarketOrderArgs,
     MarketSnapshot,
     MarketsResponse,
     MidpointResponse,
