@@ -941,17 +941,44 @@ pub struct WssSubscription {
     pub auth: WssAuth,
     /// Array of markets (condition IDs) for USER channel
     pub markets: Option<Vec<String>>,
-    /// Array of asset IDs (token IDs) for MARKET channel
+    /// Optional asset filter in the authenticated request.
     pub asset_ids: Option<Vec<String>>,
-    /// Channel type: "USER" or "MARKET"
+    /// Authenticated channel type: "USER".
     #[serde(rename = "type")]
     pub channel_type: String,
+}
+
+/// Peer-supplied WebSocket close details. A close without a payload has no code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketClose {
+    pub code: Option<u16>,
+    pub reason: String,
+}
+
+/// Suggested action for the owner of a closed market subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CloseDisposition {
+    /// All subscribed assets resolved; do not resubscribe.
+    Resolved,
+    /// Transient failure or ordinary disconnect; resubscribe with backoff.
+    Retry,
+    /// Other close codes require caller review before opening another socket.
+    Review,
 }
 
 /// WebSocket message types for streaming
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum StreamMessage {
+    /// A market event, including snapshots, price changes, tick changes and resolutions.
+    #[serde(rename = "market")]
+    Market { data: crate::stream::BookMessage },
+    /// Final event of this connection. The stream never reconnects implicitly.
+    #[serde(rename = "closed")]
+    Closed {
+        close: SocketClose,
+        disposition: CloseDisposition,
+    },
     #[serde(rename = "book_update")]
     BookUpdate { data: OrderDelta },
     #[serde(rename = "trade")]
@@ -970,31 +997,6 @@ pub enum StreamMessage {
     MarketBookUpdate { data: OrderDelta },
     #[serde(rename = "market_trade")]
     MarketTrade { data: FillEvent },
-}
-
-/// Subscription parameters for streaming
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Subscription {
-    pub token_ids: Vec<String>,
-    pub channels: Vec<String>,
-}
-
-/// WebSocket channel types
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum WssChannelType {
-    #[serde(rename = "USER")]
-    User,
-    #[serde(rename = "MARKET")]
-    Market,
-}
-
-impl WssChannelType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            WssChannelType::User => "USER",
-            WssChannelType::Market => "MARKET",
-        }
-    }
 }
 
 // ============================================================================

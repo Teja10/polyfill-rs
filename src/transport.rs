@@ -8,6 +8,7 @@
 
 use crate::errors::{PolyfillError, Result, StreamErrorKind};
 use crate::stream::{ReconnectConfig, StreamStats};
+use crate::types::SocketClose;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -24,6 +25,8 @@ pub enum RawMessage {
     Text(String),
     /// Binary message content
     Binary(Vec<u8>),
+    /// Peer close frame, delivered once before end of stream.
+    Close(SocketClose),
 }
 
 /// Low-level WebSocket transport handling connection lifecycle
@@ -173,9 +176,9 @@ impl WsTransport {
     /// Receive the next message, handling ping/pong automatically
     ///
     /// Returns:
-    /// - `Some(Ok(RawMessage))` for text/binary messages
+    /// - `Some(Ok(RawMessage))` for text, binary or peer close frames
     /// - `Some(Err(...))` on error
-    /// - `None` on clean close or no connection
+    /// - `None` on EOF or no connection
     pub async fn recv(&mut self) -> Option<Result<RawMessage>> {
         let connection = self.connection.as_mut()?;
 
@@ -200,7 +203,9 @@ impl WsTransport {
                     debug!("Received ping, sending pong");
                     self.last_activity = Some(std::time::Instant::now());
                     if let Err(e) = connection.send(WsMessage::Pong(data)).await {
-                        error!("Failed to send pong: {}", e);
+                        self.stats.errors += 1;
+                        self.disconnect();
+                        return Some(Err(e.into()));
                     }
                     continue;
                 },
@@ -209,10 +214,13 @@ impl WsTransport {
                     self.last_activity = Some(std::time::Instant::now());
                     continue;
                 },
-                Some(Ok(WsMessage::Close(_))) => {
-                    info!("WebSocket connection closed by server");
+                Some(Ok(WsMessage::Close(frame))) => {
+                    let (code, reason) = match frame {
+                        Some(frame) => (Some(frame.code.into()), frame.reason.into_owned()),
+                        None => (None, String::new()),
+                    };
                     self.connection = None;
-                    return None;
+                    return Some(Ok(RawMessage::Close(SocketClose { code, reason })));
                 },
                 Some(Ok(WsMessage::Frame(_))) => {
                     continue;

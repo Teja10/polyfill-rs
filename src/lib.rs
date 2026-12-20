@@ -104,6 +104,7 @@ pub use crate::types::{
     ClobRewardRate,
     ClobRewards,
     ClobToken,
+    CloseDisposition,
     // Exchange enum for multi-venue orderbook management
     Exchange,
     FillEvent,
@@ -136,6 +137,7 @@ pub use crate::types::{
     SignedOrderWithHash,
     SimplifiedMarket,
     SimplifiedMarketsResponse,
+    SocketClose,
     SpreadResponse,
     StreamMessage,
     Symbol,
@@ -144,7 +146,6 @@ pub use crate::types::{
     TokenPrice,
     TradeParams,
     WssAuth,
-    WssChannelType,
     WssSubscription,
 };
 

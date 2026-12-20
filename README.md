@@ -190,7 +190,7 @@ let impact = book.calculate_market_impact(Side::BUY, Decimal::from(1000));
 Implements linear and square-root market impact models with parameterizable liquidity curves. Includes circuit breakers for adverse selection protection and maximum drawdown controls.
 
 ### Market Data Infrastructure
-Fault-tolerant WebSocket implementation with sequence gap detection and automatic recovery. Exponential backoff with jitter prevents thundering herd reconnection patterns. Message ordering guarantees maintained across reconnection boundaries.
+Public CLOB streams expose market events and peer close details. Your application controls retries and rebuilds its book from fresh snapshots after a disconnect.
 
 ### Protocol Layer
 EIP-712 signature validation, HMAC-SHA256 authentication, and adaptive rate limiting with token bucket algorithms. Request pipelining and connection pooling optimized for co-located deployment patterns.
@@ -392,44 +392,43 @@ This tells you exactly what would happen without actually placing the order. Sup
 
 ### WebSocket Streaming (The Fun Part)
 
-Here's how you connect to live market data. The library handles all the annoying reconnection stuff:
+Public order books need no credentials. Pass asset IDs and request an initial snapshot with `true`.
+Keep polling: the market stream sends text `PING` every ten seconds and consumes text `PONG`.
+WebSocket control frames are separate from this heartbeat.
 
 ```rust
-use polyfill_rs::{WebSocketStream, StreamManager};
+use futures::StreamExt;
+use polyfill_rs::{CloseDisposition, StreamMessage, WebSocketStream};
+use std::time::Duration;
 
-let mut stream = WebSocketStream::new("wss://clob.polymarket.com/ws");
-
-// Set up authentication (you'll need API credentials)
-let auth = WssAuth {
-    address: "your_eth_address".to_string(),
-    signature: "your_signature".to_string(),
-    timestamp: chrono::Utc::now().timestamp() as u64,
-    nonce: "random_nonce".to_string(),
-};
-stream = stream.with_auth(auth);
-
-// Subscribe to specific markets
-stream.subscribe_market_channel(vec!["token_id_1".to_string(), "token_id_2".to_string()]).await?;
-
-// Process live updates
-while let Some(message) = stream.next().await {
-    match message? {
-        StreamMessage::MarketBookUpdate { data } => {
-            // This is where the fast order book updates happen
-            book_manager.apply_delta_fast(data)?;
+let mut stream = WebSocketStream::new("wss://ws-subscriptions-clob.polymarket.com/ws/market");
+let mut delay = Duration::from_secs(1);
+'connect: loop {
+    stream.subscribe_public_orderbook(vec!["token_id_1".into(), "token_id_2".into()], true).await?;
+    while let Some(message) = stream.next().await {
+        match message? {
+            StreamMessage::Market { data } => {
+                println!("{:?}: {:?}", data.event_type, data.asset_id);
+            }
+            StreamMessage::Closed { close, disposition } => match disposition {
+                CloseDisposition::Retry => break,
+                CloseDisposition::Resolved => break 'connect,
+                CloseDisposition::Review => {
+                    eprintln!("Review close {:?}: {}", close.code, close.reason);
+                    break 'connect;
+                }
+            },
+            _ => {}
         }
-        StreamMessage::MarketTrade { data } => {
-            println!("Trade: {} tokens at ${}", data.size, data.price);
-        }
-        StreamMessage::Heartbeat { .. } => {
-            // Connection is alive
-        }
-        _ => {}
     }
+    tokio::time::sleep(delay).await;
+    delay = (delay * 2).min(Duration::from_secs(60));
 }
 ```
 
-The stream automatically reconnects when it drops. You just keep processing messages.
+Use a separate connection for authenticated USER subscriptions. `unsubscribe_async` takes
+asset IDs on the public socket and condition IDs on the USER socket. Removing all IDs does
+not switch channels.
 
 ### Example: Simple Spread Trading Bot
 
@@ -506,19 +505,11 @@ Why this matters: Each price level takes memory, but 90% of trading happens in t
 
 ### WebSocket Reconnection
 
-The defaults are pretty good, but you can tune them:
-
-```rust
-let reconnect_config = ReconnectConfig {
-    max_retries: 5,                                    // Give up after 5 attempts
-    base_delay: Duration::from_secs(1),               // Start with 1 second delay
-    max_delay: Duration::from_secs(60),               // Cap at 1 minute
-    backoff_multiplier: 2.0,                          // Double delay each time
-};
-
-let stream = WebSocketStream::new("wss://clob.polymarket.com/ws")
-    .with_reconnect_config(reconnect_config);
-```
+`WebSocketStream` does not reconnect automatically. A peer close yields one `Closed`
+event, then EOF. Code 1013 suggests retry; code 1000 also suggests retry unless all
+subscribed assets resolved. The example above backs off on `Retry` or bare EOF and
+propagates connection, read and decoding errors to its caller. Discard old book state
+before processing snapshots from a new connection.
 
 ### Memory Usage
 

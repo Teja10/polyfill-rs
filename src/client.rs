@@ -347,8 +347,7 @@ impl ClobClient {
 
     /// Create WebSocket authentication for authenticated channels
     ///
-    /// Returns `WssAuth` which can be used with `subscribe_market_channel` or `subscribe_user_channel`
-    /// to receive authenticated WebSocket messages including trades.
+    /// Returns `WssAuth` for `subscribe_user_channel`. Market data is public.
     pub fn create_wss_auth(&self) -> Result<WssAuth> {
         use alloy_primitives::{hex::encode_prefixed, U256};
         use std::time::{SystemTime, UNIX_EPOCH};
