@@ -108,11 +108,6 @@ pub use crate::types::{
     // Exchange enum for multi-venue orderbook management
     Exchange,
     FillEvent,
-    // Live data types
-    LiveDataMessage,
-    LiveDataRequest,
-    LiveDataSubscription,
-    LiveTopic,
     Market,
     MarketSnapshot,
     MarketsResponse,
@@ -131,7 +126,6 @@ pub use crate::types::{
     OrderType,
     PostOrderArgs,
     PriceResponse,
-    PriceUpdate,
     Rewards,
     Side,
     SignedOrderWithHash,
@@ -140,7 +134,6 @@ pub use crate::types::{
     SocketClose,
     SpreadResponse,
     StreamMessage,
-    Symbol,
     TickSizeResponse,
     Token,
     TokenPrice,
@@ -165,8 +158,7 @@ pub use crate::fill::{
     BookUpdate, FillEngine, FillResult, QueueFillEngine, QueueFillStats, QueuedOrder,
 };
 pub use crate::stream::{
-    BookChange, BookLevel, BookMessage, LiveDataStream, MarketStream, StreamManager,
-    WebSocketStream,
+    BookChange, BookLevel, BookMessage, MarketStream, StreamManager, WebSocketStream,
 };
 pub use crate::transport::{RawMessage, WsTransport};
 
@@ -191,6 +183,7 @@ pub mod fees;
 pub mod fill;
 pub mod http_config;
 pub mod orders;
+pub mod polybolt;
 pub mod stream;
 pub mod transport;
 pub mod types;

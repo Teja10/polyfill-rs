@@ -16,6 +16,14 @@
 //! For most use cases, `subscribe_batch()` is recommended as it provides low-latency
 //! orderbook updates without requiring API credentials.
 //!
+//! After a snapshot or update, `stream.spot("BTC-USD")` exposes exact decimal
+//! levels independently of the four-place `OrderBook` projection. Check
+//! `SpotObservation::is_fresh` before use and reset continuity when `snapshot_id`
+//! changes. During reconnect the stream exposes `SpotState::Gap`.
+//! `StreamExt::next` returns a retryable `StreamErrorKind::ConnectionLost`
+//! before automatic reconnect. Continue polling to resubscribe; do not reuse
+//! any prior quote while waiting for the next snapshot.
+//!
 //! # Example
 //!
 //! ```rust,no_run
@@ -56,5 +64,5 @@ pub mod types;
 pub use stream::{CoinbaseStream, DEFAULT_URL};
 pub use types::{
     ErrorMessage, FastDelta, FastL2Update, FastSnapshot, Heartbeat, L2Update, Match, Message,
-    Snapshot, Subscribe, Subscriptions, Unsubscribe,
+    Snapshot, SpotObservation, SpotSource, SpotState, Subscribe, Subscriptions, Unsubscribe,
 };

@@ -6,17 +6,41 @@
 //! - Reconnection with exponential backoff
 //! - Connection statistics
 
+use std::time::{Duration, SystemTime};
+
 use crate::errors::{PolyfillError, Result, StreamErrorKind};
 use crate::stream::{ReconnectConfig, StreamStats};
 use crate::types::SocketClose;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use serde::Serialize;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use tracing::{debug, error, info, warn};
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn retry_after(error: &WsError, now: SystemTime) -> Option<Duration> {
+    let WsError::Http(response) = error else {
+        return None;
+    };
+    if !matches!(response.status().as_u16(), 429 | 503) {
+        return None;
+    }
+    let value = response.headers().get("retry-after")?.to_str().ok()?.trim();
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok().map(Duration::from_secs);
+    }
+    // All HTTP-date forms end in " HH:MM:SS GMT" or " HH:MM:SS YYYY".
+    // httpdate 1.0.3 does not enforce the space before the RFC 850 clock.
+    if value.rsplit(' ').nth(1)?.len() != "HH:MM:SS".len() {
+        return None;
+    }
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(now)
+        .ok()
+}
 
 /// Raw message received from WebSocket
 #[derive(Debug, Clone)]
@@ -91,9 +115,7 @@ impl WsTransport {
             self.url, timeout
         );
 
-        let connect_future = tokio_tungstenite::connect_async(&self.url);
-
-        let (ws_stream, _) = tokio::time::timeout(timeout, connect_future)
+        tokio::time::timeout(timeout, self.handshake())
             .await
             .map_err(|_| {
                 PolyfillError::stream(
@@ -106,10 +128,23 @@ impl WsTransport {
                     format!("WebSocket connection failed: {}", e),
                     StreamErrorKind::ConnectionFailed,
                 )
-            })?;
+            })
+    }
 
+    /// Connect under the caller's setup timeout. On failure expose only the server's
+    /// minimum retry delay, if supplied with a throttling or unavailable response.
+    pub(crate) async fn connect_with_retry_after(
+        &mut self,
+    ) -> std::result::Result<(), Option<Duration>> {
+        self.handshake()
+            .await
+            .map_err(|error| retry_after(&error, SystemTime::now()))
+    }
+
+    async fn handshake(&mut self) -> std::result::Result<(), Box<WsError>> {
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&self.url).await?;
         self.connection = Some(ws_stream);
-        self.last_activity = Some(std::time::Instant::now());
+        self.reset_activity();
         info!("Connected to WebSocket");
         Ok(())
     }
@@ -325,6 +360,34 @@ impl WsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates_only_for_retryable_handshakes() {
+        use tokio_tungstenite::tungstenite::http::Response;
+
+        let now = httpdate::parse_http_date("Wed, 01 Jan 2025 00:00:00 GMT").unwrap();
+        let delay = |status: u16, value: &str| {
+            let response = Response::builder()
+                .status(status)
+                .header("Retry-After", value)
+                .body(Some(b"untrusted response".to_vec()))
+                .unwrap();
+            retry_after(&WsError::Http(response), now)
+        };
+        assert_eq!(delay(429, "90"), Some(Duration::from_secs(90)));
+        for date in [
+            "Wed, 01 Jan 2025 00:01:00 GMT",
+            "Wednesday, 01-Jan-25 00:01:00 GMT",
+            "Wed Jan  1 00:01:00 2025",
+        ] {
+            assert_eq!(delay(503, date), Some(Duration::from_secs(60)), "{date}");
+        }
+        assert_eq!(delay(403, "90"), None);
+        assert_eq!(delay(503, "Tue, 31 Dec 2024 23:59:59 GMT"), None);
+        assert_eq!(delay(503, "Wednesday, 01-Jan-25T00:01:00 GMT"), None);
+        assert_eq!(delay(429, "-1"), None);
+        assert_eq!(delay(429, "untrusted header"), None);
+    }
 
     #[test]
     fn test_transport_creation() {
