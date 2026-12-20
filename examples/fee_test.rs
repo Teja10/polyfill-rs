@@ -6,6 +6,8 @@
 //!
 //! Required environment variables:
 //! - PRIVATE_KEY: Ethereum private key for signing orders
+//! - POLYMARKET_FUNDER: account holding collateral and positions
+//! - POLYMARKET_SIG_TYPE: 0 EOA, 1 proxy, 2 Safe, 3 deposit wallet
 //! - POLYMARKET_API_KEY: API key (optional, will be derived if not set)
 //! - POLYMARKET_SECRET: API secret (optional, will be derived if not set)
 //! - POLYMARKET_PASSPHRASE: API passphrase (optional, will be derived if not set)
@@ -123,32 +125,22 @@ async fn estimate_fees_from_market_info(client: &ClobClient) -> Result<()> {
 async fn setup_authenticated_client() -> std::result::Result<ClobClient, String> {
     let private_key = std::env::var("PRIVATE_KEY").map_err(|_| "PRIVATE_KEY not set")?;
 
-    // Create client with L1 headers for order signing
-    let mut client = ClobClient::with_l1_headers(
-        "https://clob.polymarket.com",
-        &private_key,
-        137, // Polygon mainnet
-    );
-
-    // Print wallet address
-    if let Some(addr) = client.get_address() {
-        info!("EOA (signer) address: {}", addr);
-    }
-    if let Some(proxy) = client.derive_proxy_address() {
-        info!("Derived proxy address: {}", proxy);
-    }
-
-    // Set the actual funder/proxy address from Polymarket UI
-    // sig_type: 1 = PolyProxy, 2 = PolyGnosisSafe
-    let funder = std::env::var("POLYMARKET_FUNDER")
-        .unwrap_or_else(|_| "0x2884bBb0F04ADca41e7F21A9b18CE43345223E06".to_string());
-    let sig_type: u8 = std::env::var("POLYMARKET_SIG_TYPE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2); // Default to PolyGnosisSafe
-
-    info!("Setting funder address: {} (sig_type={})", funder, sig_type);
-    client.set_funder(&funder, sig_type);
+    let signer = private_key
+        .parse::<alloy_signer_local::PrivateKeySigner>()
+        .map_err(|_| "Invalid PRIVATE_KEY")?;
+    let maker = std::env::var("POLYMARKET_FUNDER")
+        .map_err(|_| "POLYMARKET_FUNDER not set")?
+        .parse()
+        .map_err(|_| "Invalid POLYMARKET_FUNDER")?;
+    let signature_type = std::env::var("POLYMARKET_SIG_TYPE")
+        .map_err(|_| "POLYMARKET_SIG_TYPE not set")?
+        .parse()
+        .map_err(|_| "Invalid POLYMARKET_SIG_TYPE")?;
+    let wallet = polyfill_rs::Wallet::from_parts(signature_type, maker, signer.address())
+        .map_err(|e| e.to_string())?;
+    let mut client =
+        ClobClient::with_l1_headers("https://clob.polymarket.com", &private_key, 137, wallet)
+            .map_err(|e| e.to_string())?;
 
     // Check if we have API credentials or need to derive them
     if let (Ok(api_key), Ok(secret), Ok(passphrase)) = (
@@ -167,7 +159,7 @@ async fn setup_authenticated_client() -> std::result::Result<ClobClient, String>
         // Derive API credentials
         info!("Deriving API credentials...");
         let api_creds = client
-            .create_or_derive_api_key(None)
+            .create_or_derive_api_key()
             .await
             .map_err(|e| format!("Failed to derive API key: {}", e))?;
         client.set_api_creds(api_creds);

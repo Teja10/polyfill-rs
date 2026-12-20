@@ -19,7 +19,8 @@ pub struct TestConfig {
 impl Default for TestConfig {
     fn default() -> Self {
         Self {
-            host: env::var("POLYMARKET_HOST").unwrap_or_else(|_| "https://clob.polymarket.com".to_string()),
+            host: env::var("POLYMARKET_HOST")
+                .unwrap_or_else(|_| "https://clob.polymarket.com".to_string()),
             chain_id: env::var("POLYMARKET_CHAIN_ID")
                 .unwrap_or_else(|_| "137".to_string())
                 .parse()
@@ -51,10 +52,16 @@ impl TestConfig {
 
     /// Create an authenticated client for testing
     pub fn create_auth_client(&self) -> Result<ClobClient> {
-        let private_key = self.private_key.as_ref()
-            .ok_or_else(|| polyfill_rs::PolyfillError::auth("No private key provided", polyfill_rs::errors::AuthErrorKind::InvalidCredentials))?;
-        
-        Ok(ClobClient::with_l1_headers(&self.host, private_key, self.chain_id))
+        let private_key = self
+            .private_key
+            .as_ref()
+            .ok_or_else(|| polyfill_rs::PolyfillError::auth("No private key provided"))?;
+        ClobClient::with_l1_headers(
+            &self.host,
+            private_key,
+            self.chain_id,
+            polyfill_rs::Wallet::Eoa,
+        )
     }
 
     /// Print test configuration (without sensitive data)
@@ -76,9 +83,11 @@ impl TestUtils {
     pub async fn get_test_token_id(client: &ClobClient) -> Result<String> {
         let markets = client.get_sampling_markets(None).await?;
         if markets.data.is_empty() {
-            return Err(polyfill_rs::PolyfillError::internal_simple("No markets available for testing"));
+            return Err(polyfill_rs::PolyfillError::internal_simple(
+                "No markets available for testing",
+            ));
         }
-        
+
         let token_id = markets.data[0].tokens[0].token_id.clone();
         println!("Using test token_id: {}", token_id);
         Ok(token_id)
@@ -124,14 +133,15 @@ impl TestUtils {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let (result, duration) = Self::measure_time(|| async {
-            operation().await
-        }).await;
+        let (result, duration) = Self::measure_time(|| async { operation().await }).await;
 
         if duration > max_duration {
             return Err(polyfill_rs::PolyfillError::timeout(
                 duration,
-                format!("Operation took too long: {:?} > {:?}", duration, max_duration),
+                format!(
+                    "Operation took too long: {:?} > {:?}",
+                    duration, max_duration
+                ),
             ));
         }
 
@@ -163,4 +173,4 @@ impl TestReporter {
     pub fn performance(test_name: &str, duration: Duration) {
         println!("{} completed in {:?}", test_name, duration);
     }
-} 
+}

@@ -510,12 +510,18 @@ pub struct Order {
 }
 
 /// API credentials for authentication
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ApiCredentials {
     #[serde(rename = "apiKey")]
     pub api_key: String,
     pub secret: String,
     pub passphrase: String,
+}
+
+impl std::fmt::Debug for ApiCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiCredentials([redacted])")
+    }
 }
 
 /// Market protocol, distinct from the exchange's EIP-712 domain version.
@@ -1318,51 +1324,15 @@ pub struct BalanceAllowance {
     pub allowance: Decimal,
 }
 
-/// Parameters for balance allowance queries (from reference implementation)
-#[derive(Default)]
-pub struct BalanceAllowanceParams {
-    pub asset_type: Option<AssetType>,
-    pub token_id: Option<String>,
-    pub signature_type: Option<u8>,
-}
-
-impl BalanceAllowanceParams {
-    pub fn to_query_params(&self) -> Vec<(&str, String)> {
-        let mut params = Vec::with_capacity(3);
-
-        if let Some(x) = &self.asset_type {
-            params.push(("asset_type", x.to_string()));
-        }
-
-        if let Some(x) = &self.token_id {
-            params.push(("token_id", x.to_string()));
-        }
-
-        if let Some(x) = &self.signature_type {
-            params.push(("signature_type", x.to_string()));
-        }
-        params
-    }
-
-    pub fn set_signature_type(&mut self, s: u8) {
-        self.signature_type = Some(s);
-    }
-}
-
-/// Asset type enum for balance allowance queries
-#[allow(clippy::upper_case_acronyms)]
-pub enum AssetType {
-    COLLATERAL,
-    CONDITIONAL,
-}
-
-impl std::fmt::Display for AssetType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AssetType::COLLATERAL => write!(f, "COLLATERAL"),
-            AssetType::CONDITIONAL => write!(f, "CONDITIONAL"),
-        }
-    }
+/// Asset to read or refresh. Conditional balances require an exact on-chain identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BalanceAsset {
+    /// pUSD collateral.
+    Collateral,
+    /// CTF outcome token ID.
+    Ctf(alloy_primitives::U256),
+    /// Protocol V2 position ID.
+    V2(alloy_primitives::U256),
 }
 
 /// Notification preferences

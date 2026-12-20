@@ -19,15 +19,14 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Create client (compatible with polymarket-rs-client)
 //!     let mut client = ClobClient::with_l1_headers(
 //!         "https://clob.polymarket.com",
-//!         "your_private_key",
+//!         &std::env::var("PRIVATE_KEY")?,
 //!         137,
-//!     );
+//!         polyfill_rs::Wallet::Eoa,
+//!     )?;
 //!
-//!     // Get API credentials
-//!     let api_creds = client.create_or_derive_api_key(None).await.unwrap();
+//!     let api_creds = client.create_or_derive_api_key().await?;
 //!     client.set_api_creds(api_creds);
 //!
 //!     // Create and post order
@@ -85,14 +84,14 @@ pub fn init() {
 }
 
 // Re-export main types
+pub use crate::orders::{TradingApproval, Wallet};
 pub use crate::types::{
     ApiCredentials,
     // Additional compatibility types
     ApiKeysResponse,
-    AssetType,
     Balance,
     BalanceAllowance,
-    BalanceAllowanceParams,
+    BalanceAsset,
     BatchMidpointRequest,
     BatchMidpointResponse,
     BatchPriceRequest,

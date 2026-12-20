@@ -77,8 +77,9 @@ async fn main() -> Result<()> {
         &required_env.host,
         &required_env.private_key,
         CHAIN_ID,
+        polyfill_rs::Wallet::Eoa,
         api_creds.clone(),
-    );
+    )?;
 
     let market = client
         .get_clob_market_info(&required_env.condition_id)

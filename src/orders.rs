@@ -19,15 +19,79 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Signature types for orders
-#[derive(Copy, Clone)]
-pub enum SigType {
-    /// ECDSA EIP712 signatures signed by EOAs
-    Eoa = 0,
-    /// EIP712 signatures signed by EOAs that own Polymarket Proxy wallets
-    PolyProxy = 1,
-    /// EIP712 signatures signed by EOAs that own Polymarket Gnosis safes
-    PolyGnosisSafe = 2,
+/// Funding account. Smart wallet variants require a nonzero address distinct from the key.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Wallet {
+    /// The signing key holds funds directly.
+    Eoa,
+    /// Legacy Polymarket proxy.
+    Proxy(Address),
+    /// Gnosis Safe.
+    Safe(Address),
+    /// Deposit wallet with an owner-signed nested order.
+    Deposit(Address),
+}
+
+impl Wallet {
+    /// Decode an explicit signature type and maker, rejecting unknown types or signer conflicts.
+    pub fn from_parts(signature_type: u8, maker: Address, signer: Address) -> Result<Self> {
+        let wallet = match signature_type {
+            0 if maker == signer => Self::Eoa,
+            1 => Self::Proxy(maker),
+            2 => Self::Safe(maker),
+            3 => Self::Deposit(maker),
+            _ => return Err(PolyfillError::config("Invalid wallet type or EOA maker")),
+        };
+        wallet.validate(signer)?;
+        Ok(wallet)
+    }
+
+    fn validate(self, signer: Address) -> Result<()> {
+        let maker = self.maker(signer);
+        if signer.is_zero() || maker.is_zero() || (self != Self::Eoa && maker == signer) {
+            return Err(PolyfillError::config(
+                "Invalid wallet and account signer pairing",
+            ));
+        }
+        Ok(())
+    }
+
+    fn maker(self, signer: Address) -> Address {
+        match self {
+            Self::Eoa => signer,
+            Self::Proxy(address) | Self::Safe(address) | Self::Deposit(address) => address,
+        }
+    }
+
+    pub(crate) fn order_signer(self, owner: Address) -> Address {
+        match self {
+            Self::Deposit(address) => address,
+            Self::Eoa | Self::Proxy(_) | Self::Safe(_) => owner,
+        }
+    }
+
+    /// Return the CLOB signature code for this funding account.
+    pub fn signature_type(self) -> u8 {
+        match self {
+            Self::Eoa => 0,
+            Self::Proxy(_) => 1,
+            Self::Safe(_) => 2,
+            Self::Deposit(_) => 3,
+        }
+    }
+}
+
+/// Trading approvals granted by `owner` on `ledger` to each applicable spender/operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TradingApproval {
+    /// Account holding the collateral or outcome tokens.
+    pub owner: Address,
+    /// ERC-20 for buys, ERC-1155 for sells.
+    pub ledger: &'static str,
+    /// Exchange spender or operator.
+    pub exchange: &'static str,
+    /// Additional spender or operator required on the negative-risk CTF route.
+    pub adapter: Option<&'static str>,
 }
 
 /// Rounding configuration for different tick sizes
@@ -54,8 +118,7 @@ pub const COLLATERAL_ONRAMP: &str = "0x93070a847efEf7F70739046A929D47a521F5B8ee"
 /// Order builder for creating and signing orders
 pub struct OrderBuilder {
     signer: PrivateKeySigner,
-    sig_type: SigType,
-    funder: Address,
+    wallet: Wallet,
 }
 
 /// Rounding configurations for different tick sizes
@@ -124,15 +187,7 @@ pub(crate) fn order_eip712_domain(
             "Unsupported order chain: {chain_id}"
         )));
     }
-    let (exchange, version) = match (options.protocol, options.neg_risk) {
-        (OrderProtocol::Ctf, Some(neg_risk)) => (ctf_exchange(neg_risk), "2"),
-        (OrderProtocol::Ctf, None) => {
-            return Err(PolyfillError::validation(
-                "Cannot create CTF order without neg_risk",
-            ));
-        },
-        (OrderProtocol::V2, _) => ("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "3"),
-    };
+    let (exchange, version) = exchange_route(options)?;
     let address = Address::from_str(exchange)
         .map_err(|e| PolyfillError::config(format!("Invalid exchange address: {e}")))?;
     Ok(alloy_sol_types::eip712_domain!(
@@ -141,6 +196,18 @@ pub(crate) fn order_eip712_domain(
         chain_id: chain_id,
         verifying_contract: address,
     ))
+}
+
+fn exchange_route(options: &OrderOptions) -> Result<(&'static str, &'static str)> {
+    Ok(match (options.protocol, options.neg_risk) {
+        (OrderProtocol::Ctf, Some(neg_risk)) => (ctf_exchange(neg_risk), "2"),
+        (OrderProtocol::Ctf, None) => {
+            return Err(PolyfillError::validation(
+                "Cannot create CTF order without neg_risk",
+            ));
+        },
+        (OrderProtocol::V2, _) => ("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "3"),
+    })
 }
 
 /// Return the CTF contracts for `chain_id` and `neg_risk`, or None outside Polygon.
@@ -183,25 +250,35 @@ fn decimal_to_token_u32(amt: Decimal) -> u32 {
 }
 
 impl OrderBuilder {
-    /// Create a new order builder
-    pub fn new(
-        signer: PrivateKeySigner,
-        sig_type: Option<SigType>,
-        funder: Option<Address>,
-    ) -> Self {
-        let sig_type = sig_type.unwrap_or(SigType::Eoa);
-        let funder = funder.unwrap_or(signer.address());
-
-        OrderBuilder {
-            signer,
-            sig_type,
-            funder,
-        }
+    /// Bind a key to its funding account, rejecting invalid smart wallet addresses.
+    pub fn new(signer: PrivateKeySigner, wallet: Wallet) -> Result<Self> {
+        wallet.validate(signer.address())?;
+        Ok(Self { signer, wallet })
     }
 
-    /// Get signature type as u8
-    pub fn get_sig_type(&self) -> u8 {
-        self.sig_type as u8
+    pub(crate) fn signer(&self) -> &PrivateKeySigner {
+        &self.signer
+    }
+
+    /// Return the validated funding account.
+    pub fn wallet(&self) -> Wallet {
+        self.wallet
+    }
+
+    /// Resolve approvals for the selected side and market, failing on missing CTF risk.
+    pub fn trading_approval(&self, side: Side, options: &OrderOptions) -> Result<TradingApproval> {
+        let (exchange, _) = exchange_route(options)?;
+        let ledger = match (side, options.protocol) {
+            (Side::BUY, _) => COLLATERAL_PUSD,
+            (Side::SELL, OrderProtocol::Ctf) => CONDITIONAL_TOKENS,
+            (Side::SELL, OrderProtocol::V2) => "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+        };
+        Ok(TradingApproval {
+            owner: self.wallet.maker(self.signer.address()),
+            ledger,
+            exchange,
+            adapter: (exchange == NEG_RISK_EXCHANGE_V2).then_some(NEG_RISK_ADAPTER),
+        })
     }
 
     /// Fix amount rounding according to configuration
@@ -362,13 +439,13 @@ impl OrderBuilder {
 
         let order = crate::auth::Order {
             salt: U256::from(seed),
-            maker: self.funder,
-            signer: self.signer.address(),
+            maker: self.wallet.maker(self.signer.address()),
+            signer: self.wallet.order_signer(self.signer.address()),
             tokenId: u256_token_id,
             makerAmount: U256::from(maker_amount),
             takerAmount: U256::from(taker_amount),
             side: side as u8,
-            signatureType: self.sig_type as u8,
+            signatureType: self.wallet.signature_type(),
             timestamp: U256::from(timestamp),
             metadata: B256::ZERO,
             builder: options.builder,
@@ -471,7 +548,7 @@ mod tests {
     #[test]
     fn unsupported_tick_size_is_rejected_before_signing() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let mut options = OrderOptions::new(OrderProtocol::V2);
         options.tick_size = Some(Decimal::new(5, 3));
         let price = Decimal::new(5, 1);
@@ -495,7 +572,7 @@ mod tests {
             "0x1234567890123456789012345678901234567890123456789012345678901234"
                 .parse()
                 .unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let order_args = OrderArgs::new(
             "123456",
             Decimal::from_str("0.50").unwrap(),
@@ -537,11 +614,156 @@ mod tests {
     }
 
     #[test]
+    fn wallet_identity_and_approvals_follow_the_order_route() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let owner = signer.address();
+        let smart = Address::from([17; 20]);
+        for (wallet, code, maker, order_signer) in [
+            (Wallet::Eoa, 0, owner, owner),
+            (Wallet::Proxy(smart), 1, smart, owner),
+            (Wallet::Safe(smart), 2, smart, owner),
+            (Wallet::Deposit(smart), 3, smart, smart),
+        ] {
+            let builder = OrderBuilder::new(signer.clone(), wallet).unwrap();
+            for (protocol, risk, exchange, ledger, adapter) in [
+                (
+                    OrderProtocol::Ctf,
+                    false,
+                    EXCHANGE_V2,
+                    CONDITIONAL_TOKENS,
+                    None,
+                ),
+                (
+                    OrderProtocol::Ctf,
+                    true,
+                    NEG_RISK_EXCHANGE_V2,
+                    CONDITIONAL_TOKENS,
+                    Some(NEG_RISK_ADAPTER),
+                ),
+                (
+                    OrderProtocol::V2,
+                    true,
+                    "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa",
+                    "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+                    None,
+                ),
+            ] {
+                let mut options = OrderOptions::new(protocol);
+                options.neg_risk = Some(risk);
+                for (side, ledger) in [(Side::BUY, COLLATERAL_PUSD), (Side::SELL, ledger)] {
+                    assert_eq!(
+                        builder.trading_approval(side, &options).unwrap(),
+                        TradingApproval {
+                            owner: maker,
+                            ledger,
+                            exchange,
+                            adapter
+                        }
+                    );
+                }
+                let signed = builder
+                    .build_signed_order(
+                        "123",
+                        Side::BUY,
+                        137,
+                        &options,
+                        100,
+                        200,
+                        0,
+                        7,
+                        1_777_000_000_123,
+                    )
+                    .unwrap();
+                assert_eq!(signed.order.maker, maker.to_checksum(None));
+                assert_eq!(signed.order.signer, order_signer.to_checksum(None));
+                assert_eq!(signed.order.signature_type, code);
+                let signature = alloy_primitives::hex::decode(&signed.order.signature).unwrap();
+                let id = signed.expected_order_id.parse::<B256>().unwrap();
+                if code == 3 {
+                    assert_deposit_envelope(&signature, id, &options, &signer, smart);
+                } else {
+                    use alloy_signer::SignerSync;
+                    assert_eq!(
+                        signature.as_slice(),
+                        signer.sign_hash_sync(&id).unwrap().as_bytes()
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_deposit_envelope(
+        signature: &[u8],
+        id: B256,
+        options: &OrderOptions,
+        signer: &PrivateKeySigner,
+        maker: Address,
+    ) {
+        use alloy_primitives::keccak256;
+        use alloy_signer::SignerSync;
+        use alloy_sol_types::SolStruct;
+
+        let schema = crate::auth::Order::eip712_encode_type();
+        let domain = order_eip712_domain(137, options).unwrap().separator();
+        assert_eq!(&signature[65..97], domain.as_slice());
+        let contents = &signature[97..129];
+        assert_eq!(
+            id,
+            keccak256([b"\x19\x01".as_slice(), domain.as_slice(), contents].concat())
+        );
+        assert_eq!(&signature[129..signature.len() - 2], schema.as_bytes());
+        assert_eq!(
+            &signature[signature.len() - 2..],
+            &(schema.len() as u16).to_be_bytes()
+        );
+
+        // Independently ABI-encode the documented TypedDataSign fields as 32-byte words.
+        let nested = keccak256(
+            [
+                keccak256(format!(
+                    "TypedDataSign(Order contents,string name,string version,uint256 chainId,\
+                 address verifyingContract,bytes32 salt){schema}"
+                )),
+                B256::from_slice(contents),
+                keccak256("DepositWallet"),
+                keccak256("1"),
+                B256::from(U256::from(137).to_be_bytes::<32>()),
+                maker.into_word(),
+                B256::ZERO,
+            ]
+            .iter()
+            .flat_map(|word| word.as_slice())
+            .copied()
+            .collect::<Vec<_>>(),
+        );
+        let digest =
+            keccak256([b"\x19\x01".as_slice(), domain.as_slice(), nested.as_slice()].concat());
+        assert_eq!(
+            &signature[..65],
+            signer.sign_hash_sync(&digest).unwrap().as_bytes()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_wallet_pairs_before_signing() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let owner = signer.address();
+        let smart = Address::from([17; 20]);
+        assert!(Wallet::from_parts(4, smart, owner).is_err());
+        assert!(Wallet::from_parts(0, smart, owner).is_err());
+        for code in 1..=3 {
+            assert!(Wallet::from_parts(code, owner, owner).is_err());
+            assert!(Wallet::from_parts(code, Address::ZERO, owner).is_err());
+        }
+        assert!(OrderBuilder::new(signer, Wallet::Deposit(owner)).is_err());
+    }
+
+    #[test]
     fn signing_domains_match_independent_vectors_before_post() {
         // eth-account 0.13.7: Account.sign_message(encode_typed_data(domain, types, message)).
         // Reuse the same synthetic decimal ID so only the signing domain changes.
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let id = "987654321012345678909876543210123456789098765432101234567890";
         let vectors = [
             (

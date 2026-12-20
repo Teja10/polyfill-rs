@@ -135,7 +135,8 @@ All benchmarks use identical testing methodology and are reproducible on any mac
 use polyfill_rs::{ClobClient, OrderArgs, Side, OrderType};
 use rust_decimal_macros::dec;
 
-let client = ClobClient::with_l2_headers(host, private_key, chain_id, api_creds);
+let wallet = polyfill_rs::Wallet::Deposit(deposit_address);
+let client = ClobClient::with_l2_headers(host, private_key, chain_id, wallet, api_creds)?;
 
 // Create and submit order
 let order_args = OrderArgs::new("token_id", dec!(0.75), dec!(100.0), Side::BUY);
@@ -302,15 +303,16 @@ Missing or unsupported versions must not fall back to CTF.
 use polyfill_rs::{ClobClient, OrderArgs, Side};
 use rust_decimal::Decimal;
 
-// Same initialization as before
+// Select Eoa only when the signing key holds the funds itself.
 let mut client = ClobClient::with_l1_headers(
     "https://clob.polymarket.com",
-    "your_private_key",
+    &std::env::var("PRIVATE_KEY")?,
     137,
-);
+    polyfill_rs::Wallet::Eoa,
+)?;
 
-// Same API calls
-let api_creds = client.create_or_derive_api_key(None).await?;
+// Nonce defaults to zero. Call set_credential_nonce before changing credential sets.
+let api_creds = client.create_or_derive_api_key().await?;
 client.set_api_creds(api_creds);
 
 // Same order creation

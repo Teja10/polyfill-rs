@@ -6,16 +6,10 @@
 use crate::errors::{PolyfillError, Result};
 use ::url::Url;
 use alloy_primitives::{Address, U256};
-use base64::{engine::general_purpose::URL_SAFE, Engine};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
 use rust_decimal::Decimal;
-use serde::Serialize;
-use sha2::Sha256;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// High-precision timestamp utilities
 pub mod time {
@@ -73,38 +67,6 @@ pub mod time {
 /// Cryptographic utilities for signing and authentication
 pub mod crypto {
     use super::*;
-
-    /// Build HMAC-SHA256 signature for API authentication
-    pub fn build_hmac_signature<T>(
-        secret: &str,
-        timestamp: u64,
-        method: &str,
-        path: &str,
-        body: Option<&T>,
-    ) -> Result<String>
-    where
-        T: ?Sized + Serialize,
-    {
-        let decoded = URL_SAFE
-            .decode(secret)
-            .map_err(|e| PolyfillError::config(format!("Invalid secret format: {}", e)))?;
-
-        let message = match body {
-            None => format!("{timestamp}{method}{path}"),
-            Some(data) => {
-                let json = serde_json::to_string(data)?;
-                format!("{timestamp}{method}{path}{json}")
-            },
-        };
-
-        let mut mac = HmacSha256::new_from_slice(&decoded)
-            .map_err(|e| PolyfillError::internal("HMAC initialization failed", e))?;
-
-        mac.update(message.as_bytes());
-        let result = mac.finalize();
-
-        Ok(URL_SAFE.encode(result.into_bytes()))
-    }
 
     /// Generate a secure random nonce
     pub fn generate_nonce() -> U256 {

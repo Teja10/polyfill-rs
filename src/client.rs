@@ -12,6 +12,7 @@ use crate::http_config::{
 use crate::types::{
     OrderOptions, PostOrder, PostOrderArgs, SignedOrderRequest, SignedOrderWithHash, WssAuth,
 };
+use crate::{BalanceAsset, TradingApproval, Wallet};
 use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
 use reqwest::header::HeaderName;
@@ -62,7 +63,7 @@ pub struct ClobClient {
     pub http_client: Client,
     pub base_url: String,
     chain_id: u64,
-    signer: Option<PrivateKeySigner>,
+    credential_nonce: U256,
     api_creds: Option<ApiCreds>,
     order_builder: Option<crate::orders::OrderBuilder>,
     #[allow(dead_code)]
@@ -136,7 +137,7 @@ impl ClobClient {
             http_client: optimized_client,
             base_url: host.to_string(),
             chain_id: 137, // Default to Polygon
-            signer: None,
+            credential_nonce: U256::ZERO,
             api_creds: None,
             order_builder: None,
             dns_cache,
@@ -161,7 +162,7 @@ impl ClobClient {
             http_client,
             base_url: host.to_string(),
             chain_id: 137,
-            signer: None,
+            credential_nonce: U256::ZERO,
             api_creds: None,
             order_builder: None,
             dns_cache: None,
@@ -186,7 +187,7 @@ impl ClobClient {
             http_client,
             base_url: host.to_string(),
             chain_id: 137,
-            signer: None,
+            credential_nonce: U256::ZERO,
             api_creds: None,
             order_builder: None,
             dns_cache: None,
@@ -195,13 +196,23 @@ impl ClobClient {
         }
     }
 
-    /// Create a client with L1 headers (for authentication)
-    pub fn with_l1_headers(host: &str, private_key: &str, chain_id: u64) -> Self {
+    /// Bind `private_key` and `wallet` to a Polygon client at `host`.
+    /// Fails before signing on an invalid key, account pairing or unsupported chain.
+    pub fn with_l1_headers(
+        host: &str,
+        private_key: &str,
+        chain_id: u64,
+        wallet: Wallet,
+    ) -> Result<Self> {
+        if chain_id != 137 {
+            return Err(PolyfillError::config(
+                "Only Polygon authentication is supported",
+            ));
+        }
         let signer = private_key
             .parse::<PrivateKeySigner>()
-            .expect("Invalid private key");
-
-        let order_builder = crate::orders::OrderBuilder::new(signer.clone(), None, None);
+            .map_err(|_| PolyfillError::config("Invalid private key"))?;
+        let order_builder = crate::orders::OrderBuilder::new(signer, wallet)?;
 
         let http_client = create_optimized_client().unwrap_or_else(|_| Client::new());
 
@@ -215,55 +226,58 @@ impl ClobClient {
         ));
         let buffer_pool = std::sync::Arc::new(crate::buffer_pool::BufferPool::new(512 * 1024, 10));
 
-        Self {
+        Ok(Self {
             http_client,
             base_url: host.to_string(),
             chain_id,
-            signer: Some(signer),
+            credential_nonce: U256::ZERO,
             api_creds: None,
             order_builder: Some(order_builder),
             dns_cache,
             connection_manager,
             buffer_pool,
-        }
+        })
     }
 
-    /// Create a client with L2 headers (for API key authentication)
+    /// Attach `api_creds` to the specified wallet. Returns the same errors as `with_l1_headers`.
     pub fn with_l2_headers(
         host: &str,
         private_key: &str,
         chain_id: u64,
+        wallet: Wallet,
         api_creds: ApiCreds,
-    ) -> Self {
-        let signer = private_key
-            .parse::<PrivateKeySigner>()
-            .expect("Invalid private key");
+    ) -> Result<Self> {
+        let mut client = Self::with_l1_headers(host, private_key, chain_id, wallet)?;
+        client.set_api_creds(api_creds);
+        Ok(client)
+    }
 
-        let order_builder = crate::orders::OrderBuilder::new(signer.clone(), None, None);
+    fn signer(&self) -> Option<&PrivateKeySigner> {
+        self.order_builder
+            .as_ref()
+            .map(crate::orders::OrderBuilder::signer)
+    }
 
-        let http_client = create_optimized_client().unwrap_or_else(|_| Client::new());
+    fn l2_auth(&self) -> Result<(&PrivateKeySigner, &ApiCreds)> {
+        let signer = self
+            .signer()
+            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
+        let creds = self
+            .api_creds
+            .as_ref()
+            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        Ok((signer, creds))
+    }
 
-        // Initialize infrastructure modules
-        let dns_cache = None; // Skip DNS cache for simplicity in this constructor
-        let connection_manager = Some(std::sync::Arc::new(
-            crate::connection_manager::ConnectionManager::new(
-                http_client.clone(),
-                host.to_string(),
-            ),
-        ));
-        let buffer_pool = std::sync::Arc::new(crate::buffer_pool::BufferPool::new(512 * 1024, 10));
-
-        Self {
-            http_client,
-            base_url: host.to_string(),
-            chain_id,
-            signer: Some(signer),
-            api_creds: Some(api_creds),
-            order_builder: Some(order_builder),
-            dns_cache,
-            connection_manager,
-            buffer_pool,
-        }
+    fn l2_config(&self) -> Result<(&PrivateKeySigner, &ApiCreds)> {
+        let signer = self
+            .signer()
+            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
+        let creds = self
+            .api_creds
+            .as_ref()
+            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
+        Ok((signer, creds))
     }
 
     /// Set API credentials
@@ -276,29 +290,21 @@ impl ClobClient {
         self.api_creds.as_ref()
     }
 
-    /// Set the funder (proxy wallet) address for order signing
-    ///
-    /// On Polymarket, users trade through proxy wallets. The EOA signs orders
-    /// but the proxy wallet is the actual owner of the funds.
-    ///
-    /// # Arguments
-    /// * `funder` - The proxy wallet address (hex string with 0x prefix)
-    /// * `sig_type` - Signature type: 1 for PolyProxy, 2 for PolyGnosisSafe
-    pub fn set_funder(&mut self, funder: &str, sig_type: u8) {
-        if let Some(signer) = &self.signer {
-            let funder_address: alloy_primitives::Address =
-                funder.parse().expect("Invalid funder address");
-            let sig_type = match sig_type {
-                1 => Some(crate::orders::SigType::PolyProxy),
-                2 => Some(crate::orders::SigType::PolyGnosisSafe),
-                _ => Some(crate::orders::SigType::Eoa),
-            };
-            self.order_builder = Some(crate::orders::OrderBuilder::new(
-                signer.clone(),
-                sig_type,
-                Some(funder_address),
-            ));
+    /// Select the nonce used on subsequent credential creation and derivation requests.
+    /// Changing sets invalidates cached credentials; no credentials are created or revoked here.
+    pub fn set_credential_nonce(&mut self, nonce: U256) {
+        if self.credential_nonce != nonce {
+            self.credential_nonce = nonce;
+            self.api_creds = None;
         }
+    }
+
+    /// Resolve the funding account's required approvals; fails without a wallet or CTF risk.
+    pub fn trading_approval(&self, side: Side, options: &OrderOptions) -> Result<TradingApproval> {
+        self.order_builder
+            .as_ref()
+            .ok_or_else(|| PolyfillError::auth("Wallet not set"))?
+            .trading_approval(side, options)
     }
 
     /// Start background keep-alive to maintain warm connection
@@ -340,8 +346,7 @@ impl ClobClient {
     /// Get the wallet address
     pub fn get_address(&self) -> Option<String> {
         use alloy_primitives::hex;
-        self.signer
-            .as_ref()
+        self.signer()
             .map(|s| hex::encode_prefixed(s.address().as_slice()))
     }
 
@@ -350,10 +355,10 @@ impl ClobClient {
     /// Returns `WssAuth` which can be used with `subscribe_market_channel` or `subscribe_user_channel`
     /// to receive authenticated WebSocket messages including trades.
     pub fn create_wss_auth(&self) -> Result<WssAuth> {
-        use alloy_primitives::{hex::encode_prefixed, U256};
+        use alloy_primitives::hex::encode_prefixed;
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let signer = self.signer.as_ref().ok_or_else(|| {
+        let signer = self.signer().ok_or_else(|| {
             PolyfillError::auth("No signer configured. Use with_l1_headers or with_l2_headers.")
         })?;
 
@@ -362,7 +367,7 @@ impl ClobClient {
             .expect("Time went backwards")
             .as_secs();
 
-        let nonce = U256::from(timestamp);
+        let nonce = self.credential_nonce;
         let timestamp_str = timestamp.to_string();
 
         // Sign using the same EIP-712 auth message as REST API
@@ -389,7 +394,7 @@ impl ClobClient {
         const PROXY_INIT_CODE_HASH: &str =
             "0xd21df8dc65880a8606f09fe0ce3df9b8869287ab0b058be05aa9e8af6330a00b";
 
-        let signer = self.signer.as_ref()?;
+        let signer = self.signer()?;
         let eoa = signer.address();
 
         // salt = keccak256(abi.encodePacked(eoa))
@@ -634,36 +639,46 @@ impl ClobClient {
         Ok(response.json().await?)
     }
 
-    /// Create a new API key
-    pub async fn create_api_key(&self, nonce: Option<U256>) -> Result<ApiCreds> {
+    /// Create credentials for the selected nonce, returning an error on any rejection.
+    pub async fn create_api_key(&self) -> Result<ApiCreds> {
+        self.request_api_key(false).await
+    }
+
+    async fn request_api_key(&self, derive_if_existing: bool) -> Result<ApiCreds> {
         let signer = self
-            .signer
-            .as_ref()
+            .signer()
             .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
 
-        let headers = create_l1_headers(signer, nonce)?;
+        let headers = create_l1_headers(signer, self.credential_nonce)?;
         let req =
             self.create_request_with_headers(Method::POST, "/auth/api-key", headers.into_iter());
 
         let response = req.send().await?;
-        if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "Failed to create API key",
-            ));
+        if response.status().is_success() {
+            return Ok(response.json::<ApiCreds>().await?);
         }
 
-        Ok(response.json::<ApiCreds>().await?)
+        let status = response.status().as_u16();
+        // Never propagate a rejection body or its decoding error: either may echo secrets.
+        if derive_if_existing
+            && matches!(status, 400 | 409)
+            && response
+                .bytes()
+                .await
+                .is_ok_and(|body| is_existing_api_key(&body))
+        {
+            return self.derive_api_key().await;
+        }
+        Err(PolyfillError::api(status, "Failed to create API key"))
     }
 
     /// Derive an existing API key
-    pub async fn derive_api_key(&self, nonce: Option<U256>) -> Result<ApiCreds> {
+    pub async fn derive_api_key(&self) -> Result<ApiCreds> {
         let signer = self
-            .signer
-            .as_ref()
+            .signer()
             .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
 
-        let headers = create_l1_headers(signer, nonce)?;
+        let headers = create_l1_headers(signer, self.credential_nonce)?;
         let req = self.create_request_with_headers(
             Method::GET,
             "/auth/derive-api-key",
@@ -681,29 +696,19 @@ impl ClobClient {
         Ok(response.json::<ApiCreds>().await?)
     }
 
-    /// Create or derive API key (try create first, fallback to derive)
-    pub async fn create_or_derive_api_key(&self, nonce: Option<U256>) -> Result<ApiCreds> {
-        match self.create_api_key(nonce).await {
-            Ok(creds) => Ok(creds),
-            Err(_) => self.derive_api_key(nonce).await,
-        }
+    /// Create credentials for the selected nonce or derive after a duplicate-key response.
+    /// Propagates transport and other API errors without issuing another request.
+    pub async fn create_or_derive_api_key(&self) -> Result<ApiCreds> {
+        self.request_api_key(true).await
     }
 
     /// Get all API keys for the authenticated user
     pub async fn get_api_keys(&self) -> Result<Vec<String>> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
+        let (signer, api_creds) = self.l2_config()?;
 
         let method = Method::GET;
         let endpoint = "/auth/api-keys";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, None)?;
 
         let response = self
             .http_client
@@ -728,19 +733,11 @@ impl ClobClient {
 
     /// Delete the current API key
     pub async fn delete_api_key(&self) -> Result<String> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
+        let (signer, api_creds) = self.l2_config()?;
 
         let method = Method::DELETE;
         let endpoint = "/auth/api-key";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, None)?;
 
         let response = self
             .http_client
@@ -956,20 +953,14 @@ impl ClobClient {
         order_type: OrderType,
         post_only: bool,
     ) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let (signer, api_creds) = self.l2_auth()?;
 
         // Owner field must reference the credential principal identifier
         // to maintain consistency with the authentication context layer
         let body =
             PostOrder::with_post_only(order, api_creds.api_key.clone(), order_type, post_only);
 
+        let body = serde_json::to_vec(&body)?;
         let headers = create_l2_headers(signer, api_creds, "POST", "/order", Some(&body))?;
         let req = self
             .create_request_with_headers(Method::POST, "/order", headers.into_iter())
@@ -977,7 +968,11 @@ impl ClobClient {
             .header("Origin", "https://polymarket.com")
             .header("Referer", "https://polymarket.com/");
 
-        let response = req.json(&body).send().await?;
+        let response = req
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let error_body = response.text().await?;
@@ -999,14 +994,7 @@ impl ClobClient {
             return Ok(Value::Array(Vec::new()));
         }
 
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let (signer, api_creds) = self.l2_auth()?;
 
         let body: Vec<PostOrder> = args
             .iter()
@@ -1020,6 +1008,7 @@ impl ClobClient {
             })
             .collect();
 
+        let body = serde_json::to_vec(&body)?;
         let headers = create_l2_headers(signer, api_creds, "POST", "/orders", Some(&body))?;
         let req = self
             .create_request_with_headers(Method::POST, "/orders", headers.into_iter())
@@ -1027,7 +1016,11 @@ impl ClobClient {
             .header("Origin", "https://polymarket.com")
             .header("Referer", "https://polymarket.com/");
 
-        let response = req.json(&body).send().await?;
+        let response = req
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let error_body = response.text().await.unwrap_or_default();
@@ -1052,21 +1045,19 @@ impl ClobClient {
 
     /// Cancel an order
     pub async fn cancel(&self, order_id: &str) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let (signer, api_creds) = self.l2_auth()?;
 
         let body = std::collections::HashMap::from([("orderID", order_id)]);
 
+        let body = serde_json::to_vec(&body)?;
         let headers = create_l2_headers(signer, api_creds, "DELETE", "/order", Some(&body))?;
         let req = self.create_request_with_headers(Method::DELETE, "/order", headers.into_iter());
 
-        let response = req.json(&body).send().await?;
+        let response = req
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let error_body = response.text().await?;
@@ -1081,19 +1072,17 @@ impl ClobClient {
 
     /// Cancel multiple orders
     pub async fn cancel_orders(&self, order_ids: &[String]) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let (signer, api_creds) = self.l2_auth()?;
 
-        let headers = create_l2_headers(signer, api_creds, "DELETE", "/orders", Some(order_ids))?;
+        let body = serde_json::to_vec(order_ids)?;
+        let headers = create_l2_headers(signer, api_creds, "DELETE", "/orders", Some(&body))?;
         let req = self.create_request_with_headers(Method::DELETE, "/orders", headers.into_iter());
 
-        let response = req.json(order_ids).send().await?;
+        let response = req
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?;
         if !response.status().is_success() {
             return Err(PolyfillError::api(
                 response.status().as_u16(),
@@ -1106,16 +1095,9 @@ impl ClobClient {
 
     /// Cancel all orders
     pub async fn cancel_all(&self) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let (signer, api_creds) = self.l2_auth()?;
 
-        let headers = create_l2_headers::<Value>(signer, api_creds, "DELETE", "/cancel-all", None)?;
+        let headers = create_l2_headers(signer, api_creds, "DELETE", "/cancel-all", None)?;
         let req =
             self.create_request_with_headers(Method::DELETE, "/cancel-all", headers.into_iter());
 
@@ -1143,19 +1125,11 @@ impl ClobClient {
         params: Option<&crate::types::OpenOrderParams>,
         next_cursor: Option<&str>,
     ) -> Result<Vec<crate::types::OpenOrder>> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let (signer, api_creds) = self.l2_auth()?;
 
         let method = Method::GET;
         let endpoint = "/data/orders";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, None)?;
 
         let query_params = match params {
             None => Vec::new(),
@@ -1226,19 +1200,11 @@ impl ClobClient {
         trade_params: Option<&crate::types::TradeParams>,
         next_cursor: Option<&str>,
     ) -> Result<Vec<Value>> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let (signer, api_creds) = self.l2_auth()?;
 
         let method = Method::GET;
         let endpoint = "/data/trades";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, None)?;
 
         let query_params = match trade_params {
             None => Vec::new(),
@@ -1287,61 +1253,48 @@ impl ClobClient {
         Ok(output)
     }
 
-    /// Get balance and allowance information for all assets
-    ///
-    /// This returns the current balance and allowance for each asset in your account.
-    /// Balance is how much you own, allowance is how much the exchange can spend on your behalf.
-    ///
-    /// You need both balance and allowance to place orders - the exchange needs permission
-    /// to move your tokens when orders are filled.
-    pub async fn get_balance_allowance(
-        &self,
-        params: Option<crate::types::BalanceAllowanceParams>,
-    ) -> Result<Value> {
-        let signer = self
-            .signer
+    /// Read cached balance and allowance for `asset`; fails on missing auth or HTTP errors.
+    pub async fn get_balance_allowance(&self, asset: BalanceAsset) -> Result<Value> {
+        Ok(self
+            .balance_request("/balance-allowance", asset)?
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    /// Refresh `asset` from chain; fails on missing auth or HTTP errors.
+    pub async fn update_balance_allowance(&self, asset: BalanceAsset) -> Result<()> {
+        self.balance_request("/balance-allowance/update", asset)?
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    fn balance_request(&self, endpoint: &str, asset: BalanceAsset) -> Result<RequestBuilder> {
+        let builder = self
+            .order_builder
             .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
+            .ok_or_else(|| PolyfillError::auth("Wallet not set"))?;
+        let creds = self
             .api_creds
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-
-        let mut params = params.unwrap_or_default();
-        if params.signature_type.is_none() {
-            params.set_signature_type(
-                self.order_builder
-                    .as_ref()
-                    .expect("OrderBuilder not set")
-                    .get_sig_type(),
-            );
+        let (asset_type, token_id) = match asset {
+            BalanceAsset::Collateral => ("COLLATERAL", None),
+            BalanceAsset::Ctf(id) => ("CONDITIONAL", Some(id)),
+            BalanceAsset::V2(id) => ("CONDITIONAL-V2", Some(id)),
+        };
+        let headers = create_l2_headers(builder.signer(), creds, "GET", endpoint, None)?;
+        let mut request = self
+            .create_request_with_headers(Method::GET, endpoint, headers.into_iter())
+            .query(&[("asset_type", asset_type)]);
+        if let Some(id) = token_id {
+            request = request.query(&[("token_id", id.to_string())]);
         }
-
-        let query_params = params.to_query_params();
-
-        let method = Method::GET;
-        let endpoint = "/balance-allowance";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .query(&query_params)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-
-        response
-            .json::<Value>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
+        Ok(request.query(&[("signature_type", builder.wallet().signature_type())]))
     }
 
     /// Set up notifications for order fills and other events
@@ -1353,19 +1306,11 @@ impl ClobClient {
     ///
     /// The signature proves you own the account and want to receive notifications.
     pub async fn get_notifications(&self) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let (signer, api_creds) = self.l2_auth()?;
 
         let method = Method::GET;
         let endpoint = "/notifications";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, None)?;
 
         let response = self
             .http_client
@@ -1378,12 +1323,11 @@ impl ClobClient {
             )
             .query(&[(
                 "signature_type",
-                &self
-                    .order_builder
+                self.order_builder
                     .as_ref()
-                    .expect("OrderBuilder not set")
-                    .get_sig_type()
-                    .to_string(),
+                    .ok_or_else(|| PolyfillError::auth("Wallet not set"))?
+                    .wallet()
+                    .signature_type(),
             )])
             .send()
             .await
@@ -1500,19 +1444,11 @@ impl ClobClient {
 
     /// Get single order by ID
     pub async fn get_order(&self, order_id: &str) -> Result<crate::types::OpenOrder> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
+        let (signer, api_creds) = self.l2_config()?;
 
         let method = Method::GET;
         let endpoint = &format!("/data/order/{}", order_id);
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, None)?;
 
         let response = self
             .http_client
@@ -1589,14 +1525,7 @@ impl ClobClient {
         market: Option<&str>,
         asset_id: Option<&str>,
     ) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
+        let (signer, api_creds) = self.l2_config()?;
 
         let method = Method::DELETE;
         let endpoint = "/cancel-market-orders";
@@ -1605,6 +1534,7 @@ impl ClobClient {
             ("asset_id", asset_id.unwrap_or("")),
         ]);
 
+        let body = serde_json::to_vec(&body)?;
         let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, Some(&body))?;
 
         let response = self
@@ -1616,7 +1546,8 @@ impl ClobClient {
                     .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
                     .collect(),
             )
-            .json(&body)
+            .header("Content-Type", "application/json")
+            .body(body)
             .send()
             .await
             .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
@@ -1629,19 +1560,11 @@ impl ClobClient {
 
     /// Drop (delete) notifications by IDs
     pub async fn drop_notifications(&self, ids: &[String]) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
+        let (signer, api_creds) = self.l2_config()?;
 
         let method = Method::DELETE;
         let endpoint = "/notifications";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, None)?;
 
         let response = self
             .http_client
@@ -1663,72 +1586,13 @@ impl ClobClient {
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
     }
 
-    /// Update balance allowance
-    pub async fn update_balance_allowance(
-        &self,
-        params: Option<crate::types::BalanceAllowanceParams>,
-    ) -> Result<Value> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
-
-        let mut params = params.unwrap_or_default();
-        if params.signature_type.is_none() {
-            params.set_signature_type(
-                self.order_builder
-                    .as_ref()
-                    .expect("OrderBuilder not set")
-                    .get_sig_type(),
-            );
-        }
-
-        let query_params = params.to_query_params();
-
-        let method = Method::GET;
-        let endpoint = "/balance-allowance/update";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let response = self
-            .http_client
-            .request(method, format!("{}{}", self.base_url, endpoint))
-            .headers(
-                headers
-                    .into_iter()
-                    .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-                    .collect(),
-            )
-            .query(&query_params)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-
-        response
-            .json::<Value>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
-    }
-
     /// Check if an order is scoring
     pub async fn is_order_scoring(&self, order_id: &str) -> Result<bool> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
+        let (signer, api_creds) = self.l2_config()?;
 
         let method = Method::GET;
         let endpoint = "/order-scoring";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, None)?;
 
         let response = self
             .http_client
@@ -1757,24 +1621,12 @@ impl ClobClient {
         &self,
         order_ids: &[&str],
     ) -> Result<std::collections::HashMap<String, bool>> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("Signer not configured"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::config("API credentials not configured"))?;
+        let (signer, api_creds) = self.l2_config()?;
 
         let method = Method::POST;
         let endpoint = "/orders-scoring";
-        let headers = create_l2_headers(
-            signer,
-            api_creds,
-            method.as_str(),
-            endpoint,
-            Some(order_ids),
-        )?;
+        let body = serde_json::to_vec(order_ids)?;
+        let headers = create_l2_headers(signer, api_creds, method.as_str(), endpoint, Some(&body))?;
 
         let response = self
             .http_client
@@ -1785,7 +1637,8 @@ impl ClobClient {
                     .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
                     .collect(),
             )
-            .json(order_ids)
+            .header("Content-Type", "application/json")
+            .body(body)
             .send()
             .await
             .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
@@ -1924,6 +1777,31 @@ pub use crate::types::{
 // Re-export for compatibility
 pub type PolyfillClient = ClobClient;
 
+fn is_existing_api_key(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Rejection<'a> {
+        #[serde(borrow)]
+        code: Option<&'a str>,
+        error: Option<&'a str>,
+        message: Option<&'a str>,
+    }
+
+    // Serde also accepts positional arrays for structs; only named fields identify a rejection.
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return false;
+    }
+    let Ok(rejection) = serde_json::from_slice::<Rejection>(body) else {
+        return false;
+    };
+    if let Some(code) = rejection.code {
+        return matches!(code, "API_KEY_ALREADY_EXISTS" | "DUPLICATE_API_KEY");
+    }
+    rejection.error.or(rejection.message).is_some_and(|reason| {
+        reason.eq_ignore_ascii_case("API key already exists")
+            || reason.eq_ignore_ascii_case("duplicate API key")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ClobClient, OrderArgs as ClientOrderArgs};
@@ -1943,14 +1821,16 @@ mod tests {
             base_url,
             "0x1234567890123456789012345678901234567890123456789012345678901234",
             137,
+            crate::Wallet::Eoa,
         )
+        .unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_client_creation() {
         let client = create_test_client("https://test.example.com");
         assert_eq!(client.base_url, "https://test.example.com");
-        assert!(client.signer.is_none());
+        assert!(client.signer().is_none());
         assert!(client.api_creds.is_none());
     }
 
@@ -1958,7 +1838,7 @@ mod tests {
     async fn test_client_with_l1_headers() {
         let client = create_test_client_with_auth("https://test.example.com");
         assert_eq!(client.base_url, "https://test.example.com");
-        assert!(client.signer.is_some());
+        assert!(client.signer().is_some());
         assert_eq!(client.chain_id, 137);
     }
 
@@ -1974,11 +1854,13 @@ mod tests {
             "https://test.example.com",
             "0x1234567890123456789012345678901234567890123456789012345678901234",
             137,
-            api_creds.clone(),
-        );
+            crate::Wallet::Eoa,
+            api_creds,
+        )
+        .unwrap();
 
         assert_eq!(client.base_url, "https://test.example.com");
-        assert!(client.signer.is_some());
+        assert!(client.signer().is_some());
         assert!(client.api_creds.is_some());
         assert_eq!(client.chain_id, 137);
     }
@@ -2487,12 +2369,12 @@ mod tests {
         let client = create_test_client("https://test.example.com");
 
         // Test initial state
-        assert!(client.signer.is_none());
+        assert!(client.signer().is_none());
         assert!(client.api_creds.is_none());
 
         // Test with auth
         let auth_client = create_test_client_with_auth("https://test.example.com");
-        assert!(auth_client.signer.is_some());
+        assert!(auth_client.signer().is_some());
         assert_eq!(auth_client.chain_id, 137);
     }
 
@@ -2581,6 +2463,151 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn wallet_balance_reads_and_refreshes_use_the_same_identity() {
+        use crate::{BalanceAsset, Wallet};
+        use alloy_primitives::{Address, U256};
+        let mut server = Server::new_async().await;
+        let smart = Address::from([17; 20]);
+        let key = alloy_primitives::hex::encode_prefixed([42; 32]);
+        let owner = key
+            .parse::<alloy_signer_local::PrivateKeySigner>()
+            .unwrap()
+            .address();
+        let owner_header = alloy_primitives::hex::encode_prefixed(owner.as_slice());
+        for (code, wallet) in [
+            (0, Wallet::Eoa),
+            (1, Wallet::Proxy(smart)),
+            (2, Wallet::Safe(smart)),
+            (3, Wallet::Deposit(smart)),
+        ] {
+            let client = ClobClient::with_l2_headers(
+                &server.url(),
+                &key,
+                137,
+                wallet,
+                ApiCredentials {
+                    api_key: "fixture".into(),
+                    secret: "c3ludGhldGlj".into(),
+                    passphrase: "fixture".into(),
+                },
+            )
+            .unwrap();
+            for (asset, query) in [
+                (BalanceAsset::Collateral, "asset_type=COLLATERAL"),
+                (
+                    BalanceAsset::Ctf(U256::from(123)),
+                    "asset_type=CONDITIONAL&token_id=123",
+                ),
+                (
+                    BalanceAsset::V2(U256::from(1) << 128),
+                    "asset_type=CONDITIONAL-V2&token_id=340282366920938463463374607431768211456",
+                ),
+            ] {
+                let query = format!("{query}&signature_type={code}");
+                let read = server
+                    .mock("GET", "/balance-allowance")
+                    .match_header("poly_address", owner_header.as_str())
+                    .match_query(query.as_str())
+                    .with_body(r#"{"balance":"7"}"#)
+                    .create_async()
+                    .await;
+                let refresh = server
+                    .mock("GET", "/balance-allowance/update")
+                    .match_header("poly_address", owner_header.as_str())
+                    .match_query(query.as_str())
+                    .with_status(204)
+                    .create_async()
+                    .await;
+                assert_eq!(
+                    client.get_balance_allowance(asset).await.unwrap()["balance"],
+                    "7"
+                );
+                client.update_balance_allowance(asset).await.unwrap();
+                read.assert_async().await;
+                refresh.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn credentials_reuse_nonce_until_explicit_rotation() {
+        let mut server = Server::new_async().await;
+        let mut client = create_test_client_with_auth(&server.url());
+        for (nonce, status, body) in [
+            ("0", 400, r#"{"error":"API key already exists"}"#),
+            ("41", 409, r#"{"code":"API_KEY_ALREADY_EXISTS"}"#),
+        ] {
+            let create = server
+                .mock("POST", "/auth/api-key")
+                .match_header("poly_nonce", nonce)
+                .with_status(status)
+                .with_body(body)
+                .expect(2)
+                .create_async()
+                .await;
+            let derive = server
+                .mock("GET", "/auth/derive-api-key")
+                .match_header("poly_nonce", nonce)
+                .with_body(r#"{"apiKey":"fixture","secret":"c3ludGhldGlj","passphrase":"fixture"}"#)
+                .expect(2)
+                .create_async()
+                .await;
+            for _ in 0..2 {
+                let credentials = client.create_or_derive_api_key().await.unwrap();
+                client.set_api_creds(credentials);
+                assert_eq!(client.create_wss_auth().unwrap().nonce, nonce);
+            }
+            create.assert_async().await;
+            derive.assert_async().await;
+            client.set_credential_nonce(nonce.parse().unwrap());
+            assert!(client.get_api_creds().is_some());
+            client.set_credential_nonce(alloy_primitives::U256::from(41));
+            if nonce == "0" {
+                assert!(client.get_api_creds().is_none());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_or_derive_api_key_preserves_non_duplicate_failures() {
+        for (status, body) in [
+            (400, r#"{"error":"invalid signature: sensitive"}"#),
+            (409, r#"{"code":"INVALID_NONCE","message":"sensitive"}"#),
+            (400, r#"{"error":"could not create api key"}"#),
+            (400, r#"["API_KEY_ALREADY_EXISTS",null,null]"#),
+            (409, "API key already exists: sensitive"),
+            (503, r#"{"error":"API key already exists"}"#),
+        ] {
+            let mut server = Server::new_async().await;
+            let create = server
+                .mock("POST", "/auth/api-key")
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let derive = server
+                .mock("GET", "/auth/derive-api-key")
+                .expect(0)
+                .create_async()
+                .await;
+
+            let client = create_test_client_with_auth(&server.url());
+            let result = client.create_or_derive_api_key().await;
+            assert!(matches!(
+                result,
+                Err(crate::errors::PolyfillError::Api {
+                    status: actual,
+                    message,
+                    error_code: None,
+                }) if usize::from(actual) == status && message == "Failed to create API key"
+            ));
+            create.assert_async().await;
+            derive.assert_async().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_create_or_derive_api_key() {
         let mut server = Server::new_async().await;
         let mock_response = r#"{
@@ -2589,7 +2616,6 @@ mod tests {
             "passphrase": "test-passphrase"
         }"#;
 
-        // Mock both create and derive endpoints since the method tries both
         let create_mock = server
             .mock("POST", "/auth/api-key")
             .with_header("content-type", "application/json")
@@ -2599,7 +2625,7 @@ mod tests {
             .await;
 
         let client = create_test_client_with_auth(&server.url());
-        let result = client.create_or_derive_api_key(None).await;
+        let result = client.create_or_derive_api_key().await;
 
         create_mock.assert_async().await;
         assert!(result.is_ok());
