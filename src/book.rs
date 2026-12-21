@@ -312,58 +312,76 @@ impl OrderBook {
         }
     }
 
-    /// Replace this book's contents from an external snapshot DTO.
+    /// Replace both sides, sequence and timestamp from `snapshot` on success.
+    /// Levels round to the 1e-4 grid; zero quantities are omitted.
     ///
-    /// Copies `timestamp` and `sequence` from the snapshot. Levels are rounded to
-    /// the 1e-4 fixed-point grid (`SCALE_FACTOR`). Returns validation errors for
-    /// token mismatch, negative size, and every fixed-point conversion failure,
-    /// including negative or out-of-range prices and arithmetic overflow.
+    /// # Errors
+    /// Leaves the book unchanged on token mismatch, negative size, conversion failure,
+    /// tick misalignment, or duplicate prices on one side after rounding.
     pub fn apply_snapshot(&mut self, snapshot: &crate::types::OrderBook) -> Result<()> {
         if snapshot.token_id != self.token_id {
             return Err(PolyfillError::validation("snapshot token_id mismatch"));
         }
-        self.bids.clear();
-        self.asks.clear();
-        for level in &snapshot.bids {
-            if level.size < Decimal::ZERO {
-                return Err(PolyfillError::validation("negative book level size"));
-            }
-            let price = decimal_to_price(level.price).map_err(PolyfillError::validation)?;
-            let qty = decimal_to_qty(level.size).map_err(PolyfillError::validation)?;
-            if qty > 0 {
-                self.bids.insert(price, qty);
-            }
-        }
-        for level in &snapshot.asks {
-            if level.size < Decimal::ZERO {
-                return Err(PolyfillError::validation("negative book level size"));
-            }
-            let price = decimal_to_price(level.price).map_err(PolyfillError::validation)?;
-            let qty = decimal_to_qty(level.size).map_err(PolyfillError::validation)?;
-            if qty > 0 {
-                self.asks.insert(price, qty);
-            }
-        }
+        let bids = self.snapshot_side(&snapshot.bids)?;
+        let asks = self.snapshot_side(&snapshot.asks)?;
+        self.bids = bids;
+        self.asks = asks;
         self.sequence = snapshot.sequence;
         self.timestamp = snapshot.timestamp;
         self.trim_depth();
         Ok(())
     }
 
-    /// Apply one absolute Decimal price level (size 0 removes the level).
-    ///
-    /// Rounds to the 1e-4 fixed-point grid. Returns validation errors for negative
-    /// size and every fixed-point conversion failure, including negative or
-    /// out-of-range prices and arithmetic overflow. Sequence-free: bypasses the
-    /// `apply_delta` sequence gate, which mm's per-(stream, side) parquet
-    /// `event_seq` cannot feed safely.
-    pub fn apply_level(&mut self, side: Side, price: Decimal, size: Decimal) -> Result<()> {
-        if size < Decimal::ZERO {
+    fn snapshot_side(&self, levels: &[BookLevel]) -> Result<BTreeMap<Price, Qty>> {
+        let mut prices = BTreeMap::new();
+        let mut has_zero = false;
+        for level in levels {
+            let FastBookLevel { price, size } = self.validated_level(level)?;
+            if prices.insert(price, size).is_some() {
+                return Err(PolyfillError::validation(
+                    "duplicate snapshot price after rounding",
+                ));
+            }
+            has_zero |= size == 0;
+        }
+        // Even an omitted level must not alias another price on the same side.
+        if has_zero {
+            prices.retain(|_, size| *size != 0);
+        }
+        Ok(prices)
+    }
+
+    fn validated_level(&self, level: &BookLevel) -> Result<FastBookLevel> {
+        if level.size < Decimal::ZERO {
             return Err(PolyfillError::validation("negative book level size"));
         }
-        let price_ticks = decimal_to_price(price).map_err(PolyfillError::validation)?;
-        let size_units = decimal_to_qty(size).map_err(PolyfillError::validation)?;
-        self.apply_level_fast(side, price_ticks, size_units);
+        let level = FastBookLevel::from_book_level(level).map_err(PolyfillError::validation)?;
+        self.validate_tick_alignment(level.price)?;
+        Ok(level)
+    }
+
+    fn validate_tick_alignment(&self, price: Price) -> Result<()> {
+        if let Some(tick) = self.tick_size_ticks {
+            if tick > 0 && !price.is_multiple_of(tick) {
+                warn!(
+                    "Rejecting misaligned price: {} not divisible by tick size {}",
+                    price, tick
+                );
+                return Err(PolyfillError::validation("Price not aligned to tick size"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the absolute `size` at `price` on `side`, rounding both to the 1e-4 grid.
+    /// A rounded size of zero removes the level. Unlike `apply_delta`, this does not
+    /// check or change the sequence or timestamp.
+    ///
+    /// # Errors
+    /// Leaves the book unchanged on negative size, conversion failure or tick misalignment.
+    pub fn apply_level(&mut self, side: Side, price: Decimal, size: Decimal) -> Result<()> {
+        let level = self.validated_level(&BookLevel { price, size })?;
+        self.apply_level_fast(side, level.price, level.size);
         self.trim_depth();
         Ok(())
     }
@@ -409,25 +427,7 @@ impl OrderBook {
             return Err(PolyfillError::validation("Token ID mismatch"));
         }
 
-        // TICK ALIGNMENT VALIDATION - this is where we enforce price rules
-        // If we have a tick size, make sure the price aligns properly
-        if let Some(tick_size_ticks) = self.tick_size_ticks {
-            // BEFORE (slow, ~200ns + multiple conversions):
-            // let tick_size_decimal = price_to_decimal(tick_size_ticks);
-            // if !is_price_tick_aligned(price_to_decimal(delta.price), tick_size_decimal) {
-            //     return Err(...);
-            // }
-
-            // AFTER (fast, ~2ns, pure integer):
-            if tick_size_ticks > 0 && !delta.price.is_multiple_of(tick_size_ticks) {
-                // Price is not aligned to tick size - reject the update
-                warn!(
-                    "Rejecting misaligned price: {} not divisible by tick size {}",
-                    delta.price, tick_size_ticks
-                );
-                return Err(PolyfillError::validation("Price not aligned to tick size"));
-            }
-        }
+        self.validate_tick_alignment(delta.price)?;
 
         // Update our tracking info
         self.sequence = delta.sequence;
@@ -776,37 +776,42 @@ impl OrderBookManager {
             .insert((exchange, symbol.to_string()), book);
     }
 
-    /// Replace the book from an external snapshot (`types::OrderBook`).
-    /// Converts the Vec<BookLevel> representation to the internal BTreeMap.
+    /// Atomically replace the book for `symbol` on `exchange` with `snapshot`, using the
+    /// manager's depth limit and the book's configured tick size.
+    ///
+    /// # Errors
+    /// Leaves the entry untouched if either token ID differs from `symbol`, the tick size
+    /// changes during validation, or [`OrderBook::apply_snapshot`] rejects the snapshot.
     pub async fn set_snapshot(
         &self,
         exchange: Exchange,
         symbol: &str,
         snapshot: &crate::types::OrderBook,
-    ) {
-        let mut book = OrderBook::new(symbol.to_string(), self.max_depth);
-        book.timestamp = snapshot.timestamp;
-        book.sequence = snapshot.sequence;
-        for level in &snapshot.bids {
-            if let (Ok(price), Ok(qty)) = (
-                crate::types::decimal_to_price(level.price),
-                crate::types::decimal_to_qty(level.size),
-            ) {
-                book.bids.insert(price, qty);
+    ) -> Result<()> {
+        let key = (exchange, symbol.to_string());
+        let configured_tick = |book: Option<&OrderBook>| match book {
+            Some(book) if book.token_id != symbol => {
+                Err(PolyfillError::validation("snapshot token_id mismatch"))
+            },
+            Some(book) => Ok(book.tick_size_ticks),
+            None => Ok(None),
+        };
+
+        let mut replacement = OrderBook::new(symbol.to_string(), self.max_depth);
+        replacement.tick_size_ticks = configured_tick(self.books.read().await.get(&key))?;
+        replacement.apply_snapshot(snapshot)?;
+
+        // Validate and trim without holding the manager lock, then publish only if still valid.
+        let _previous = {
+            let mut books = self.books.write().await;
+            if configured_tick(books.get(&key))? != replacement.tick_size_ticks {
+                return Err(PolyfillError::validation(
+                    "tick size changed during snapshot validation",
+                ));
             }
-        }
-        for level in &snapshot.asks {
-            if let (Ok(price), Ok(qty)) = (
-                crate::types::decimal_to_price(level.price),
-                crate::types::decimal_to_qty(level.size),
-            ) {
-                book.asks.insert(price, qty);
-            }
-        }
-        self.books
-            .write()
-            .await
-            .insert((exchange, symbol.to_string()), book);
+            books.insert(key, replacement)
+        };
+        Ok(())
     }
 
     /// Update a book with a delta.
@@ -1253,6 +1258,164 @@ mod tests {
         assert!(mid_fast.is_some()); // Should have a mid price
     }
 
+    #[tokio::test]
+    async fn test_manager_snapshot_uses_manager_depth_only_on_success() {
+        let manager = OrderBookManager::new(1);
+        let exchange = Exchange::Polymarket;
+        let symbol = "test_token";
+        let mut book = OrderBook::new(symbol.to_string(), 10);
+        book.set_tick_size_ticks(100);
+        book.apply_level_fast(Side::BUY, 4000, 10000);
+        book.apply_level_fast(Side::BUY, 4500, 20000);
+        book.apply_level_fast(Side::SELL, 5500, 30000);
+        book.apply_level_fast(Side::SELL, 6000, 40000);
+        let mut snapshot = book.snapshot();
+        let token_id_hash = book.token_id_hash;
+        manager.set_book(exchange, symbol, book).await;
+
+        // Even a level outside the retained depth must pass tick validation.
+        snapshot.asks[1].price = dec!(0.605);
+        assert!(manager
+            .set_snapshot(exchange, symbol, &snapshot)
+            .await
+            .is_err());
+        let unchanged = manager.get_or_create_book(exchange, symbol).await;
+        assert_eq!(unchanged.token_id, symbol);
+        assert_eq!(unchanged.token_id_hash, token_id_hash);
+        assert_eq!(unchanged.max_depth, 10);
+        assert_eq!(unchanged.bids.len(), 2);
+        assert_eq!(unchanged.asks.len(), 2);
+
+        snapshot.asks[1].price = dec!(0.6);
+        manager
+            .set_snapshot(exchange, symbol, &snapshot)
+            .await
+            .unwrap();
+        let stored = manager.get_or_create_book(exchange, symbol).await;
+        assert_eq!(stored.tick_size_ticks, Some(100));
+        assert_eq!(stored.max_depth, 1);
+        assert_eq!(stored.bids, BTreeMap::from([(4500, 20000)]));
+        assert_eq!(stored.asks, BTreeMap::from([(5500, 30000)]));
+    }
+
+    #[tokio::test]
+    async fn test_manager_rejects_snapshot_if_tick_changes_before_commit() {
+        let manager = OrderBookManager::new(1);
+        let exchange = Exchange::Polymarket;
+        let symbol = "test_token";
+        let mut book = OrderBook::new(symbol.to_string(), 10);
+        let mut snapshot = book.snapshot();
+        snapshot.bids.push(BookLevel {
+            price: dec!(0.405),
+            size: Decimal::ONE,
+        });
+        book.set_tick_size_ticks(100);
+
+        // Tokio queues locks in FIFO order: read the old tick, install the new book, then commit.
+        let gate = manager.books.write().await;
+        let update = manager.set_snapshot(exchange, symbol, &snapshot);
+        let install = manager.set_book(exchange, symbol, book);
+        tokio::pin!(update, install);
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(futures::poll!(&mut install).is_pending());
+        drop(gate);
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(futures::poll!(&mut install).is_ready());
+        assert!(update.await.is_err());
+
+        let stored = manager.get_or_create_book(exchange, symbol).await;
+        assert_eq!(stored.tick_size_ticks, Some(100));
+        assert!(stored.bids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_manager_snapshot_failure_preserves_book_and_tick() {
+        let manager = OrderBookManager::new(10);
+        let exchange = Exchange::Polymarket;
+        let symbol = "test_token";
+        let mut book = OrderBook::new(symbol.to_string(), 10);
+        book.set_tick_size(dec!(0.01)).unwrap();
+        let mut snapshot = book.snapshot();
+        manager.set_book(exchange, symbol, book).await;
+
+        snapshot.sequence = 7;
+        snapshot.bids.push(BookLevel {
+            price: dec!(0.4),
+            size: dec!(1),
+        });
+        snapshot.asks.push(BookLevel {
+            price: dec!(0.6),
+            size: dec!(2),
+        });
+        manager
+            .set_snapshot(exchange, symbol, &snapshot)
+            .await
+            .unwrap();
+        let before = manager.get_or_create_book(exchange, symbol).await;
+        assert_eq!(before.sequence, 7);
+        assert_eq!(
+            before.best_bid_fast(),
+            Some(FastBookLevel::new(4000, 10000))
+        );
+        assert_eq!(
+            before.best_ask_fast(),
+            Some(FastBookLevel::new(6000, 20000))
+        );
+
+        snapshot.sequence += 1;
+        snapshot.timestamp += chrono::Duration::seconds(1);
+        snapshot.bids[0].price = dec!(0.45);
+        snapshot.asks[0].price = dec!(0.55);
+        for (price, size) in [
+            (dec!(0.65), Decimal::MAX),
+            (dec!(0.55004), Decimal::ONE),
+            (dec!(0.555), Decimal::ONE),
+        ] {
+            snapshot.asks.push(BookLevel { price, size });
+            assert!(manager
+                .set_snapshot(exchange, symbol, &snapshot)
+                .await
+                .is_err());
+            let after = manager.get_or_create_book(exchange, symbol).await;
+            assert_eq!(after.bids, before.bids);
+            assert_eq!(after.asks, before.asks);
+            assert_eq!(after.sequence, before.sequence);
+            assert_eq!(after.timestamp, before.timestamp);
+            assert_eq!(after.tick_size_ticks, Some(100));
+            snapshot.asks.pop();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manager_rejects_invalid_initial_snapshot_without_inserting() {
+        let manager = OrderBookManager::new(10);
+        let exchange = Exchange::Polymarket;
+        let symbol = "test_token";
+        let mut snapshot = OrderBook::new(symbol.to_string(), 10).snapshot();
+        assert!(manager
+            .set_snapshot(exchange, "other", &snapshot)
+            .await
+            .is_err());
+
+        snapshot.asks.push(BookLevel {
+            price: dec!(0.6),
+            size: Decimal::MAX,
+        });
+        assert!(manager
+            .set_snapshot(exchange, symbol, &snapshot)
+            .await
+            .is_err());
+        assert!(manager.get_all_books().await.is_empty());
+
+        snapshot.asks[0].size = Decimal::ONE;
+        manager
+            .set_snapshot(exchange, symbol, &snapshot)
+            .await
+            .unwrap();
+        let stored = manager.get_book(exchange, symbol).await.unwrap();
+        assert_eq!(stored.asks[0].size, Decimal::ONE);
+    }
+
     #[test]
     fn test_apply_snapshot_round_trip() {
         let timestamp = Utc::now();
@@ -1299,6 +1462,81 @@ mod tests {
         assert_eq!(round_trip.asks[0].size, dec!(30));
         assert_eq!(round_trip.asks[1].price, dec!(0.5201));
         assert_eq!(round_trip.asks[1].size, dec!(40.0001));
+    }
+
+    #[test]
+    fn test_late_invalid_ask_preserves_both_sides_and_metadata() {
+        let mut book = OrderBook::new("test_token".to_string(), 1);
+        book.apply_level_fast(Side::BUY, 4000, 10000);
+        book.apply_level_fast(Side::SELL, 6000, 20000);
+        book.sequence = 7;
+        let before = book.clone();
+        let mut snapshot = book.snapshot();
+        snapshot.sequence += 1;
+        snapshot.timestamp += chrono::Duration::seconds(1);
+        snapshot.bids[0].price = dec!(0.45);
+        snapshot.asks[0].price = dec!(0.55);
+        snapshot.asks.push(BookLevel {
+            price: dec!(0.65),
+            size: dec!(-1),
+        });
+
+        assert!(book.apply_snapshot(&snapshot).is_err());
+        assert_eq!(book.bids, before.bids);
+        assert_eq!(book.asks, before.asks);
+        assert_eq!(book.sequence, before.sequence);
+        assert_eq!(book.timestamp, before.timestamp);
+    }
+
+    #[test]
+    fn test_snapshot_rejects_rounded_price_collisions_per_side() {
+        let mut book = OrderBook::new("test_token".to_string(), 10);
+        let mut snapshot = book.snapshot();
+        snapshot.bids.push(BookLevel {
+            price: dec!(0.50001),
+            size: dec!(2),
+        });
+        snapshot.asks.push(BookLevel {
+            price: dec!(0.50004),
+            size: dec!(3),
+        });
+        book.apply_snapshot(&snapshot).unwrap();
+        let bid = FastBookLevel::new(5000, 20000);
+        let ask = FastBookLevel::new(5000, 30000);
+        assert_eq!(book.best_bid_fast(), Some(bid));
+        assert_eq!(book.best_ask_fast(), Some(ask));
+
+        snapshot.bids.append(&mut snapshot.asks);
+        assert!(book.apply_snapshot(&snapshot).is_err());
+        std::mem::swap(&mut snapshot.bids, &mut snapshot.asks);
+        assert!(book.apply_snapshot(&snapshot).is_err());
+        assert_eq!(book.best_bid_fast(), Some(bid));
+        assert_eq!(book.best_ask_fast(), Some(ask));
+    }
+
+    #[test]
+    fn test_decimal_book_methods_validate_ticks_after_rounding() {
+        let mut book = OrderBook::new("test_token".to_string(), 10);
+        book.set_tick_size(dec!(0.01)).unwrap();
+        book.apply_level(Side::BUY, dec!(0.50004), dec!(2)).unwrap();
+        let mut snapshot = book.snapshot();
+        snapshot.asks.push(BookLevel {
+            price: dec!(0.505),
+            size: Decimal::ONE,
+        });
+
+        assert!(book.apply_snapshot(&snapshot).is_err());
+        assert!(book
+            .apply_level(Side::BUY, dec!(0.505), Decimal::ONE)
+            .is_err());
+        assert_eq!(book.best_bid_fast(), Some(FastBookLevel::new(5000, 20000)));
+        assert!(book.best_ask_fast().is_none());
+
+        snapshot.asks[0].price = dec!(0.51004);
+        snapshot.bids[0].size = dec!(0.00004);
+        book.apply_snapshot(&snapshot).unwrap();
+        assert!(book.best_bid_fast().is_none());
+        assert_eq!(book.best_ask_fast(), Some(FastBookLevel::new(5100, 10000)));
     }
 
     #[test]
