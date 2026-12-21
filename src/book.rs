@@ -524,6 +524,14 @@ impl OrderBook {
         }
     }
 
+    /// Discard projected levels for a rebuild at `max_depth` without changing freshness.
+    #[cfg(feature = "stream")]
+    pub(crate) fn reset_projection(&mut self, max_depth: usize) {
+        self.bids.clear();
+        self.asks.clear();
+        self.max_depth = max_depth;
+    }
+
     /// Clear all bids and asks from the book
     ///
     /// Used when applying a full snapshot (e.g., from Coinbase level2)

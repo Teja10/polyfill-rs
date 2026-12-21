@@ -57,13 +57,7 @@ fn retry_after(error: &WsError, now: SystemTime) -> Option<Duration> {
                 .unwrap_or(Duration::MAX),
         );
     }
-    // All HTTP-date forms end in " HH:MM:SS GMT" or " HH:MM:SS YYYY".
-    // httpdate 1.0.3 does not enforce the space before the RFC 850 clock.
-    if value.rsplit(' ').nth(1)?.len() != "HH:MM:SS".len() {
-        return None;
-    }
-    httpdate::parse_http_date(value)
-        .ok()?
+    crate::errors::parse_retry_date(value)?
         .duration_since(now)
         .ok()
 }
@@ -351,7 +345,8 @@ impl WsTransport {
     }
 
     /// Reconnect with exponential backoff. HTTP 401/403 fail immediately; transient
-    /// failures respect Retry-After and return a connection error on retry exhaustion.
+    /// failures respect Retry-After. Exhaustion returns the final rate limit with
+    /// its retry delay intact, or a connection error for other transient failures.
     /// If the retry deadline cannot be represented, return the triggering error.
     ///
     /// Streams should call this when they detect connection issues,
@@ -390,6 +385,8 @@ impl WsTransport {
                             delay.mul_f64(self.reconnect_config.backoff_multiplier),
                             self.reconnect_config.max_delay,
                         );
+                    } else if matches!(e, PolyfillError::RateLimit { .. }) {
+                        return Err(e);
                     }
                 },
             }
@@ -592,6 +589,28 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_preserves_retry_after_on_the_last_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()))
+            .with_reconnect_config(ReconnectConfig {
+                max_retries: 1,
+                ..ReconnectConfig::default()
+            });
+        let (_, result) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(reject_upgrade(&listener, 429, 60), transport.reconnect())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(PolyfillError::RateLimit {
+                retry_after: Some(delay),
+                ..
+            }) if delay == Duration::from_secs(60)
+        ));
     }
 
     #[tokio::test]

@@ -90,6 +90,8 @@ enum AssetState {
 ///
 /// Pass the complete CLOB URL to [`Self::new`]. Keep polling the stream to drive
 /// text PING every ten seconds, independently of incoming data and control frames.
+/// On heartbeat failure, poll through any decoded events to receive the error
+/// before changing subscriptions.
 /// A peer close produces one [`StreamMessage::Closed`] followed by EOF. Callers
 /// own retry/backoff: 1013 is retryable, and 1000 is retryable unless the peer
 /// explicitly reports all subscribed assets resolved or every tracked asset has
@@ -109,6 +111,7 @@ pub struct WebSocketStream {
     /// Current market subscriptions on this socket.
     assets: HashMap<String, AssetState>,
     pending: std::vec::IntoIter<Result<BookMessage>>,
+    heartbeat_error: Option<PolyfillError>,
 }
 
 impl std::fmt::Debug for WebSocketStream {
@@ -186,6 +189,7 @@ impl WebSocketStream {
             channel: None,
             assets: HashMap::new(),
             pending: Default::default(),
+            heartbeat_error: None,
         }
     }
 
@@ -197,9 +201,9 @@ impl WebSocketStream {
     }
 
     fn ensure_not_closing(&self) -> Result<()> {
-        if self.transport.is_closing() {
+        if self.transport.is_closing() || self.heartbeat_error.is_some() {
             return Err(PolyfillError::stream(
-                "Poll the pending peer close before changing subscriptions",
+                "Poll the pending close or heartbeat failure before changing subscriptions",
                 crate::errors::StreamErrorKind::SubscriptionFailed,
             ));
         }
@@ -438,12 +442,14 @@ fn invalid_user_message() -> PolyfillError {
 
 fn user_event(value: serde_json::Value) -> Result<StreamMessage> {
     let event_type = value.get("event_type");
-    let kind = event_type
-        .or_else(|| value.get("type"))
-        .and_then(|v| v.as_str());
+    let message_type = value.get("type");
     if value.get("error").is_some_and(|error| !error.is_null())
         || value.get("success").and_then(|v| v.as_bool()) == Some(false)
-        || kind.is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        || [event_type, message_type]
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .any(|kind| kind.eq_ignore_ascii_case("error"))
     {
         return Err(PolyfillError::stream(
             "USER subscription rejected",
@@ -451,7 +457,10 @@ fn user_event(value: serde_json::Value) -> Result<StreamMessage> {
         ));
     }
 
-    match kind {
+    match event_type
+        .or(message_type)
+        .and_then(serde_json::Value::as_str)
+    {
         Some("order") if event_type.is_some() => {
             serde_json::from_value(value).map(|data| StreamMessage::UserOrderUpdate { data })
         },
@@ -507,8 +516,9 @@ impl Stream for WebSocketStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
             if let Err(error) = std::task::ready!(self.poll_heartbeat(cx)) {
-                self.disconnect();
-                return Poll::Ready(Some(Err(error)));
+                // Stop writes immediately, but deliver the entire decoded frame first.
+                self.transport.disconnect();
+                self.heartbeat_error = Some(error);
             }
             if let Some(Channel::User(_, pending)) = &mut self.channel {
                 if let Some(event) = pending.next() {
@@ -517,6 +527,10 @@ impl Stream for WebSocketStream {
             }
             if let Some(data) = self.pending.next() {
                 return Poll::Ready(Some(data.map(|data| StreamMessage::Market { data })));
+            }
+            if let Some(error) = self.heartbeat_error.take() {
+                self.disconnect();
+                return Poll::Ready(Some(Err(error)));
             }
             let received = {
                 let mut recv = std::pin::pin!(self.transport.recv());
@@ -990,6 +1004,27 @@ mod tests {
     }
 
     #[test]
+    fn user_event_rejects_errors_in_either_discriminator() {
+        for (event_type, action) in [("order", "ERROR"), ("Error", "UPDATE")] {
+            let error = user_event(serde_json::json!({
+                "event_type": event_type, "type": action, "id": "resting",
+                "market": "m", "asset_id": "123", "price": "0.57", "side": "BUY",
+                "original_size": "10", "size_matched": "2.25", "timestamp": "1738442465000",
+                "message": "private detail"
+            }))
+            .unwrap_err();
+            assert!(!format!("{error:?}").contains("private detail"));
+            assert!(matches!(
+                error,
+                PolyfillError::Stream {
+                    kind: crate::errors::StreamErrorKind::SubscriptionFailed,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn user_frame_accepts_typed_events_and_redacts_decode_errors() {
         let mut pending = Default::default();
         let order = br#"{"type":"user_order_update","data":{"id":"o","token_id":"123",
@@ -1109,6 +1144,44 @@ mod tests {
         subscription.unwrap();
         peer.next().await.unwrap().unwrap();
         (stream, peer)
+    }
+
+    #[tokio::test]
+    async fn heartbeat_failure_follows_decoded_user_and_market_batches() {
+        for user in [true, false] {
+            let (mut stream, mut peer) = market_pair().await;
+            let event = if user {
+                stream.channel = Some(Channel::User(heartbeat_timer(), Default::default()));
+                r#"{"type":"user_trade","data":{"id":"f","order_id":"o","token_id":"123",
+                    "side":"BUY","price":"0.57","size":"1","timestamp":"2025-01-01T00:00:00Z",
+                    "maker_address":"0x1111111111111111111111111111111111111111",
+                    "taker_address":"0x2222222222222222222222222222222222222222","fee":"0"}}"#
+            } else {
+                r#"{"event_type":"book","asset_id":"a"}"#
+            };
+            peer.send(WsMessage::Text(format!("[{event},{event},{event}]")))
+                .await
+                .unwrap();
+            stream.next().await.unwrap().unwrap();
+
+            // A local close makes the next PING fail without racing a TCP reset.
+            let socket = stream.transport.connection_mut().unwrap();
+            socket.close(None).await.unwrap();
+            let timer = match stream.channel.as_mut().unwrap() {
+                Channel::User(timer, _) | Channel::Market(timer) => timer,
+            };
+            timer.reset_at(Instant::now() - Duration::from_secs(1));
+            for _ in 0..2 {
+                let item = stream.next().await.unwrap().unwrap();
+                assert!(matches!(
+                    (user, item),
+                    (true, StreamMessage::UserTrade { .. }) | (false, StreamMessage::Market { .. })
+                ));
+                assert!(!stream.is_connected());
+            }
+            assert!(stream.next().await.unwrap().is_err());
+            assert!(stream.next().await.is_none());
+        }
     }
 
     #[tokio::test]

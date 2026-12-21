@@ -184,7 +184,8 @@ pub struct RelayerSubmitResponse {
 ///
 /// Nonce reservations are shared by all clients for a Safe in this process only.
 /// Coordinate other processes separately and reconcile outstanding writes after a restart.
-/// A `STATE_FAILED` receipt returns [`PolyfillError::Api`] with the transaction ID and nonce.
+/// A `STATE_FAILED` receipt returns [`PolyfillError::Api`] with the Safe nonce only.
+/// Obtain the transaction ID independently from the relayer for reconciliation.
 /// For this or a later failure, see [`Self::reconcile_failed_submission`] before resubmitting.
 pub struct CtfClient {
     http: Client,
@@ -406,13 +407,13 @@ impl CtfClient {
             },
             "STATE_FAILED" => {
                 // A named failure acknowledges the attempt but does not prove nonexecution.
-                let id = receipt.transaction_id;
-                let message = format!(
-                    "STATE_FAILED for transaction {id:?} at Safe nonce {nonce}; \
-                     reconcile before retrying"
-                );
-                self.finish_submission(attempt, Some(Submission::Accepted(nonce, id)));
-                Err(PolyfillError::api(status.as_u16(), message))
+                // The relayer could echo credentials in the ID. Keep it out of diagnostics.
+                let accepted = Submission::Accepted(nonce, receipt.transaction_id);
+                self.finish_submission(attempt, Some(accepted));
+                Err(PolyfillError::api(
+                    status.as_u16(),
+                    format!("STATE_FAILED at Safe nonce {nonce}; reconcile before retrying"),
+                ))
             },
             _ => Err(indeterminate(nonce)),
         }
@@ -1127,6 +1128,7 @@ mod tests {
         let rpc = mock_nonce(&mut server, 5, 4).await;
         let failed = server
             .mock("POST", "/submit")
+            .match_header("relayer_api_key", "tx")
             .with_body(r#"{"transactionID":"tx","state":"STATE_FAILED"}"#)
             .expect(1)
             .create_async()
@@ -1137,13 +1139,15 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        let a = client(&server.url(), &safe(0xc7));
+        let mut a = client(&server.url(), &safe(0xc7));
+        a.relayer_api_key = "tx".into();
         let b = client(&server.url(), &safe(0xc7));
         let error = submit(&a, "5").await.unwrap_err();
         assert!(!error.is_retryable());
-        assert!(error
-            .to_string()
-            .contains(r#"transaction "tx" at Safe nonce 5"#));
+        let display = error.to_string();
+        assert!(display.contains("STATE_FAILED at Safe nonce 5"));
+        assert!(!display.contains(a.relayer_api_key.as_str()));
+        assert!(!format!("{error:?}").contains(a.relayer_api_key.as_str()));
         failed.assert_async().await;
         assert!(b.reconcile_failed_submission("5", "other").await.is_err());
         assert!(b.reconcile_failed_submission("6", "tx").await.is_err());

@@ -55,6 +55,31 @@ pub(super) fn quantity_units(size: Decimal) -> Result<Qty> {
     decimal_to_qty(size).map_err(|e| PolyfillError::parse(e, None))
 }
 
+/// Add nonnegative snapshot sizes, rejecting overflow or loss of decimal precision.
+pub(super) fn add_exact_size(total: Decimal, size: Decimal) -> Result<Decimal> {
+    let sum = total
+        .checked_add(size)
+        .filter(|&sum| sum <= Decimal::from(SIZE_CEILING))
+        .ok_or_else(|| PolyfillError::parse("Coinbase quantity overflow", None))?;
+
+    // checked_add can round to fit its 96-bit mantissa. When scale shrinks, the
+    // discarded digits must sum to zero or carry exactly into the retained digits.
+    let scale = total.scale().max(size.scale());
+    if sum.scale() < scale {
+        let discarded = |value: Decimal| {
+            let digits = value.scale().saturating_sub(sum.scale());
+            (value.mantissa() % 10_i128.pow(digits)) * 10_i128.pow(scale - value.scale())
+        };
+        let remainder = discarded(total) + discarded(size);
+        if remainder != 0 && remainder != 10_i128.pow(scale - sum.scale()) {
+            return Err(PolyfillError::validation(
+                "Coinbase snapshot quantity loses decimal precision",
+            ));
+        }
+    }
+    Ok(sum)
+}
+
 /// Combine projected quantities without exceeding the book's arithmetic limit.
 pub(super) fn add_units(total: Qty, units: Qty) -> Result<Qty> {
     // Each operand is at most MAX_QTY (half the signed integer range).
@@ -174,16 +199,14 @@ pub fn parse_message_value(value: Value) -> Result<Message> {
 /// Sum decimal quantities at each exact tick before rounding once. Return
 /// nonzero levels from `snapshot` best prices first on each side.
 /// Invalid levels, prices not representable as exact ticks and totals exceeding
-/// the quantity limit return a parse error.
+/// the quantity limit return a parse error. A duplicate price whose quantity
+/// cannot be summed exactly returns a validation error.
 pub fn snapshot_to_fast(snapshot: &Snapshot) -> Result<FastSnapshot> {
     fn project_side(levels: &[(String, String)]) -> Result<Vec<(Price, Qty)>> {
         let mut totals = BTreeMap::new();
         for (price, size) in levels {
             let total = totals.entry(parse_price(price)?).or_insert(Decimal::ZERO);
-            *total = total
-                .checked_add(nonnegative_size(size)?)
-                .filter(|&sum| sum <= Decimal::from(SIZE_CEILING))
-                .ok_or_else(|| PolyfillError::parse("Coinbase quantity overflow", None))?;
+            *total = add_exact_size(*total, nonnegative_size(size)?)?;
         }
 
         let mut projected = Vec::with_capacity(totals.len());
@@ -320,6 +343,26 @@ mod tests {
             format!("{}.{:04}", MAX_QTY / SCALE_FACTOR, MAX_QTY % SCALE_FACTOR),
         ));
         assert!(snapshot_to_fast(&snapshot).is_err());
+    }
+
+    #[test]
+    fn snapshot_rejects_precision_loss_but_allows_exact_carry() {
+        let mut snapshot = Snapshot {
+            product_id: "BTC-USD".into(),
+            bids: vec![
+                ("1".into(), "10".into()),
+                ("1.0".into(), "0.0000500000000000000000000001".into()),
+            ],
+            asks: vec![],
+        };
+        assert!(matches!(
+            snapshot_to_fast(&snapshot),
+            Err(PolyfillError::Validation { .. })
+        ));
+
+        snapshot.bids[0].1 = "4.9999999999999999999999999999".into();
+        snapshot.bids[1].1 = "5.0000000000000000000000000001".into();
+        assert_eq!(snapshot_to_fast(&snapshot).unwrap().bids, [(10000, 100000)]);
     }
 
     #[test]

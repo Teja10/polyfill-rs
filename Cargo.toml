@@ -80,6 +80,14 @@ env_logger = "0.10"
 default = ["stream"]
 stream = ["tokio-tungstenite", "dep:log"]
 
+[[example]]
+name = "coinbase_btc"
+required-features = ["stream"]
+
+[[example]]
+name = "comprehensive_demo"
+required-features = ["stream"]
+
 [[bench]]
 name = "book_updates"
 harness = false

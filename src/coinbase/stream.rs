@@ -5,7 +5,8 @@
 
 use crate::book::OrderBook;
 use crate::coinbase::decode::{
-    add_units, exact_level, parse_message, parse_side, project_level, quantity_units,
+    add_exact_size, add_units, exact_level, parse_message, parse_side, project_level,
+    quantity_units,
 };
 use crate::coinbase::types::{
     Message, SpotObservation, SpotSource, SpotState, Subscribe, Unsubscribe,
@@ -45,9 +46,7 @@ impl SpotSide {
             let (price, size) = exact_level(price, size)?;
             if !size.is_zero() {
                 let total = self.exact.entry(price).or_default();
-                *total = total.checked_add(size).ok_or_else(|| {
-                    PolyfillError::parse("Coinbase snapshot quantity overflow", None)
-                })?;
+                *total = add_exact_size(*total, size)?;
             }
         }
         for (&price, &size) in &self.exact {
@@ -239,7 +238,7 @@ impl CoinbaseStream {
             return self;
         }
         for (id, book) in &mut self.books {
-            *book = OrderBook::new(id.clone(), depth);
+            book.reset_projection(depth);
             let spot = self
                 .spot_books
                 .get_mut(id)
@@ -439,6 +438,7 @@ impl CoinbaseStream {
                     spot.side_mut(side)
                         .load_snapshot(&mut book, side, self.max_depth, levels)?;
                 }
+                book.timestamp = observed_at;
                 self.books.insert(id.clone(), book);
                 self.spot_books.insert(id.clone(), spot);
             },
@@ -469,6 +469,7 @@ impl CoinbaseStream {
                 }
                 spot.exchange_time = Some(time);
                 spot.observed_at = observed_at;
+                book.timestamp = observed_at;
             },
             Message::Heartbeat(_)
             | Message::Subscriptions(_)
@@ -681,6 +682,25 @@ mod tests {
     }
 
     #[test]
+    fn depth_changes_preserve_the_last_book_observation() {
+        let mut stream = CoinbaseStream::new(vec![BTC.into()]);
+        let snapshot_at = DateTime::UNIX_EPOCH;
+        stream.handle_message(SNAPSHOT.into(), snapshot_at).unwrap();
+        assert_eq!(stream.book(BTC).unwrap().timestamp, snapshot_at);
+
+        stream = stream.with_max_depth(0);
+        assert_eq!(stream.book(BTC).unwrap().timestamp, snapshot_at);
+        let update_at = snapshot_at + Duration::from_secs(1);
+        stream.handle_message(UPDATE.into(), update_at).unwrap();
+        assert_eq!(stream.book(BTC).unwrap().timestamp, update_at);
+
+        stream = stream.with_max_depth(1);
+        let book = stream.book(BTC).unwrap();
+        assert_eq!(book.timestamp, update_at);
+        assert!(book.is_stale(Duration::from_secs(60)));
+    }
+
+    #[test]
     fn bounded_projection_restores_updated_reserves_on_both_sides() {
         let mut stream = CoinbaseStream::new(vec![BTC.into()]).with_max_depth(1);
         let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
@@ -752,6 +772,22 @@ mod tests {
         let book = stream.book(BTC).unwrap();
         assert_eq!(book.best_bid().unwrap().size, Decimal::from(4));
         assert!(book.best_ask().is_none());
+    }
+
+    #[test]
+    fn duplicate_snapshot_precision_loss_invalidates_both_books() {
+        let mut stream = CoinbaseStream::new(vec![BTC.into()]);
+        let now = DateTime::UNIX_EPOCH;
+        stream.handle_message(SNAPSHOT.into(), now).unwrap();
+        let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
+            "bids":[["0.1","10.00005"],["0.10000","0.0000000000000000000000000001"]],
+            "asks":[["1","1"]]}"#;
+        assert!(matches!(
+            stream.handle_message(snapshot.into(), now),
+            Err(PolyfillError::Validation { .. })
+        ));
+        assert!(matches!(stream.spot(BTC), SpotState::Gap));
+        assert!(stream.books().is_empty());
     }
 
     #[test]
@@ -945,10 +981,10 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(PolyfillError::Stream {
-                kind: StreamErrorKind::ConnectionFailed,
+            Err(PolyfillError::RateLimit {
+                retry_after: Some(delay),
                 ..
-            })
+            }) if delay == Duration::from_secs(60)
         ));
         assert!(stream.books().is_empty());
         assert!(matches!(stream.spot(BTC), SpotState::Gap));

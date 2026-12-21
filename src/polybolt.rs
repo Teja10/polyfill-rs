@@ -2,6 +2,7 @@
 //! Poll continuously to service WebSocket heartbeats. Drop the stream to stop.
 //! No credentials or network connection are needed unless you opt in via [`subscribe`].
 
+use std::borrow::Cow;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::task::Poll;
@@ -201,17 +202,34 @@ impl Auth {
     }
 }
 
+// Serde borrows a directly annotated Cow, but not one nested inside Option.
+#[derive(Deserialize)]
+struct WireStr<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl std::ops::Deref for WireStr<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Deserialize)]
 struct Route<'a> {
-    channel: Option<&'a str>,
+    #[serde(borrow)]
+    channel: Option<WireStr<'a>>,
 }
 
 #[derive(Deserialize)]
 struct Message<'a> {
-    op: Option<&'a str>,
-    rid: Option<&'a str>,
-    channel: Option<&'a str>,
-    provider: Option<&'a str>,
+    #[serde(borrow)]
+    op: Option<WireStr<'a>>,
+    #[serde(borrow)]
+    rid: Option<WireStr<'a>>,
+    #[serde(borrow)]
+    channel: Option<WireStr<'a>>,
+    #[serde(borrow)]
+    provider: Option<WireStr<'a>>,
     code: Option<Rejection>,
     v: Option<u8>,
     seq: Option<u64>,
@@ -226,8 +244,10 @@ struct Message<'a> {
 
 #[derive(Deserialize)]
 struct Payload<'a> {
-    symbol: &'a str,
-    source: &'a str,
+    #[serde(borrow)]
+    symbol: Cow<'a, str>,
+    #[serde(borrow)]
+    source: Cow<'a, str>,
     window_seconds: Option<u64>,
     data: Option<Vec<Point>>,
     timestamp: Option<u64>,
@@ -282,8 +302,8 @@ impl Series {
     fn accept(&mut self, msg: Message<'_>, connection: u64) -> Result<Option<Frame>, Error> {
         let channel = self.channel;
         let invalid = || Error::Protocol(Some(channel));
-        if let Some(op) = msg.op {
-            if msg.rid != Some(channel.name()) {
+        if let Some(op) = msg.op.as_deref() {
+            if msg.rid.as_deref() != Some(channel.name()) {
                 return Err(invalid());
             }
             if op == "error" {
@@ -292,7 +312,8 @@ impl Series {
             if op != "subscribed" || self.phase != Phase::AwaitAck {
                 return Err(invalid());
             }
-            if !matches_provider(msg.provider.ok_or_else(invalid)?, channel.provider()) {
+            let provider = msg.provider.as_deref().ok_or_else(invalid)?;
+            if !matches_provider(provider, channel.provider()) {
                 return Err(Error::ProviderMismatch(channel));
             }
             self.phase = Phase::AwaitSnapshot;
@@ -321,7 +342,7 @@ impl Series {
         {
             return Err(invalid());
         }
-        if !matches_provider(payload.source, channel.provider()) {
+        if !matches_provider(&payload.source, channel.provider()) {
             return Err(Error::ProviderMismatch(channel));
         }
         let prices = payload.prices(msg.snapshot).ok_or_else(invalid)?;
@@ -403,7 +424,7 @@ impl Feed {
         self.socket.send(&self.auth).await.map_err(disconnected)?;
         let text = self.receive().await?;
         let ack: Message<'_> = serde_json::from_str(&text).map_err(|_| Error::Protocol(None))?;
-        match (ack.op, ack.rid) {
+        match (ack.op.as_deref(), ack.rid.as_deref()) {
             (Some("authed"), Some("auth")) if ack.channel.is_none() => (),
             (Some("error"), Some("auth")) => {
                 return Err(Error::Authentication(ack.code.unwrap_or(Rejection::Other)))
@@ -470,13 +491,6 @@ impl Feed {
                 Err(_) => return Err(self.timeout_error().await),
             }
         }
-        // Only a surviving subscription needs to screen in-flight frames before typed decoding.
-        let retired = self
-            .series
-            .iter()
-            .flatten()
-            .find(|s| s.phase == Phase::Failed)
-            .map(|s| s.channel.name());
         loop {
             let waiting = self
                 .series
@@ -501,24 +515,23 @@ impl Feed {
                 continue;
             };
             let text = result?;
-            if let Some(name) = retired {
-                let route: Route<'_> =
-                    serde_json::from_str(&text).map_err(|_| Error::Protocol(None))?;
-                if route.channel == Some(name) {
-                    continue;
-                }
-            }
-            let msg: Message<'_> =
+            // Route before decoding payload fields so a malformed series cannot stop its sibling.
+            let route: Route<'_> =
                 serde_json::from_str(&text).map_err(|_| Error::Protocol(None))?;
-            if msg.op == Some("pong") {
-                continue;
-            }
             let series = self
                 .series
                 .iter_mut()
                 .flatten()
-                .find(|s| Some(s.channel.name()) == msg.channel)
-                .ok_or(Error::Protocol(None))?;
+                .find(|s| Some(s.channel.name()) == route.channel.as_deref());
+            if series.as_ref().is_some_and(|s| s.phase == Phase::Failed) {
+                continue;
+            }
+            let msg: Message<'_> = serde_json::from_str(&text)
+                .map_err(|_| Error::Protocol(series.as_ref().map(|s| s.channel)))?;
+            if msg.op.as_deref() == Some("pong") {
+                continue;
+            }
+            let series = series.ok_or(Error::Protocol(None))?;
             let Some(frame) = series.accept(msg, self.connection)? else {
                 continue;
             };
@@ -927,6 +940,70 @@ mod tests {
         connected.unwrap();
         feed.series[0].as_mut().unwrap().phase = Phase::Live(1);
         (feed, peer)
+    }
+
+    #[tokio::test]
+    async fn escaped_protocol_strings_preserve_channel_isolation() {
+        let (mut feed, mut peer) = live_spot().await;
+        feed.series[0].as_mut().unwrap().phase = Phase::AwaitAck;
+        feed.series[1] = Some(Series {
+            channel: Channel::Twap60,
+            phase: Phase::Live(1),
+        });
+        for text in [
+            r#"{"channel":"price\u002ecrypto.twap","seq":"invalid"}"#,
+            r#"{"op":"subscr\u0069bed","rid":"price\u002ecrypto",
+                "channel":"price\u002ecrypto","provider":"py\u0074h"}"#,
+            r#"{"v":1,"channel":"price\u002ecrypto","seq":1,"ts":201,"snapshot":true,
+                "payload":{"symbol":"btc\u0075sd","source":"py\u0074h","data":[]}}"#,
+        ] {
+            peer.send(WsMessage::Text(text.into())).await.unwrap();
+        }
+
+        let frames = feed.stream();
+        futures::pin_mut!(frames);
+        assert_eq!(
+            frames.next().await,
+            Some(Err(Error::Protocol(Some(Channel::Twap60))))
+        );
+        let frame = frames.next().await.unwrap().unwrap();
+        assert_eq!(frame.channel, Channel::Spot(Provider::Pyth));
+        assert_eq!(frame.prices, Prices::Snapshot(vec![]));
+    }
+
+    #[tokio::test]
+    async fn malformed_live_twap_does_not_interrupt_spot_updates() {
+        let (mut feed, mut peer) = live_spot().await;
+        feed.series[1] = Some(Series {
+            channel: Channel::Twap60,
+            phase: Phase::Live(1),
+        });
+        send(
+            &mut peer,
+            json!({"v":1,"channel":"price.crypto.twap","seq":2,"ts":201,
+                "payload":{"symbol":"btcusd","source":"chainlink","timestamp":201,
+                           "window_seconds":60,"full_accuracy_value":61234}}),
+        )
+        .await;
+        send(
+            &mut peer,
+            json!({"v":1,"channel":"price.crypto","seq":2,"ts":201,
+                "payload":{"symbol":"btcusd","source":"pyth","timestamp":201,
+                           "full_accuracy_value":"61234.00"}}),
+        )
+        .await;
+
+        let frames = feed.stream();
+        futures::pin_mut!(frames);
+        assert_eq!(
+            frames.next().await,
+            Some(Err(Error::Protocol(Some(Channel::Twap60))))
+        );
+        let frame = frames.next().await.unwrap().unwrap();
+        assert_eq!(
+            (frame.channel, frame.seq),
+            (Channel::Spot(Provider::Pyth), 2)
+        );
     }
 
     #[tokio::test]

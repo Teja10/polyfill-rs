@@ -253,8 +253,18 @@ impl PolyfillError {
     }
 }
 
+/// Parse a trimmed Retry-After HTTP date, returning `None` for malformed values.
+pub(crate) fn parse_retry_date(hint: &str) -> Option<SystemTime> {
+    // All HTTP-date forms end in " HH:MM:SS GMT" or " HH:MM:SS YYYY".
+    // httpdate 1.0.3 does not enforce the space before the RFC 850 clock.
+    if hint.rsplit(' ').nth(1)?.len() != "HH:MM:SS".len() {
+        return None;
+    }
+    httpdate::parse_http_date(hint).ok()
+}
+
 fn retry_date_delay(hint: &str, now: SystemTime) -> Option<Duration> {
-    let date = httpdate::parse_http_date(hint).ok()?;
+    let date = parse_retry_date(hint)?;
     Some(date.duration_since(now).unwrap_or_default())
 }
 
@@ -520,6 +530,10 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert_eq!(retry_date_delay("invalid", now), None);
+        assert_eq!(
+            retry_date_delay("Wednesday, 01-Jan-31T00:00:00 GMT", now),
+            None
+        );
     }
 
     #[test]

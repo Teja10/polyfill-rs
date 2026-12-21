@@ -78,7 +78,7 @@ fn retry_after(response: &reqwest::Response) -> Option<String> {
         // Validate the entire field before retaining it. Oversized delays still matter.
         .filter(|hint| {
             (!hint.is_empty() && hint.bytes().all(|byte| byte.is_ascii_digit()))
-                || httpdate::parse_http_date(hint).is_ok()
+                || crate::errors::parse_retry_date(hint).is_some()
         })
         .map(str::to_owned)
 }
@@ -3333,6 +3333,7 @@ mod tests {
             ("passphrase-sentinel", None),
             ("18446744073709551616-sentinel", None),
             ("+7", None),
+            ("Wednesday, 01-Jan-31T00:00:00 GMT", None),
             (date, Some(date)),
         ] {
             let mock = server
