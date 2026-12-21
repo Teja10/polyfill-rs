@@ -28,7 +28,7 @@ use polyfill_rs::{
     },
 
     // Utility functions
-    utils::{address, crypto, math, rate_limit, retry, time, url},
+    utils::{address, math, rate_limit, retry, time, url},
 
     // Configuration
     ClientConfig,
@@ -572,10 +572,9 @@ impl PolyfillDemo {
         // Simulate subscription
         let subscription = WssSubscription {
             auth: WssAuth {
-                address: "0x1234567890123456789012345678901234567890".to_string(),
-                signature: "mock_signature".to_string(),
-                timestamp: time::now_secs(),
-                nonce: crypto::generate_nonce().to_string(),
+                api_key: "mock-key".into(),
+                secret: "mock-secret".into(),
+                passphrase: "mock-passphrase".into(),
             },
             markets: Some(vec!["market1".to_string(), "market2".to_string()]),
             asset_ids: None,

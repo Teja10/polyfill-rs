@@ -4,14 +4,16 @@
 //! with automatic reconnection and local orderbook state management.
 
 use crate::book::OrderBook;
-use crate::coinbase::decode::{exact_level, parse_message, parse_side, project_level};
+use crate::coinbase::decode::{
+    add_units, exact_level, parse_message, parse_side, project_level, quantity_units,
+};
 use crate::coinbase::types::{
     Message, SpotObservation, SpotSource, SpotState, Subscribe, Unsubscribe,
 };
 use crate::errors::{PolyfillError, Result, StreamErrorKind};
 use crate::stream::{ConnectionState, ReconnectConfig, ReconnectResult, StreamStats};
 use crate::transport::{RawMessage, WsTransport};
-use crate::types::{BookLevel, Side};
+use crate::types::{BookLevel, Price, Qty, Side};
 use chrono::{DateTime, Utc};
 use futures::Stream;
 use rust_decimal::Decimal;
@@ -22,38 +24,146 @@ use std::task::{Context, Poll};
 use tokio::time::{Instant, Sleep};
 use tracing::{error, info, warn};
 
+#[derive(Default)]
+struct SpotSide {
+    exact: BTreeMap<Decimal, Decimal>,
+    // Partition positive tick totals so a deletion promotes just one level.
+    visible: BTreeMap<Price, Qty>,
+    reserve: BTreeMap<Price, Qty>,
+}
+
+impl SpotSide {
+    fn load_snapshot(
+        &mut self,
+        book: &mut OrderBook,
+        side: Side,
+        depth: usize,
+        levels: &[(String, String)],
+    ) -> Result<()> {
+        // Sum duplicate prices before rounding; updates instead replace the entire price.
+        for (price, size) in levels {
+            let (price, size) = exact_level(price, size)?;
+            if !size.is_zero() {
+                let total = self.exact.entry(price).or_default();
+                *total = total.checked_add(size).ok_or_else(|| {
+                    PolyfillError::parse("Coinbase snapshot quantity overflow", None)
+                })?;
+            }
+        }
+        for (&price, &size) in &self.exact {
+            if let Some((tick, units)) = project_level(price, size)? {
+                if units > 0 {
+                    let total = self.reserve.entry(tick).or_default();
+                    *total = add_units(*total, units)?;
+                }
+            }
+        }
+        self.fill(book, side, depth);
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        book: &mut OrderBook,
+        side: Side,
+        depth: usize,
+        (price, size): (Decimal, Decimal),
+    ) -> Result<()> {
+        let previous = if size.is_zero() {
+            self.exact.remove(&price)
+        } else {
+            self.exact.insert(price, size)
+        };
+        let Some((tick, units)) = project_level(price, size)? else {
+            return Ok(());
+        };
+        let old = previous
+            .map(quantity_units)
+            .transpose()?
+            .unwrap_or_default();
+        if old == units {
+            return Ok(());
+        }
+
+        if let Some(total) = self.visible.get_mut(&tick) {
+            *total = add_units(*total - old, units)?;
+            book.apply_level_fast(side, tick, *total);
+            if *total == 0 {
+                self.visible.remove(&tick);
+                self.fill(book, side, depth);
+            }
+            return Ok(());
+        }
+
+        if let Some(total) = self.reserve.get_mut(&tick) {
+            *total = add_units(*total - old, units)?;
+            if *total == 0 {
+                self.reserve.remove(&tick);
+            }
+            return Ok(());
+        }
+
+        // A new tick can displace only the worst visible price.
+        if self.visible.len() == depth {
+            let displaced = match side {
+                Side::BUY => self
+                    .visible
+                    .first_entry()
+                    .filter(|entry| *entry.key() < tick),
+                Side::SELL => self
+                    .visible
+                    .last_entry()
+                    .filter(|entry| *entry.key() > tick),
+            };
+            let Some(entry) = displaced else {
+                self.reserve.insert(tick, units);
+                return Ok(());
+            };
+            let (price, qty) = entry.remove_entry();
+            self.reserve.insert(price, qty);
+            book.apply_level_fast(side, price, 0);
+        }
+        self.visible.insert(tick, units);
+        book.apply_level_fast(side, tick, units);
+        Ok(())
+    }
+
+    fn fill(&mut self, book: &mut OrderBook, side: Side, depth: usize) {
+        while self.visible.len() < depth {
+            let best = match side {
+                Side::BUY => self.reserve.pop_last(),
+                Side::SELL => self.reserve.pop_first(),
+            };
+            let Some((tick, units)) = best else {
+                break;
+            };
+            self.visible.insert(tick, units);
+            book.apply_level_fast(side, tick, units);
+        }
+    }
+}
+
 /// Keep all exact levels: deleting the best can promote a level outside
 /// the legacy book's depth or below its minimum representable quantity.
 struct SpotBook {
-    bids: BTreeMap<Decimal, Decimal>,
-    asks: BTreeMap<Decimal, Decimal>,
+    bids: SpotSide,
+    asks: SpotSide,
     exchange_time: Option<DateTime<Utc>>,
     observed_at: DateTime<Utc>,
     snapshot_id: u64,
 }
 
 impl SpotBook {
-    fn apply(&mut self, book: &mut OrderBook, side: Side, price: &str, size: &str) -> Result<()> {
-        let (price, size) = exact_level(price, size)?;
-        let levels = match side {
+    fn side_mut(&mut self, side: Side) -> &mut SpotSide {
+        match side {
             Side::BUY => &mut self.bids,
             Side::SELL => &mut self.asks,
-        };
-        if size.is_zero() {
-            levels.remove(&price);
-        } else {
-            levels.insert(price, size);
         }
-
-        if let Some((ticks, units)) = project_level(price, size)? {
-            book.apply_level_fast(side, ticks, units);
-        }
-        Ok(())
     }
 
     fn quote<'a>(&self, product_id: &'a str) -> Option<SpotObservation<'a>> {
-        let (&bid, &bid_size) = self.bids.last_key_value()?;
-        let (&ask, &ask_size) = self.asks.first_key_value()?;
+        let (&bid, &bid_size) = self.bids.exact.last_key_value()?;
+        let (&ask, &ask_size) = self.asks.exact.first_key_value()?;
         (bid < ask).then_some(SpotObservation {
             source: SpotSource::Coinbase,
             product_id,
@@ -84,6 +194,7 @@ pub struct CoinbaseStream {
     /// WebSocket transport
     transport: WsTransport,
     subscription: Subscribe,
+    subscription_started: bool,
     books: HashMap<String, OrderBook>,
     spot_books: HashMap<String, SpotBook>,
     snapshot_id: u64,
@@ -111,6 +222,7 @@ impl CoinbaseStream {
         Self {
             transport: WsTransport::new(url),
             subscription: Subscribe::level2_batch(product_ids),
+            subscription_started: false,
             books: HashMap::new(),
             spot_books: HashMap::new(),
             snapshot_id: 0,
@@ -123,6 +235,21 @@ impl CoinbaseStream {
 
     /// Set the maximum orderbook depth to maintain
     pub fn with_max_depth(mut self, depth: usize) -> Self {
+        if depth == self.max_depth {
+            return self;
+        }
+        for (id, book) in &mut self.books {
+            *book = OrderBook::new(id.clone(), depth);
+            let spot = self
+                .spot_books
+                .get_mut(id)
+                .expect("each projected book has an exact book for the same product");
+            for side in [Side::BUY, Side::SELL] {
+                let levels = spot.side_mut(side);
+                levels.reserve.append(&mut levels.visible);
+                levels.fill(book, side, depth);
+            }
+        }
         self.max_depth = depth;
         self
     }
@@ -164,6 +291,7 @@ impl CoinbaseStream {
 
     fn invalidate(&mut self) {
         self.transport.disconnect();
+        self.subscription_started = false;
         self.clear_books();
         self.idle_timer = None;
         self.gap_pending = false;
@@ -190,11 +318,13 @@ impl CoinbaseStream {
 
     async fn subscribe_to(&mut self, request: fn(Vec<String>) -> Subscribe) -> Result<()> {
         let next = request(std::mem::take(&mut self.subscription.product_ids));
-        let changed = self.subscription.channels != next.channels;
+        let replacing = self.subscription_started && self.subscription.channels != next.channels;
         self.subscription = next;
-        if changed || !self.transport.is_connected() {
+        if replacing || !self.transport.is_connected() {
             self.connect().await?;
         }
+        // A canceled flush may leave the request buffered on this socket.
+        self.subscription_started = true;
         self.transport
             .send(&self.subscription)
             .await
@@ -298,17 +428,16 @@ impl CoinbaseStream {
                 }
                 self.snapshot_id += 1;
                 let mut spot = SpotBook {
-                    bids: BTreeMap::new(),
-                    asks: BTreeMap::new(),
+                    bids: SpotSide::default(),
+                    asks: SpotSide::default(),
                     observed_at,
                     exchange_time: None,
                     snapshot_id: self.snapshot_id,
                 };
                 let mut book = OrderBook::new(id.clone(), self.max_depth);
                 for (side, levels) in [(Side::BUY, &snapshot.bids), (Side::SELL, &snapshot.asks)] {
-                    for (price, size) in levels {
-                        spot.apply(&mut book, side, price, size)?;
-                    }
+                    spot.side_mut(side)
+                        .load_snapshot(&mut book, side, self.max_depth, levels)?;
                 }
                 self.books.insert(id.clone(), book);
                 self.spot_books.insert(id.clone(), spot);
@@ -330,7 +459,13 @@ impl CoinbaseStream {
                     return Ok(None);
                 }
                 for (side, price, size) in &update.changes {
-                    spot.apply(book, parse_side(side)?, price, size)?;
+                    let side = parse_side(side)?;
+                    spot.side_mut(side).apply(
+                        book,
+                        side,
+                        self.max_depth,
+                        exact_level(price, size)?,
+                    )?;
                 }
                 spot.exchange_time = Some(time);
                 spot.observed_at = observed_at;
@@ -363,6 +498,7 @@ impl CoinbaseStream {
         self.connection_state = ConnectionState::Failed;
         let guard = ReconnectGuard(self);
         Self::restore_subscription(&mut guard.0.transport, &guard.0.subscription).await?;
+        guard.0.subscription_started = true;
         guard.0.connection_state = ConnectionState::Connected;
         Ok(())
     }
@@ -428,6 +564,7 @@ impl Stream for CoinbaseStream {
                         Ok(result) => {
                             let config = self.transport.reconnect_config().clone();
                             self.transport = result.transport.with_reconnect_config(config);
+                            self.subscription_started = true;
                             self.connection_state = ConnectionState::Connected;
                         },
                         Err(e) => {
@@ -531,6 +668,103 @@ mod tests {
         assert_eq!(quote.ask.size, Decimal::new(2, 8));
         assert!(quote.is_fresh(receipt, age));
         assert!(!quote.is_fresh(receipt + Duration::from_nanos(1), age));
+    }
+
+    fn change(stream: &mut CoinbaseStream, changes: &str) {
+        let frame = format!(
+            r#"{{"type":"l2update","product_id":"BTC-USD",
+            "time":"2026-01-01T00:00:00Z","changes":[{changes}]}}"#
+        );
+        stream
+            .handle_message(frame.into_bytes(), DateTime::UNIX_EPOCH)
+            .unwrap();
+    }
+
+    #[test]
+    fn bounded_projection_restores_updated_reserves_on_both_sides() {
+        let mut stream = CoinbaseStream::new(vec![BTC.into()]).with_max_depth(1);
+        let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
+            "bids":[["1","1"],["2","2"]],"asks":[["4","4"],["3","3"]]}"#;
+        stream
+            .handle_message(snapshot.into(), DateTime::UNIX_EPOCH)
+            .unwrap();
+        let book = stream.book(BTC).unwrap();
+        assert_eq!(book.bids(Some(2)).len(), 1);
+        assert_eq!(book.asks(Some(2)).len(), 1);
+        assert_eq!(book.best_bid().unwrap().price, Decimal::from(2));
+        assert_eq!(book.best_ask().unwrap().price, Decimal::from(3));
+
+        change(&mut stream, r#"["buy","1","7"],["sell","4","8"]"#);
+        change(&mut stream, r#"["buy","2","0"],["sell","3","0"]"#);
+        let book = stream.book(BTC).unwrap();
+        assert_eq!(book.best_bid().unwrap().size, Decimal::from(7));
+        assert_eq!(book.best_ask().unwrap().size, Decimal::from(8));
+        stream = stream.with_max_depth(0);
+        assert!(stream.book(BTC).unwrap().best_bid().is_none());
+        assert_eq!(live(&stream).bid.price, Decimal::ONE);
+        stream = stream.with_max_depth(1);
+        assert_eq!(
+            stream.book(BTC).unwrap().best_bid().unwrap().price,
+            Decimal::ONE
+        );
+    }
+
+    #[test]
+    fn colliding_prices_replace_only_their_own_contribution() {
+        let mut stream = CoinbaseStream::new(vec![BTC.into()]).with_max_depth(1);
+        let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
+            "bids":[["0.10001","1"],["0.10002","2"]],"asks":[["1","1"]]}"#;
+        stream
+            .handle_message(snapshot.into(), DateTime::UNIX_EPOCH)
+            .unwrap();
+        let bid_size = |s: &CoinbaseStream| s.book(BTC).unwrap().best_bid().unwrap().size;
+        assert_eq!(bid_size(&stream), Decimal::from(3));
+        assert_eq!(live(&stream).bid.size, Decimal::from(2));
+        change(
+            &mut stream,
+            r#"["buy","0.10001","4"],["buy","0.10001","4"]"#,
+        );
+        assert_eq!(bid_size(&stream), Decimal::from(6));
+        change(&mut stream, r#"["buy","0.10002","0"]"#);
+        assert_eq!(bid_size(&stream), Decimal::from(4));
+        assert_eq!(live(&stream).bid.price, Decimal::new(10001, 5));
+        change(&mut stream, r#"["buy","0.10001","0.00000001"]"#);
+        assert!(stream.book(BTC).unwrap().best_bid().is_none());
+        assert_eq!(live(&stream).bid.size, Decimal::new(1, 8));
+    }
+
+    #[test]
+    fn duplicate_snapshot_prices_sum_before_rounding_and_updates_replace() {
+        let mut stream = CoinbaseStream::new(vec![BTC.into()]);
+        let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
+            "bids":[["0.1","1"],["0.10000","2"],["0.1","0"]],
+            "asks":[["1","0.00004"],["1.00","0.00004"]]}"#;
+        stream
+            .handle_message(snapshot.into(), DateTime::UNIX_EPOCH)
+            .unwrap();
+        let book = stream.book(BTC).unwrap();
+        assert_eq!(live(&stream).bid.size, Decimal::from(3));
+        assert_eq!(book.best_bid().unwrap().size, Decimal::from(3));
+        assert_eq!(live(&stream).ask.size, Decimal::new(8, 5));
+        assert_eq!(book.best_ask().unwrap().size, Decimal::new(1, 4));
+
+        change(&mut stream, r#"["buy","0.10","4"],["sell","1","0"]"#);
+        let book = stream.book(BTC).unwrap();
+        assert_eq!(book.best_bid().unwrap().size, Decimal::from(4));
+        assert!(book.best_ask().is_none());
+    }
+
+    #[test]
+    fn duplicate_snapshot_quantity_overflow_invalidates_both_books() {
+        let mut stream = CoinbaseStream::new(vec![BTC.into()]);
+        let now = DateTime::UNIX_EPOCH;
+        stream.handle_message(SNAPSHOT.into(), now).unwrap();
+        let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
+            "bids":[["0.1","461168601842738"],["0.10000","461168601842738"]],
+            "asks":[["1","1"]]}"#;
+        assert!(stream.handle_message(snapshot.into(), now).is_err());
+        assert!(matches!(stream.spot(BTC), SpotState::Gap));
+        assert!(stream.books().is_empty());
     }
 
     #[test]
@@ -729,6 +963,42 @@ mod tests {
     #[tokio::test]
     async fn rejected_batch_product_ends_once_and_discards_both_books() {
         assert_terminal_rejection("level2_batch", "Invalid product ID").await;
+    }
+
+    #[tokio::test]
+    async fn first_subscription_reuses_explicit_socket_but_channel_change_reconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = async {
+            for channel in ["level2", "level2_batch"] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let text = peer.next().await.unwrap().unwrap().into_text().unwrap();
+                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(request["channels"][0], channel);
+                peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
+            }
+        };
+        let client = async {
+            let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
+            stream.connect().await.unwrap();
+            stream.subscribe().await.unwrap();
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(Message::Snapshot(_)))
+            ));
+            stream.subscribe_batch().await.unwrap();
+            assert!(!stream.has_snapshot(BTC));
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(Message::Snapshot(_)))
+            ));
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
     }
 
     async fn assert_terminal_rejection(channel: &str, message: &str) {

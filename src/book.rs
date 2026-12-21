@@ -410,7 +410,13 @@ impl OrderBook {
     /// - No Decimal conversions in the hot path
     /// - Integer comparisons instead of Decimal comparisons
     /// - No memory allocations for price/size operations
+    ///
+    /// # Errors
+    /// Rejects negative sizes, token mismatches and tick misalignment without changing the book.
     pub fn apply_delta_fast(&mut self, delta: FastOrderDelta) -> Result<()> {
+        if delta.size < 0 {
+            return Err(PolyfillError::validation("negative book level size"));
+        }
         // Validate sequence ordering - ignore old updates that arrive late
         // This is crucial for maintaining data integrity in real-time systems
         if delta.sequence <= self.sequence {
@@ -971,6 +977,54 @@ mod tests {
         assert_eq!(book.sequence, 1); // Sequence should update
         assert_eq!(book.best_bid().unwrap().price, dec!(0.5)); // Should be our bid
         assert_eq!(book.best_bid().unwrap().size, dec!(100)); // Should be our size
+    }
+
+    #[test]
+    fn negative_fast_delta_preserves_last_valid_bid() {
+        let mut book = OrderBook::new("test_token".to_string(), 10);
+        let bid = FastOrderDelta {
+            token_id_hash: book.token_id_hash,
+            timestamp: chrono::DateTime::UNIX_EPOCH,
+            side: Side::BUY,
+            price: 5000,
+            size: 10000,
+            sequence: 1,
+        };
+        book.apply_delta_fast(bid).unwrap();
+
+        let invalid = FastOrderDelta {
+            timestamp: bid.timestamp + Duration::from_secs(1),
+            size: -1,
+            sequence: 2,
+            ..bid
+        };
+        assert!(book.apply_delta_fast(invalid).is_err());
+        assert_eq!(book.bids.get(&bid.price), Some(&bid.size));
+        assert_eq!(book.sequence, bid.sequence);
+        assert_eq!(book.timestamp, bid.timestamp);
+    }
+
+    #[test]
+    fn tiny_negative_decimal_delta_does_not_delete_last_valid_ask() {
+        let mut book = OrderBook::new("test_token".to_string(), 10);
+        let mut ask = OrderDelta {
+            token_id: book.token_id.clone(),
+            timestamp: chrono::DateTime::UNIX_EPOCH,
+            side: Side::SELL,
+            price: dec!(0.5),
+            size: dec!(1),
+            sequence: 1,
+        };
+        book.apply_delta(ask.clone()).unwrap();
+
+        ask.timestamp += Duration::from_secs(1);
+        ask.size = dec!(-0.00001);
+        ask.sequence = 2;
+        assert!(FastOrderDelta::from_order_delta(&ask, None).is_err());
+        assert!(book.apply_delta(ask).is_err());
+        assert_eq!(book.best_ask().unwrap().size, dec!(1));
+        assert_eq!(book.sequence, 1);
+        assert_eq!(book.timestamp, chrono::DateTime::UNIX_EPOCH);
     }
 
     #[test]

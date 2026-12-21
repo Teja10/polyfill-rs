@@ -40,6 +40,15 @@ pub async fn prewarm_order_endpoint(client: &Client, base_url: &str) -> Result<(
     Ok(())
 }
 
+/// Bound signed requests through body completion and never replay them automatically.
+pub(crate) fn signed_client_builder() -> ClientBuilder {
+    ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+}
+
 /// Return a low-latency trading client that exposes redirects to the caller
 /// instead of forwarding signed requests and credentials to another URL.
 ///
@@ -47,8 +56,7 @@ pub async fn prewarm_order_endpoint(client: &Client, base_url: &str) -> Result<(
 ///
 /// Returns a reqwest error if the HTTP client cannot be initialized.
 pub fn create_optimized_client() -> Result<Client, reqwest::Error> {
-    ClientBuilder::new()
-        .redirect(reqwest::redirect::Policy::none())
+    signed_client_builder()
         // Connection pooling optimizations - aggressive reuse
         .pool_max_idle_per_host(10) // Keep connections alive
         .pool_idle_timeout(Duration::from_secs(90)) // Longer reuse window
@@ -74,8 +82,7 @@ pub fn create_optimized_client() -> Result<Client, reqwest::Error> {
 ///
 /// Returns a reqwest error if the HTTP client cannot be initialized.
 pub fn create_colocated_client() -> Result<Client, reqwest::Error> {
-    ClientBuilder::new()
-        .redirect(reqwest::redirect::Policy::none())
+    signed_client_builder()
         // More aggressive connection pooling
         .pool_max_idle_per_host(20) // More connections
         .pool_idle_timeout(Duration::from_secs(60)) // Longer reuse
@@ -103,14 +110,12 @@ pub fn create_colocated_client() -> Result<Client, reqwest::Error> {
 ///
 /// Returns a reqwest error if the HTTP client cannot be initialized.
 pub fn create_internet_client() -> Result<Client, reqwest::Error> {
-    ClientBuilder::new()
-        .redirect(reqwest::redirect::Policy::none())
+    signed_client_builder()
         // Conservative connection pooling
         .pool_max_idle_per_host(5)
         .pool_idle_timeout(Duration::from_secs(90))
-        // Longer timeouts for internet connections
-        .connect_timeout(Duration::from_millis(10000)) // 10s connection
-        .timeout(Duration::from_millis(60000)) // 60s total
+        // Longer total timeout for internet connections
+        .timeout(Duration::from_secs(60))
         // TCP optimizations
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(120))
@@ -159,10 +164,35 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_optimized_client_creation() {
-        let client = create_optimized_client();
-        assert!(client.is_ok());
+    #[tokio::test]
+    async fn optimized_client_bounds_stalled_order_bodies() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{advance, pause, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let request = create_optimized_client()?
+            .post(format!("http://{}/order", listener.local_addr()?))
+            .body("{}");
+        let (response, _socket) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(request.send().await?) },
+            async {
+                let (mut socket, _) = listener.accept().await?;
+                socket.read_exact(&mut [0; 1]).await?;
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+                    .await?;
+                Ok(socket)
+            }
+        )?;
+
+        pause();
+        advance(Duration::from_secs(31)).await;
+        let error = timeout(Duration::from_secs(1), response.bytes())
+            .await?
+            .unwrap_err();
+        assert!(error.is_timeout());
+        Ok(())
     }
 
     #[test]

@@ -66,7 +66,7 @@ rand = "0.8"
 
 # Optional WebSocket support for streaming
 tokio-tungstenite = { version = "0.21", optional = true, features = ["native-tls"] }
-# Check tungstenite's wire log targets before sending PolyBolt credentials.
+# Check tungstenite's wire log targets before sending WebSocket credentials.
 log = { version = "0.4", optional = true }
 
 [dev-dependencies]

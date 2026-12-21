@@ -405,13 +405,16 @@ pub struct FastOrderDelta {
 impl FastOrderDelta {
     /// Create from external OrderDelta with validation and tick alignment
     ///
-    /// This is where we enforce tick alignment - if the incoming price
-    /// doesn't align to valid ticks, we either reject it or round it.
-    /// This prevents bad data from corrupting our order book.
+    /// # Errors
+    /// Rejects negative sizes, prices misaligned with `tick_size`, and conversion failures.
     pub fn from_order_delta(
         delta: &OrderDelta,
         tick_size: Option<Decimal>,
     ) -> std::result::Result<Self, &'static str> {
+        // A tiny negative size would otherwise round to a deletion.
+        if delta.size < Decimal::ZERO {
+            return Err("negative book level size");
+        }
         // Validate tick alignment if we have a tick size
         if let Some(tick_size) = tick_size {
             if !is_price_tick_aligned(delta.price, tick_size) {
@@ -1233,17 +1236,22 @@ impl Default for ClientConfig {
     }
 }
 
-/// WebSocket authentication for Polymarket API
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// L2 credentials for a USER WebSocket subscription. Serialized values are sensitive.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WssAuth {
-    /// User's Ethereum address
-    pub address: String,
-    /// EIP-712 signature
-    pub signature: String,
-    /// Unix timestamp
-    pub timestamp: u64,
-    /// Nonce for replay protection
-    pub nonce: String,
+    /// API key issued by the CLOB.
+    #[serde(rename = "apiKey")]
+    pub api_key: String,
+    /// API secret as issued, without decoding.
+    pub secret: String,
+    /// Passphrase associated with the API key.
+    pub passphrase: String,
+}
+
+impl std::fmt::Debug for WssAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WssAuth([redacted])")
+    }
 }
 
 /// WebSocket subscription request
@@ -1264,6 +1272,7 @@ pub struct WssSubscription {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocketClose {
     pub code: Option<u16>,
+    /// Empty for USER streams because a peer can echo credentials in this field.
     pub reason: String,
 }
 
@@ -1276,6 +1285,68 @@ pub enum CloseDisposition {
     Retry,
     /// Other close codes require caller review before opening another socket.
     Review,
+}
+
+/// USER orders arrive as exchange notifications or normalized `user_order_update` data.
+/// The exchange may omit status and creation time, so neither is synthesized.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UserOrder {
+    /// CLOB notification. `timestamp` is the exchange event time in milliseconds.
+    Exchange {
+        id: String,
+        market: String,
+        asset_id: String,
+        side: Side,
+        price: Decimal,
+        original_size: Decimal,
+        size_matched: Decimal,
+        #[serde(rename = "type")]
+        action: String,
+        status: Option<String>,
+        #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
+        timestamp: u64,
+    },
+    /// Fully normalized order supplied by a typed feed.
+    Normalized(Order),
+}
+
+/// Individual maker allocation in a USER trade, not necessarily the subscriber's order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserMakerOrder {
+    pub order_id: String,
+    pub asset_id: String,
+    pub matched_amount: Decimal,
+    pub price: Decimal,
+    pub side: Option<Side>,
+    pub maker_address: Option<String>,
+    pub outcome: Option<String>,
+}
+
+/// USER trade lifecycle notification or normalized `user_trade` data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UserTrade {
+    /// Exchange event time is in milliseconds. A fee rate is not a paid fee.
+    Exchange {
+        id: String,
+        market: String,
+        asset_id: String,
+        side: Side,
+        price: Decimal,
+        size: Decimal,
+        status: String,
+        taker_order_id: String,
+        trader_side: Option<String>,
+        #[serde(default)]
+        maker_orders: Vec<UserMakerOrder>,
+        fee_rate_bps: Option<Decimal>,
+        transaction_hash: Option<String>,
+        #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
+        timestamp: u64,
+    },
+    /// Fully normalized fill supplied by a typed feed.
+    Normalized(FillEvent),
 }
 
 /// WebSocket message types for streaming
@@ -1302,9 +1373,9 @@ pub enum StreamMessage {
     Heartbeat { timestamp: DateTime<Utc> },
     /// User channel events
     #[serde(rename = "user_order_update")]
-    UserOrderUpdate { data: Order },
+    UserOrderUpdate { data: UserOrder },
     #[serde(rename = "user_trade")]
-    UserTrade { data: FillEvent },
+    UserTrade { data: UserTrade },
     /// Market channel events
     #[serde(rename = "market_book_update")]
     MarketBookUpdate { data: OrderDelta },

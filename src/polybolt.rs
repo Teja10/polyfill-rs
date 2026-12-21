@@ -12,7 +12,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
-use tokio::time::{sleep, sleep_until, timeout, Instant};
+use tokio::time::{sleep_until, timeout, Instant};
 
 use crate::errors::PolyfillError;
 use crate::{ApiCredentials, RawMessage, WsTransport};
@@ -202,6 +202,11 @@ impl Auth {
 }
 
 #[derive(Deserialize)]
+struct Route<'a> {
+    channel: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
 struct Message<'a> {
     op: Option<&'a str>,
     rid: Option<&'a str>,
@@ -277,9 +282,6 @@ impl Series {
     fn accept(&mut self, msg: Message<'_>, connection: u64) -> Result<Option<Frame>, Error> {
         let channel = self.channel;
         let invalid = || Error::Protocol(Some(channel));
-        if self.phase == Phase::Failed {
-            return Ok(None);
-        }
         if let Some(op) = msg.op {
             if msg.rid != Some(channel.name()) {
                 return Err(invalid());
@@ -409,6 +411,9 @@ impl Feed {
             _ => return Err(Error::Protocol(None)),
         }
         for series in self.series.iter_mut().flatten() {
+            if series.phase == Phase::Failed {
+                continue;
+            }
             series.phase = Phase::AwaitAck;
             self.socket
                 .send(&series.channel.subscription())
@@ -449,16 +454,15 @@ impl Feed {
             return Err(self.timeout_error().await);
         }
         if !self.socket.is_connected() {
-            // Remove an unauthorized TWAP once, before any subscription or reconnect.
-            let [_, twap] = &mut self.series;
-            if self.auth.chainlink_api_key.is_none() && twap.take().is_some() {
+            // Recovery retires unauthorized TWAP just like a server-side rejection.
+            let [_, twap] = &self.series;
+            if self.auth.chainlink_api_key.is_none()
+                && twap.as_ref().is_some_and(|s| s.phase != Phase::Failed)
+            {
                 return Err(Error::Rejected(
                     Channel::Twap60,
                     Rejection::ChainlinkKeyRequired,
                 ));
-            }
-            if !self.retry.is_zero() {
-                sleep(std::mem::take(&mut self.retry)).await;
             }
             let trace_enabled = |target: &str| log::log_enabled!(target: target, log::Level::Trace);
             match timeout(SETUP, self.open(trace_enabled)).await {
@@ -466,6 +470,13 @@ impl Feed {
                 Err(_) => return Err(self.timeout_error().await),
             }
         }
+        // Only a surviving subscription needs to screen in-flight frames before typed decoding.
+        let retired = self
+            .series
+            .iter()
+            .flatten()
+            .find(|s| s.phase == Phase::Failed)
+            .map(|s| s.channel.name());
         loop {
             let waiting = self
                 .series
@@ -490,6 +501,13 @@ impl Feed {
                 continue;
             };
             let text = result?;
+            if let Some(name) = retired {
+                let route: Route<'_> =
+                    serde_json::from_str(&text).map_err(|_| Error::Protocol(None))?;
+                if route.channel == Some(name) {
+                    continue;
+                }
+            }
             let msg: Message<'_> =
                 serde_json::from_str(&text).map_err(|_| Error::Protocol(None))?;
             if msg.op == Some("pong") {
@@ -501,10 +519,7 @@ impl Feed {
                 .flatten()
                 .find(|s| Some(s.channel.name()) == msg.channel)
                 .ok_or(Error::Protocol(None))?;
-            let Some(frame) = series
-                .accept(msg, self.connection)
-                .inspect_err(|_| series.phase = Phase::Failed)?
-            else {
+            let Some(frame) = series.accept(msg, self.connection)? else {
                 continue;
             };
             if self.attempts != 0
@@ -523,12 +538,22 @@ impl Feed {
             | Error::Credentials
             | Error::WireTraceEnabled
             | Error::Protocol(None) => return false,
-            Error::Rejected(..) | Error::ProviderMismatch(_) | Error::Protocol(Some(_)) => {
-                return self
-                    .series
-                    .iter()
-                    .flatten()
-                    .any(|s| s.phase != Phase::Failed);
+            Error::Rejected(channel, _)
+            | Error::ProviderMismatch(channel)
+            | Error::Protocol(Some(channel)) => {
+                // Keep the failed slot to ignore in-flight messages on the surviving socket.
+                let mut survivor = None;
+                for series in self.series.iter_mut().flatten() {
+                    if series.channel == *channel {
+                        series.phase = Phase::Failed;
+                    } else if series.phase != Phase::Failed {
+                        survivor = Some(series.channel);
+                    }
+                }
+                if survivor.is_some_and(|s| s.provider() != Provider::Chainlink) {
+                    self.auth.chainlink_api_key = None;
+                }
+                return survivor.is_some();
             },
             Error::Disconnected(Some(4003)) => 10_000,
             Error::Disconnected(_)
@@ -549,6 +574,11 @@ impl Feed {
     fn stream(self) -> impl Stream<Item = Result<Frame, Error>> {
         stream::unfold(Some(self), |state| async move {
             let mut feed = state?;
+            if !feed.retry.is_zero() {
+                // The disconnect was already yielded. End rather than retry before the floor.
+                let deadline = Instant::now().checked_add(std::mem::take(&mut feed.retry))?;
+                sleep_until(deadline).await;
+            }
             let result = feed.next_frame().await;
             let keep = match &result {
                 Ok(_) => true,
@@ -985,6 +1015,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unrepresentable_retry_deadline_ends_the_stream_after_disconnect() {
+        let (listener, feed) = local(Channels::Spot(Provider::Pyth), None).await;
+        let client = async {
+            let frames = feed.stream();
+            futures::pin_mut!(frames);
+            assert_eq!(frames.next().await, Some(Err(Error::Disconnected(None))));
+            assert_eq!(frames.next().await, None);
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(reject_upgrade(&listener, 503, u64::MAX), client)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn wrong_auth_rid_stops_before_subscribing_without_echoing_secrets() {
         let (listener, feed) = local(Channels::Spot(Provider::Binance), Some("fixture-key")).await;
         let server = async {
@@ -1012,7 +1058,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_reauthenticates_and_resets_sequences_despite_twap_rejection() {
+    async fn disconnect_and_gap_resubscribe_only_the_surviving_series() {
         let (listener, mut feed) =
             local(Channels::SpotAndTwap60(Provider::Pyth), Some("fixture-key")).await;
         let server = async {
@@ -1020,12 +1066,11 @@ mod tests {
                 let mut peer = accept_async(listener.accept().await.unwrap().0)
                     .await
                     .unwrap();
-                assert_eq!(
-                    read_request(&mut peer).await,
-                    json!({
-                        "op":"auth","rid":"auth","auth":credentials(),"chainlink_api_key":"fixture-key"
-                    })
-                );
+                let mut auth = json!({"op":"auth","rid":"auth","auth":credentials()});
+                if connection == 1 {
+                    auth["chainlink_api_key"] = json!("fixture-key");
+                }
+                assert_eq!(read_request(&mut peer).await, auth);
                 peer.send(WsMessage::Ping(vec![42])).await.unwrap();
                 assert_eq!(
                     peer.next().await.unwrap().unwrap(),
@@ -1039,16 +1084,33 @@ mod tests {
                         "filter":{"symbol":"btcusd","provider":"pyth"}
                     })
                 );
-                assert_eq!(
-                    read_request(&mut peer).await,
-                    Channel::Twap60.subscription()
-                );
-                send(
-                    &mut peer,
-                    json!({"op":"error","rid":"price.crypto.twap",
-                    "channel":"price.crypto.twap","code":"chainlink_key_required","status":4010}),
-                )
-                .await;
+                if connection == 1 {
+                    assert_eq!(
+                        read_request(&mut peer).await,
+                        Channel::Twap60.subscription()
+                    );
+                    send(
+                        &mut peer,
+                        json!({"op":"error","rid":"price.crypto.twap",
+                        "channel":"price.crypto.twap","code":"chainlink_key_required","status":4010}),
+                    )
+                    .await;
+                    send(
+                        &mut peer,
+                        json!({"channel":"price.crypto.twap","payload":{
+                            "symbol":"btcusd","source":"chainlink","timestamp":201,
+                            "full_accuracy_value":61234
+                        }}),
+                    )
+                    .await;
+                } else {
+                    // A replayed TWAP subscription would precede the pong.
+                    peer.send(WsMessage::Ping(vec![43])).await.unwrap();
+                    assert_eq!(
+                        peer.next().await.unwrap().unwrap(),
+                        WsMessage::Pong(vec![43])
+                    );
+                }
                 send(
                     &mut peer,
                     json!({"op":"subscribed","rid":"price.crypto","channel":"price.crypto",
@@ -1056,6 +1118,10 @@ mod tests {
                 )
                 .await;
                 send(&mut peer, snapshot()).await;
+                if connection == 2 {
+                    send(&mut peer, json!({"channel":"price.crypto","seq":3})).await;
+                    continue;
+                }
                 if connection == 3 {
                     send(
                         &mut peer,
@@ -1070,21 +1136,27 @@ mod tests {
         };
         let client = async {
             for connection in 1..=3 {
-                let error = feed.next_frame().await.unwrap_err();
-                assert_eq!(
-                    error,
-                    Error::Rejected(Channel::Twap60, Rejection::ChainlinkKeyRequired)
-                );
-                assert!(feed.recover(&error, |_| unreachable!()));
+                if connection == 1 {
+                    let error = feed.next_frame().await.unwrap_err();
+                    assert_eq!(
+                        error,
+                        Error::Rejected(Channel::Twap60, Rejection::ChainlinkKeyRequired)
+                    );
+                    assert!(feed.recover(&error, |_| unreachable!()));
+                }
                 let frame = feed.next_frame().await.unwrap();
                 assert_eq!((frame.connection, frame.seq), (connection, 1));
                 if connection == 3 {
                     feed.subscribed_at -= HEALTHY;
                     assert_eq!(feed.next_frame().await.unwrap().seq, 2);
                 }
-                let close = feed.next_frame().await.unwrap_err();
-                assert_eq!(close, Error::Disconnected(None));
-                assert!(feed.recover(&close, |cap| cap));
+                let error = feed.next_frame().await.unwrap_err();
+                if connection == 2 {
+                    assert!(matches!(error, Error::Gap { seq: 3, .. }));
+                } else {
+                    assert_eq!(error, Error::Disconnected(None));
+                }
+                assert!(feed.recover(&error, |cap| cap));
                 let seconds = if connection == 2 { 2 } else { 1 };
                 assert_eq!(feed.retry, Duration::from_secs(seconds));
                 feed.retry = Duration::ZERO;

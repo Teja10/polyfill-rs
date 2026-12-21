@@ -5,9 +5,12 @@
 
 use crate::coinbase::types::*;
 use crate::errors::{PolyfillError, Result};
-use crate::types::{decimal_to_price, decimal_to_qty, Price, Qty, Side, MAX_QTY, SCALE_FACTOR};
+use crate::types::{
+    decimal_to_price, decimal_to_qty, price_to_decimal, Price, Qty, Side, MAX_QTY, SCALE_FACTOR,
+};
 use rust_decimal::Decimal;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 fn parse_decimal(value: &str) -> Result<Decimal> {
     Decimal::from_str_exact(value)
@@ -27,9 +30,12 @@ fn positive_price(value: &str) -> Result<Decimal> {
     Ok(price)
 }
 
+// Bound individual sizes and running totals before scaling to book units.
+const SIZE_CEILING: Qty = MAX_QTY / SCALE_FACTOR + 1;
+
 fn nonnegative_size(value: &str) -> Result<Decimal> {
     let size = parse_decimal(value)?;
-    if size < Decimal::ZERO || size > Decimal::from(MAX_QTY / SCALE_FACTOR + 1) {
+    if size < Decimal::ZERO || size > Decimal::from(SIZE_CEILING) {
         return Err(PolyfillError::parse("Invalid Coinbase size", None));
     }
     Ok(size)
@@ -44,8 +50,22 @@ fn price_ticks(price: Decimal) -> Option<Price> {
     decimal_to_price(price).ok()
 }
 
-fn quantity_units(size: Decimal) -> Result<Qty> {
+/// Round a validated size to book units, rejecting quantities outside the book's range.
+pub(super) fn quantity_units(size: Decimal) -> Result<Qty> {
     decimal_to_qty(size).map_err(|e| PolyfillError::parse(e, None))
+}
+
+/// Combine projected quantities without exceeding the book's arithmetic limit.
+pub(super) fn add_units(total: Qty, units: Qty) -> Result<Qty> {
+    // Each operand is at most MAX_QTY (half the signed integer range).
+    let sum = total + units;
+    if sum > MAX_QTY {
+        return Err(PolyfillError::parse(
+            "Coinbase tick quantity exceeds maximum",
+            None,
+        ));
+    }
+    Ok(sum)
 }
 
 /// Only out-of-range prices are omitted from the legacy four-place view.
@@ -54,16 +74,15 @@ pub(super) fn project_level(price: Decimal, size: Decimal) -> Result<Option<(Pri
     Ok(price_ticks(price).map(|ticks| (ticks, units)))
 }
 
-/// Parse a price string to fixed-point ticks
+/// Return the exact four-place tick for Coinbase price `s`.
 ///
-/// Coinbase sends prices as strings like "94123.45"
-/// We convert to our internal tick representation (4 decimal places)
-///
-/// Note: BTC prices can be large (~$100k) but still fit in u32 ticks
-/// Max representable: $429,496.7295 (sufficient for BTC)
+/// Invalid, nonpositive, off-tick or out-of-range prices return a parse error.
+/// Only the stateful stream can safely aggregate distinct prices at one tick.
 pub fn parse_price(s: &str) -> Result<Price> {
-    price_ticks(positive_price(s)?)
-        .ok_or_else(|| PolyfillError::parse("Coinbase price exceeds tick range", None))
+    let price = positive_price(s)?;
+    price_ticks(price)
+        .filter(|&tick| price_to_decimal(tick) == price)
+        .ok_or_else(|| PolyfillError::parse("Coinbase price is not an exact book tick", None))
 }
 
 /// Parse a size string to fixed-point quantity
@@ -152,25 +171,35 @@ pub fn parse_message_value(value: Value) -> Result<Message> {
 
 /// Convert a Snapshot to fast internal format
 ///
-/// Parses all price/size strings to fixed-point integers upfront
-/// so orderbook operations can use pure integer math.
-///
-/// Note: Extreme prices (>$429k) that exceed u32 limits are silently skipped.
-/// These are deep book levels irrelevant for trading (e.g., BTC asks at $500k when price is $94k).
+/// Sum decimal quantities at each exact tick before rounding once. Return
+/// nonzero levels from `snapshot` best prices first on each side.
+/// Invalid levels, prices not representable as exact ticks and totals exceeding
+/// the quantity limit return a parse error.
 pub fn snapshot_to_fast(snapshot: &Snapshot) -> Result<FastSnapshot> {
     fn project_side(levels: &[(String, String)]) -> Result<Vec<(Price, Qty)>> {
-        let mut projected = Vec::with_capacity(levels.len());
+        let mut totals = BTreeMap::new();
         for (price, size) in levels {
-            let (price, size) = exact_level(price, size)?;
-            if let Some(level) = project_level(price, size)? {
-                projected.push(level);
+            let total = totals.entry(parse_price(price)?).or_insert(Decimal::ZERO);
+            *total = total
+                .checked_add(nonnegative_size(size)?)
+                .filter(|&sum| sum <= Decimal::from(SIZE_CEILING))
+                .ok_or_else(|| PolyfillError::parse("Coinbase quantity overflow", None))?;
+        }
+
+        let mut projected = Vec::with_capacity(totals.len());
+        for (price, size) in totals {
+            let units = quantity_units(size)?;
+            if units != 0 {
+                projected.push((price, units));
             }
         }
         Ok(projected)
     }
 
+    let mut bids = project_side(&snapshot.bids)?;
+    bids.reverse();
     Ok(FastSnapshot {
-        bids: project_side(&snapshot.bids)?,
+        bids,
         asks: project_side(&snapshot.asks)?,
         product_id: snapshot.product_id.clone(),
     })
@@ -178,16 +207,16 @@ pub fn snapshot_to_fast(snapshot: &Snapshot) -> Result<FastSnapshot> {
 
 /// Convert an L2Update to fast internal format
 ///
-/// Parses all changes to fixed-point integers for fast orderbook updates.
-/// Extreme prices that exceed u32 limits are silently skipped.
+/// Return absolute changes in wire order. Invalid sides, invalid sizes and
+/// prices not representable as exact ticks return a parse error, even for deletes.
 pub fn l2update_to_fast(update: &L2Update) -> Result<FastL2Update> {
     let mut changes = Vec::with_capacity(update.changes.len());
     for (side_str, price_str, size_str) in &update.changes {
-        let side = parse_side(side_str)?;
-        let (price, size) = exact_level(price_str, size_str)?;
-        if let Some((price, size)) = project_level(price, size)? {
-            changes.push(FastDelta { side, price, size });
-        }
+        changes.push(FastDelta {
+            side: parse_side(side_str)?,
+            price: parse_price(price_str)?,
+            size: parse_size(size_str)?,
+        });
     }
 
     Ok(FastL2Update {
@@ -227,25 +256,83 @@ mod tests {
     }
 
     #[test]
-    fn projection_skips_deep_asks_but_rejects_malformed_levels() {
+    fn stateless_conversions_reject_out_of_range_prices_and_malformed_levels() {
         let mut snapshot = Snapshot {
             product_id: "BTC-USD".into(),
             bids: vec![],
             asks: vec![("500000".into(), "1".into()), ("94000".into(), "2".into())],
         };
-        assert_eq!(
-            snapshot_to_fast(&snapshot).unwrap().asks,
-            [(940000000, 20000)]
-        );
+        assert!(snapshot_to_fast(&snapshot).is_err());
+        snapshot.asks[0].0 = "95000".into();
         snapshot.asks[0].1 = "bad".into();
         assert!(snapshot_to_fast(&snapshot).is_err());
 
-        let update = L2Update {
+        let mut update = L2Update {
             product_id: snapshot.product_id,
             time: "2026-01-01T00:00:00Z".into(),
-            changes: vec![("bad".into(), "500000".into(), "0".into())],
+            changes: vec![("sell".into(), "500000".into(), "0".into())],
         };
         assert!(l2update_to_fast(&update).is_err());
+        update.changes[0] = ("bad".into(), "95000".into(), "0".into());
+        assert!(l2update_to_fast(&update).is_err());
+    }
+
+    #[test]
+    fn stateless_conversions_reject_colliding_prices_and_off_tick_deletes() {
+        let snapshot = Snapshot {
+            product_id: "BTC-USD".into(),
+            bids: vec![
+                ("0.10001".into(), "1".into()),
+                ("0.10002".into(), "2".into()),
+            ],
+            asks: vec![],
+        };
+        assert!(snapshot_to_fast(&snapshot).is_err());
+        let mut update = L2Update {
+            product_id: snapshot.product_id,
+            time: "2026-01-01T00:00:00Z".into(),
+            changes: vec![("buy".into(), "0.10001".into(), "0".into())],
+        };
+        assert!(l2update_to_fast(&update).is_err());
+        update.changes[0].1 = "0.10000".into();
+        let deletion = &l2update_to_fast(&update).unwrap().changes[0];
+        assert_eq!((deletion.price, deletion.size), (1000, 0));
+    }
+
+    #[test]
+    fn snapshot_rounds_duplicate_sizes_once_and_omits_zero_levels() {
+        let mut snapshot = Snapshot {
+            product_id: "BTC-USD".into(),
+            bids: vec![
+                ("1".into(), "0.00004".into()),
+                ("2".into(), "1".into()),
+                ("1.0000".into(), "0.00004".into()),
+            ],
+            asks: vec![("3".into(), "0".into()), ("4".into(), "0.00004".into())],
+        };
+        let fast = snapshot_to_fast(&snapshot).unwrap();
+        assert_eq!(fast.bids, [(20000, 10000), (10000, 1)]);
+        assert!(fast.asks.is_empty());
+
+        // Neither fragment rounds up alone, but together they exceed the limit.
+        snapshot.bids.push((
+            "1".into(),
+            format!("{}.{:04}", MAX_QTY / SCALE_FACTOR, MAX_QTY % SCALE_FACTOR),
+        ));
+        assert!(snapshot_to_fast(&snapshot).is_err());
+    }
+
+    #[test]
+    fn snapshot_combines_identical_prices_and_rejects_excess_liquidity() {
+        let mut snapshot = Snapshot {
+            product_id: "BTC-USD".into(),
+            bids: vec![("0.1".into(), "1".into()), ("0.10000".into(), "2".into())],
+            asks: vec![],
+        };
+        assert_eq!(snapshot_to_fast(&snapshot).unwrap().bids, [(1000, 30000)]);
+        snapshot.bids[0].1 = "461168601842738".into();
+        snapshot.bids[1].1 = "461168601842738".into();
+        assert!(snapshot_to_fast(&snapshot).is_err());
     }
 
     #[test]

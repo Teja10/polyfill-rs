@@ -20,10 +20,9 @@ use std::env::VarError;
 
 use alloy_primitives::U256;
 use polyfill_rs::errors::OrderErrorKind;
-use polyfill_rs::types::SignedOrderRequest;
 use polyfill_rs::{
-    calculate_fee, CancelScope, ClobClient, ClobFeeDetails, FeeRole, MarketOrderArgs, OrderArgs,
-    OrderSummary, OrderType, PolyfillError, Result, Side, SignedOrderWithHash, Wallet,
+    calculate_fee, CancelScope, ClobClient, FeeRole, MarketOrderArgs, OrderArgs, OrderSummary,
+    OrderType, PolyfillError, Result, Side, SignedOrderWithHash, Wallet,
 };
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -195,20 +194,6 @@ async fn setup_authenticated_client(private_key: &str) -> Result<ClobClient> {
     };
     client.set_api_creds(credentials);
     Ok(client)
-}
-
-/// A signed BUY's taker amount is the rounded share count in millionths, not the cash spend.
-fn estimate_buy_fee(
-    order: &SignedOrderRequest,
-    price: Decimal,
-    schedule: &ClobFeeDetails,
-) -> Result<Decimal> {
-    let units = order
-        .taker_amount()
-        .parse::<u64>()
-        .map_err(|_| PolyfillError::validation("Invalid signed BUY share quantity"))?;
-    let shares = Decimal::from_i128_with_scale(i128::from(units), 6);
-    calculate_fee(shares, price, schedule, FeeRole::Taker)
 }
 
 /// Join the highest usable bid, or rest at the minimum tick if there is room.
@@ -402,9 +387,9 @@ async fn test_order_submission(client: &ClobClient, buy: &MarketOrderArgs) -> Re
     let tick_size = market_info.minimum_tick_size;
     info!("  Tick size: {}", tick_size);
     let min_size = market_info.minimum_order_size;
-    let schedule = market_info
-        .fee_details
-        .ok_or_else(|| PolyfillError::validation("Market fee schedule unavailable"))?;
+    if market_info.fee_details.is_none() {
+        return Err(PolyfillError::validation("Market fee schedule unavailable"));
+    }
 
     // Test 1: Maker order (passive, resting on book)
     info!("\n  [Test 1] Maker Order");
@@ -420,10 +405,12 @@ async fn test_order_submission(client: &ClobClient, buy: &MarketOrderArgs) -> Re
     // Test 2: Taker order (crossing, taking liquidity)
     info!("\n  [Test 2] Taker Order");
     let taker = client.create_market_order(buy, &options).await?;
-    let estimated_fee = estimate_buy_fee(&taker.order, best_ask.price, &schedule)?;
+    // Signing refreshes the book. Neither the earlier ask nor the signed limit
+    // tells us the execution price of each fill.
     info!(
-        "    Displayed ask: {}, estimated fee at ask: {}, maximum signed USD/share: {}",
-        best_ask.price, estimated_fee, buy.max_price
+        "    Signed BUY: {} cash units for {} share units (millionths); fees depend on fills",
+        taker.order.maker_amount(),
+        taker.order.taker_amount()
     );
 
     let id = taker.expected_order_id;
@@ -667,22 +654,17 @@ mod tests {
             minimum_market_buy_cash: Some(dec!(1.01)),
             ..OrderOptions::new(OrderProtocol::V2)
         };
-        let sign = |cap| {
+        let sign = |price, cap| {
             let buy = market_buy_args(Some(cap), Some("1.01")).unwrap();
-            builder.create_market_order(137, &buy, dec!(0.52), &options)
+            builder.create_market_order(137, &buy, price, &options)
         };
-        assert!(sign("0.52").is_err());
-        assert!(sign("0.520001").is_err());
-        let signed = sign("0.52001").unwrap();
-        let schedule = ClobFeeDetails {
-            fee_rate: dec!(0.05),
-            fee_exponent: 1,
-            taker_only: true,
-        };
-        // $1.01 at $0.52 signs 1.9423 shares, not 1.01 shares.
-        assert_eq!(
-            estimate_buy_fee(&signed.order, dec!(0.52), &schedule).unwrap(),
-            dec!(0.02424)
-        );
+        // An ask increase changes the signed shares even when cash stays fixed.
+        let initial = sign(dec!(0.50), "0.52").unwrap();
+        assert_eq!(initial.order.taker_amount(), "2020000");
+        assert!(sign(dec!(0.52), "0.52").is_err());
+        assert!(sign(dec!(0.52), "0.520001").is_err());
+        let refreshed = sign(dec!(0.52), "0.52001").unwrap();
+        assert_eq!(refreshed.order.maker_amount(), "1010000");
+        assert_eq!(refreshed.order.taker_amount(), "1942300");
     }
 }

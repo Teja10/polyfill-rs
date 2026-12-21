@@ -8,7 +8,7 @@ use crate::transport::{RawMessage, WsTransport};
 use crate::types::*;
 use chrono::Utc;
 use futures::{Future, SinkExt, Stream};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
@@ -39,19 +39,51 @@ enum MarketRequest<'a> {
     },
 }
 
+#[derive(serde::Deserialize)]
+struct MarketEnvelope {
+    error: Option<serde::de::IgnoredAny>,
+    success: Option<bool>,
+    r#type: Option<String>,
+    #[serde(flatten)]
+    data: BookMessage,
+}
+
+impl MarketEnvelope {
+    fn into_event(self) -> Result<BookMessage> {
+        if self.error.is_some()
+            || self.success == Some(false)
+            || [self.r#type.as_deref(), self.data.event_type.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|kind| kind.eq_ignore_ascii_case("error"))
+        {
+            return Err(PolyfillError::stream(
+                "Market subscription rejected",
+                crate::errors::StreamErrorKind::SubscriptionFailed,
+            ));
+        }
+        Ok(self.data)
+    }
+}
+
 #[derive(Debug)]
 enum Channel {
-    User,
+    User(Interval, std::vec::IntoIter<Result<StreamMessage>>),
     Market(Interval),
+}
+
+fn heartbeat_timer() -> Interval {
+    let period = Duration::from_secs(10);
+    let mut timer = tokio::time::interval_at(Instant::now() + period, period);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    timer
 }
 
 #[derive(Debug)]
 enum AssetState {
-    Active,
+    Initial,
+    Added,
     Resolved,
-    // Retain subscription history until disconnect: unread frames have no subscription ID.
-    Removed,
-    Readded,
 }
 
 /// WebSocket-based market stream implementation
@@ -62,13 +94,11 @@ enum AssetState {
 /// own retry/backoff: 1013 is retryable, and 1000 is retryable unless the peer
 /// explicitly reports all subscribed assets resolved or every tracked asset has
 /// a `market_resolved` event. An all-resolved close can race an addition, so
-/// newly added assets must first appear in market data or a resolution event.
-/// For re-added assets only a resolution event suffices, since unread market
-/// data may predate the unsubscribe. While acknowledging a peer close, changes
+/// each asset added or re-added after opening needs its own resolution event.
+/// Unread data may predate the addition. While acknowledging a peer close, changes
 /// are rejected until the stream delivers `Closed`.
 /// Going away, server failures (1011–1013) and empty close frames also suggest
 /// retry; other codes require review.
-#[derive(Debug)]
 pub struct WebSocketStream {
     /// WebSocket transport
     transport: WsTransport,
@@ -76,11 +106,19 @@ pub struct WebSocketStream {
     auth: Option<WssAuth>,
     /// Unsubscribing the last ID does not change the socket's protocol.
     channel: Option<Channel>,
-    /// Subscription history on this socket, excluding unconfirmed first additions.
+    /// Current market subscriptions on this socket.
     assets: HashMap<String, AssetState>,
-    /// A successful write does not imply peer receipt of a first addition.
-    pending_additions: HashSet<String>,
-    pending: std::vec::IntoIter<BookMessage>,
+    pending: std::vec::IntoIter<Result<BookMessage>>,
+}
+
+impl std::fmt::Debug for WebSocketStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The transport may still hold a USER close with echoed credentials.
+        f.debug_struct("WebSocketStream")
+            .field("connected", &self.is_connected())
+            .field("assets", &self.assets)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Stream statistics
@@ -147,7 +185,6 @@ impl WebSocketStream {
             auth: None,
             channel: None,
             assets: HashMap::new(),
-            pending_additions: HashSet::new(),
             pending: Default::default(),
         }
     }
@@ -157,7 +194,6 @@ impl WebSocketStream {
         self.channel = None;
         self.pending = Default::default();
         self.assets.clear();
-        self.pending_additions.clear();
     }
 
     fn ensure_not_closing(&self) -> Result<()> {
@@ -211,7 +247,8 @@ impl WebSocketStream {
     }
 
     /// Send an authenticated user subscription. Returns a connection or subscription
-    /// error for unsupported channels, mixed or closing sockets, or failed writes.
+    /// error for unsupported channels, unsafe wire logging, mixed or closing sockets,
+    /// or failed writes.
     /// Canceling an in-flight write disconnects the socket.
     pub async fn subscribe_async(&mut self, subscription: WssSubscription) -> Result<()> {
         if subscription.channel_type != "USER" || matches!(self.channel, Some(Channel::Market(_))) {
@@ -221,11 +258,17 @@ impl WebSocketStream {
             ));
         }
         self.ensure_connected().await?;
-        self.channel = Some(Channel::User);
+        crate::transport::ensure_private_wire()?;
+        if self.channel.is_none() {
+            self.channel = Some(Channel::User(heartbeat_timer(), Default::default()));
+        }
         self.send(&subscription).await
     }
 
-    /// Subscribe to user channel (orders and trades)
+    /// Subscribe to USER orders and trades for the given condition IDs.
+    ///
+    /// Returns an error if credentials are missing or the subscription cannot be sent.
+    /// Poll the stream for peer rejections, malformed messages and ordered USER events.
     pub async fn subscribe_user_channel(&mut self, markets: Vec<String>) -> Result<()> {
         let auth = self
             .auth
@@ -267,7 +310,7 @@ impl WebSocketStream {
         asset_ids: Vec<String>,
         initial_dump: bool,
     ) -> Result<()> {
-        if asset_ids.is_empty() || matches!(self.channel, Some(Channel::User)) {
+        if asset_ids.is_empty() || matches!(self.channel, Some(Channel::User(..))) {
             return Err(PolyfillError::stream(
                 "A market subscription requires assets and a dedicated connection",
                 crate::errors::StreamErrorKind::SubscriptionFailed,
@@ -281,10 +324,7 @@ impl WebSocketStream {
                 operation: "subscribe",
             }
         } else {
-            let period = Duration::from_secs(10);
-            let mut timer = tokio::time::interval_at(Instant::now() + period, period);
-            timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            self.channel = Some(Channel::Market(timer));
+            self.channel = Some(Channel::Market(heartbeat_timer()));
             MarketRequest::Open {
                 assets_ids: &asset_ids,
                 custom_feature_enabled: true,
@@ -293,19 +333,12 @@ impl WebSocketStream {
             }
         };
         self.send(&message).await?;
-        if updating {
-            for id in asset_ids {
-                match self.assets.get_mut(&id) {
-                    Some(state @ AssetState::Removed) => *state = AssetState::Readded,
-                    Some(_) => {},
-                    None => {
-                        self.pending_additions.insert(id);
-                    },
-                }
-            }
-        } else {
-            self.assets
-                .extend(asset_ids.into_iter().map(|id| (id, AssetState::Active)));
+        for id in asset_ids {
+            self.assets.entry(id).or_insert(if updating {
+                AssetState::Added
+            } else {
+                AssetState::Initial
+            });
         }
         Ok(())
     }
@@ -321,7 +354,7 @@ impl WebSocketStream {
                 crate::errors::StreamErrorKind::SubscriptionFailed,
             ));
         }
-        if matches!(self.channel, Some(Channel::User)) {
+        if matches!(self.channel, Some(Channel::User(..))) {
             #[derive(serde::Serialize)]
             struct UserUpdate<'a> {
                 markets: &'a [String],
@@ -340,30 +373,19 @@ impl WebSocketStream {
         })
         .await?;
         for id in ids {
-            if let Some(state) = self.assets.get_mut(id) {
-                *state = AssetState::Removed;
-            } else if let Some(id) = self.pending_additions.take(id) {
-                self.assets.insert(id, AssetState::Removed);
-            }
+            self.assets.remove(id);
         }
         Ok(())
     }
 
     fn all_assets_resolved(&self, reason: &str) -> bool {
-        if !self.pending_additions.is_empty() {
-            return false;
-        }
         let peer_resolved_all = reason.eq_ignore_ascii_case("all subscribed assets resolved");
-        let mut subscribed = false;
-        for state in self.assets.values() {
-            match state {
-                AssetState::Removed => continue,
-                AssetState::Readded => return false,
-                AssetState::Active if !peer_resolved_all => return false,
-                AssetState::Active | AssetState::Resolved => subscribed = true,
-            }
-        }
-        subscribed
+        !self.assets.is_empty()
+            && self.assets.values().all(|state| match state {
+                AssetState::Initial => peer_resolved_all,
+                AssetState::Added => false,
+                AssetState::Resolved => true,
+            })
     }
 
     fn close_disposition(&self, close: &SocketClose) -> CloseDisposition {
@@ -378,29 +400,14 @@ impl WebSocketStream {
         if data.event_type.as_deref() == Some("market_resolved") {
             for id in &data.assets_ids {
                 if let Some(state) = self.assets.get_mut(id) {
-                    if !matches!(state, AssetState::Removed) {
-                        *state = AssetState::Resolved;
-                    }
-                } else if let Some(id) = self.pending_additions.take(id) {
-                    self.assets.insert(id, AssetState::Resolved);
-                }
-            }
-        } else if !self.pending_additions.is_empty() {
-            let changes = data
-                .price_changes
-                .iter()
-                .flatten()
-                .filter_map(|change| change.asset_id.as_ref());
-            for id in data.asset_id.iter().chain(changes) {
-                if let Some(id) = self.pending_additions.take(id) {
-                    self.assets.insert(id, AssetState::Active);
+                    *state = AssetState::Resolved;
                 }
             }
         }
     }
 
     fn poll_heartbeat(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let (Some(Channel::Market(timer)), Some(socket)) =
+        let (Some(Channel::Market(timer) | Channel::User(timer, _)), Some(socket)) =
             (&mut self.channel, self.transport.connection_mut())
         else {
             return Poll::Ready(Ok(()));
@@ -421,6 +428,79 @@ impl WebSocketStream {
     }
 }
 
+fn invalid_user_message() -> PolyfillError {
+    // Neither serde diagnostics nor server error text are safe to echo on this channel.
+    PolyfillError::stream(
+        "Invalid USER WebSocket message",
+        crate::errors::StreamErrorKind::MessageCorrupted,
+    )
+}
+
+fn user_event(value: serde_json::Value) -> Result<StreamMessage> {
+    let event_type = value.get("event_type");
+    let kind = event_type
+        .or_else(|| value.get("type"))
+        .and_then(|v| v.as_str());
+    if value.get("error").is_some_and(|error| !error.is_null())
+        || value.get("success").and_then(|v| v.as_bool()) == Some(false)
+        || kind.is_some_and(|s| s.eq_ignore_ascii_case("error"))
+    {
+        return Err(PolyfillError::stream(
+            "USER subscription rejected",
+            crate::errors::StreamErrorKind::SubscriptionFailed,
+        ));
+    }
+
+    match kind {
+        Some("order") if event_type.is_some() => {
+            serde_json::from_value(value).map(|data| StreamMessage::UserOrderUpdate { data })
+        },
+        Some("trade") if event_type.is_some() => {
+            serde_json::from_value(value).map(|data| StreamMessage::UserTrade { data })
+        },
+        Some("heartbeat") => {
+            let timestamp = match value.get("timestamp") {
+                None => Utc::now(),
+                Some(serde_json::Value::String(s)) => {
+                    s.parse().map_err(|_| invalid_user_message())?
+                },
+                Some(time) => time
+                    .as_i64()
+                    .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                    .ok_or_else(invalid_user_message)?,
+            };
+            return Ok(StreamMessage::Heartbeat { timestamp });
+        },
+        Some(
+            "user_order_update" | "user_trade" | "order_update" | "trade" | "book_update"
+            | "market_book_update" | "market_trade",
+        ) if event_type.is_none() => serde_json::from_value(value),
+        _ => return Err(invalid_user_message()),
+    }
+    .map_err(|_| invalid_user_message())
+}
+
+fn user_frame(
+    bytes: &[u8],
+    pending: &mut std::vec::IntoIter<Result<StreamMessage>>,
+) -> Option<Result<StreamMessage>> {
+    if bytes == b"PONG" {
+        return Some(Ok(StreamMessage::Heartbeat {
+            timestamp: Utc::now(),
+        }));
+    }
+    match serde_json::from_slice(bytes) {
+        Ok(serde_json::Value::Array(batch)) => {
+            let mut events = batch.into_iter().map(user_event);
+            let first = events.next();
+            *pending = events.collect::<Vec<_>>().into_iter();
+            first
+        },
+        Ok(value) => Some(user_event(value)),
+        Err(_) => Some(Err(invalid_user_message())),
+    }
+}
+
 impl Stream for WebSocketStream {
     type Item = Result<StreamMessage>;
 
@@ -430,8 +510,13 @@ impl Stream for WebSocketStream {
                 self.disconnect();
                 return Poll::Ready(Some(Err(error)));
             }
+            if let Some(Channel::User(_, pending)) = &mut self.channel {
+                if let Some(event) = pending.next() {
+                    return Poll::Ready(Some(event));
+                }
+            }
             if let Some(data) = self.pending.next() {
-                return Poll::Ready(Some(Ok(StreamMessage::Market { data })));
+                return Poll::Ready(Some(data.map(|data| StreamMessage::Market { data })));
             }
             let received = {
                 let mut recv = std::pin::pin!(self.transport.recv());
@@ -448,32 +533,49 @@ impl Stream for WebSocketStream {
                     return Poll::Ready(None);
                 },
             };
+            if let Some(Channel::User(_, pending)) = &mut self.channel {
+                let bytes = match &message {
+                    RawMessage::Text(text) => Some(text.as_bytes()),
+                    RawMessage::Binary(bytes) => Some(bytes.as_slice()),
+                    RawMessage::Close(_) => None,
+                };
+                if let Some(bytes) = bytes {
+                    if let Some(event) = user_frame(bytes, pending) {
+                        return Poll::Ready(Some(event));
+                    }
+                    continue;
+                }
+            }
             match message {
-                RawMessage::Close(close) => {
+                RawMessage::Close(mut close) => {
+                    if matches!(self.channel, Some(Channel::User(..))) {
+                        close.reason.clear();
+                    }
                     let disposition = self.close_disposition(&close);
                     self.disconnect();
                     return Poll::Ready(Some(Ok(StreamMessage::Closed { close, disposition })));
                 },
                 RawMessage::Text(text) if text == "PONG" => continue,
-                RawMessage::Text(_) | RawMessage::Binary(_)
-                    if matches!(self.channel, Some(Channel::User)) =>
-                {
-                    return Poll::Ready(Some(Ok(StreamMessage::Heartbeat {
-                        timestamp: Utc::now(),
-                    })));
-                },
                 RawMessage::Text(text) => {
                     if text.trim_start().starts_with('[') {
-                        let batch = serde_json::from_str::<Vec<BookMessage>>(&text)?;
+                        let batch: Vec<&serde_json::value::RawValue> = serde_json::from_str(&text)?;
                         // Observe the whole frame now: queued events cannot confirm
                         // a subscription added between polls of the same batch.
-                        for data in &batch {
-                            self.observe_market_event(data);
-                        }
-                        self.pending = batch.into_iter();
+                        self.pending = batch
+                            .into_iter()
+                            .map(|raw| {
+                                serde_json::from_str::<MarketEnvelope>(raw.get())?.into_event()
+                            })
+                            .inspect(|event| {
+                                if let Ok(data) = event {
+                                    self.observe_market_event(data);
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .into_iter();
                         continue;
                     }
-                    let data = serde_json::from_str(&text)?;
+                    let data = serde_json::from_str::<MarketEnvelope>(&text)?.into_event()?;
                     self.observe_market_event(&data);
                     return Poll::Ready(Some(Ok(StreamMessage::Market { data })));
                 },
@@ -525,7 +627,8 @@ pub struct BookMessage {
     pub bids: Option<Vec<BookLevel>>,
     /// Asks (snapshot)
     pub asks: Option<Vec<BookLevel>>,
-    /// Price changes (delta message format)
+    /// Price changes, also accepted under the legacy wire name `changes`.
+    #[serde(alias = "changes")]
     pub price_changes: Option<Vec<BookChange>>,
 }
 
@@ -672,6 +775,19 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
     #[test]
+    fn legacy_changes_decode_and_serialize_as_price_changes() {
+        let envelope: MarketEnvelope = serde_json::from_str(
+            r#"{"event_type":"price_change","asset_id":"a","changes":[
+                {"side":"BUY","price":"0.08","size":"0"}]}"#,
+        )
+        .unwrap();
+        let data = serde_json::to_value(envelope.into_event().unwrap()).unwrap();
+        assert_eq!(data["price_changes"][0]["price"], "0.08");
+        assert_eq!(data["price_changes"][0]["size"], "0");
+        assert!(data.get("changes").is_none());
+    }
+
+    #[test]
     fn book_positions_and_sizes_are_lossless() {
         let snapshot: BookMessage = serde_json::from_str(
             r#"{
@@ -763,6 +879,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_frames_preserve_fills_errors_and_order_across_batches() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws/user", listener.local_addr().unwrap());
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let opening = peer.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: Value = serde_json::from_str(&opening).unwrap();
+            assert_eq!(request["type"], "USER");
+            assert_eq!(request["markets"], serde_json::json!(["m"]));
+            assert!(request["asset_ids"].is_null());
+            assert!(
+                request["auth"]
+                    == serde_json::json!({
+                        "apiKey": "test-key",
+                        "secret": "test-secret",
+                        "passphrase": "test-passphrase"
+                    })
+            );
+            let order = r#"{"event_type":"order","type":"UPDATE","id":"resting",
+                "market":"m","asset_id":"123","price":"0.57","side":"BUY",
+                "original_size":"10","size_matched":"2.25","timestamp":"1738442465000"}"#;
+            let trade = r#"{"event_type":"trade","type":"TRADE","id":"fill",
+                "market":"m","asset_id":"123","price":"0.57","side":"SELL",
+                "status":"MATCHED","size":"2.25","taker_order_id":"taking",
+                "timestamp":1738442465001,"trader_side":"MAKER","maker_orders":[
+                    {"order_id":"resting","asset_id":"123","matched_amount":"2.25",
+                     "price":"0.57","outcome":"Yes"}]}"#;
+            peer.send(WsMessage::Text(format!(
+                r#"[{order},{{"error":"private detail"}},{trade}]"#
+            )))
+            .await
+            .unwrap();
+            peer.send(WsMessage::Binary(format!("[{trade},{order}]").into_bytes()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                peer.next().await,
+                Some(Ok(WsMessage::Text(text))) if text == "PING"
+            ));
+            peer.send(WsMessage::Text("PONG".into())).await.unwrap();
+        };
+        let client = async {
+            let mut stream = WebSocketStream::new(&url).with_auth(WssAuth {
+                api_key: "test-key".into(),
+                secret: "test-secret".into(),
+                passphrase: "test-passphrase".into(),
+            });
+            stream
+                .subscribe_user_channel(vec!["m".into()])
+                .await
+                .unwrap();
+            for expected in ["order", "error", "trade", "trade", "order", "pong"] {
+                if expected == "pong" {
+                    // The peer is idle until the client sends an application heartbeat.
+                    let Some(Channel::User(timer, _)) = &mut stream.channel else {
+                        panic!("expected USER channel");
+                    };
+                    timer.reset_immediately();
+                }
+                match stream.next().await.unwrap() {
+                    Ok(StreamMessage::UserOrderUpdate {
+                        data:
+                            UserOrder::Exchange {
+                                action,
+                                size_matched,
+                                timestamp,
+                                ..
+                            },
+                    }) => {
+                        assert_eq!(expected, "order");
+                        assert_eq!(action, "UPDATE");
+                        assert_eq!(size_matched.to_string(), "2.25");
+                        assert_eq!(timestamp, 1738442465000);
+                    },
+                    Ok(StreamMessage::UserTrade {
+                        data:
+                            UserTrade::Exchange {
+                                maker_orders,
+                                status,
+                                ..
+                            },
+                    }) => {
+                        assert_eq!(expected, "trade");
+                        assert_eq!(status, "MATCHED");
+                        assert_eq!(maker_orders[0].order_id, "resting");
+                    },
+                    Err(error) => {
+                        assert_eq!(expected, "error");
+                        assert!(!format!("{error:?}").contains("private detail"));
+                        assert!(matches!(
+                            error,
+                            PolyfillError::Stream {
+                                kind: crate::errors::StreamErrorKind::SubscriptionFailed,
+                                ..
+                            }
+                        ));
+                    },
+                    Ok(StreamMessage::Heartbeat { .. }) => assert_eq!(expected, "pong"),
+                    other => panic!("unexpected USER event: {other:?}"),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("USER stream stalled");
+    }
+
+    #[test]
+    fn user_frame_accepts_typed_events_and_redacts_decode_errors() {
+        let mut pending = Default::default();
+        let order = br#"{"type":"user_order_update","data":{"id":"o","token_id":"123",
+            "side":"BUY","price":"0.57","original_size":"10","filled_size":"0",
+            "remaining_size":"10","status":"LIVE","order_type":"GTC",
+            "created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-01T00:00:00Z"}}"#;
+        assert!(matches!(
+            user_frame(order, &mut pending),
+            Some(Ok(StreamMessage::UserOrderUpdate {
+                data: UserOrder::Normalized(_)
+            }))
+        ));
+        let trade = br#"{"type":"user_trade","data":{"id":"f","order_id":"o","token_id":"123",
+            "side":"BUY","price":"0.57","size":"1","timestamp":"2025-01-01T00:00:00Z",
+            "maker_address":"0x1111111111111111111111111111111111111111",
+            "taker_address":"0x2222222222222222222222222222222222222222","fee":"0"}}"#;
+        assert!(matches!(
+            user_frame(trade, &mut pending),
+            Some(Ok(StreamMessage::UserTrade {
+                data: UserTrade::Normalized(_)
+            }))
+        ));
+        assert!(matches!(
+            user_frame(br#"{"type":"heartbeat","timestamp":123}"#, &mut pending),
+            Some(Ok(StreamMessage::Heartbeat { timestamp })) if timestamp.timestamp() == 123
+        ));
+        for bad in [
+            &b"\xff"[..],
+            br#"{"event_type":"trade","side":"private detail"}"#,
+            br#"{"type":"private detail"}"#,
+        ] {
+            let error = user_frame(bad, &mut pending).unwrap().unwrap_err();
+            assert!(!format!("{error:?}").contains("private detail"));
+            assert!(matches!(
+                error,
+                PolyfillError::Stream {
+                    kind: crate::errors::StreamErrorKind::MessageCorrupted,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn user_unsubscribe_sends_only_requested_markets_and_preserves_channel() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/ws/user", listener.local_addr().unwrap());
@@ -781,13 +1052,18 @@ mod tests {
                     serde_json::json!({"operation":"unsubscribe","markets":[id]})
                 );
             }
+            peer.close(Some(CloseFrame {
+                code: 1008.into(),
+                reason: "rejected test-key test-passphrase".into(),
+            }))
+            .await
+            .unwrap();
         };
         let client = async {
             let mut stream = WebSocketStream::new(&url).with_auth(WssAuth {
-                address: String::new(),
-                signature: String::new(),
-                timestamp: 0,
-                nonce: String::new(),
+                api_key: "test-key".into(),
+                secret: "test-secret".into(),
+                passphrase: "test-passphrase".into(),
             });
             stream
                 .subscribe_user_channel(vec!["a".into(), "b".into()])
@@ -800,6 +1076,14 @@ mod tests {
                     .await
                     .is_err());
             }
+            let StreamMessage::Closed { close, disposition } =
+                stream.next().await.unwrap().unwrap()
+            else {
+                panic!("expected USER close");
+            };
+            assert_eq!(close.code, Some(1008));
+            assert!(close.reason.is_empty());
+            assert_eq!(disposition, CloseDisposition::Review);
         };
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(server, client);
@@ -932,19 +1216,18 @@ mod tests {
 
     #[tokio::test]
     async fn earlier_close_and_buffered_data_cannot_confirm_a_later_addition() {
+        let resolution = r#"{"event_type":"market_resolved","assets_ids":["a"]}"#;
+        let snapshot = r#"{"event_type":"book","asset_id":"b"}"#;
+        assert_addition_retries(&[&format!("[{resolution},{snapshot}]")]).await;
+        assert_addition_retries(&[resolution, snapshot]).await;
+    }
+
+    async fn assert_addition_retries(frames: &[&str]) {
         tokio::time::timeout(Duration::from_secs(3), async {
             let (mut stream, mut peer) = market_pair().await;
-            peer.send(WsMessage::Text(
-                r#"[{"event_type":"market_resolved","assets_ids":["a"]},
-                    {"event_type":"book","asset_id":"b"}]"#
-                    .into(),
-            ))
-            .await
-            .unwrap();
-            let StreamMessage::Market { data } = stream.next().await.unwrap().unwrap() else {
-                panic!("expected resolution");
-            };
-            assert_eq!(data.assets_ids, ["a"]);
+            for &frame in frames {
+                peer.send(WsMessage::Text(frame.into())).await.unwrap();
+            }
 
             // Keep TCP open so the update can flush after the peer sent its close.
             peer.close(Some(CloseFrame {
@@ -953,6 +1236,10 @@ mod tests {
             }))
             .await
             .unwrap();
+            let StreamMessage::Market { data } = stream.next().await.unwrap().unwrap() else {
+                panic!("expected resolution");
+            };
+            assert_eq!(data.assets_ids, ["a"]);
             stream
                 .subscribe_public_orderbook(vec!["b".into()], false)
                 .await
@@ -975,7 +1262,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_peer_evidence_for_each_addition_allows_a_resolved_close() {
+    async fn malformed_market_entry_preserves_neighbors_without_confirming_addition() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut stream, mut peer) = market_pair().await;
+            stream
+                .subscribe_public_orderbook(vec!["b".into()], false)
+                .await
+                .unwrap();
+            peer.next().await.unwrap().unwrap();
+            let frame = r#"[{"event_type":"book","asset_id":"a","seq":1},
+                {"event_type":"book","asset_id":"b","seq":"bad"},
+                {"event_type":"book","asset_id":"a","seq":2}]"#;
+            peer.send(WsMessage::Text(frame.into())).await.unwrap();
+            peer.close(Some(CloseFrame {
+                code: 1000.into(),
+                reason: "All subscribed assets resolved".into(),
+            }))
+            .await
+            .unwrap();
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(StreamMessage::Market { data })) if data.seq == Some(1)
+            ));
+            assert!(matches!(stream.next().await, Some(Err(_))));
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(StreamMessage::Market { data })) if data.seq == Some(2)
+            ));
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(StreamMessage::Closed {
+                    disposition: CloseDisposition::Retry,
+                    ..
+                }))
+            ));
+        })
+        .await
+        .expect("local malformed market batch stalled");
+    }
+
+    #[tokio::test]
+    async fn rejected_market_additions_do_not_confirm_assets() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut stream, mut peer) = market_pair().await;
+            stream
+                .subscribe_public_orderbook(vec!["b".into()], false)
+                .await
+                .unwrap();
+            peer.next().await.unwrap().unwrap();
+            for frame in [
+                r#"{"error":"invalid subscription","asset_id":"b"}"#,
+                r#"[{"success":false,"event_type":"book","asset_id":"b"},
+                    {"event_type":"error","asset_id":"b"},
+                    {"type":"ERROR","event_type":"market_resolved","assets_ids":["b"]},
+                    {"event_type":"book","asset_id":"a"}]"#,
+            ] {
+                peer.send(WsMessage::Text(frame.into())).await.unwrap();
+            }
+            peer.close(Some(CloseFrame {
+                code: 1000.into(),
+                reason: "All subscribed assets resolved".into(),
+            }))
+            .await
+            .unwrap();
+            for _ in 0..4 {
+                assert!(matches!(
+                    stream.next().await,
+                    Some(Err(PolyfillError::Stream {
+                        kind: crate::errors::StreamErrorKind::SubscriptionFailed,
+                        ..
+                    }))
+                ));
+            }
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(StreamMessage::Market { data })) if data.asset_id.as_deref() == Some("a")
+            ));
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(StreamMessage::Closed {
+                    disposition: CloseDisposition::Retry,
+                    ..
+                }))
+            ));
+        })
+        .await
+        .expect("local rejection script stalled");
+    }
+
+    #[tokio::test]
+    async fn only_explicit_resolution_for_each_addition_allows_a_resolved_close() {
         for (event, reason, expected) in [
             (
                 r#"{"event_type":"book","asset_id":"a"}"#,
@@ -983,13 +1359,29 @@ mod tests {
                 CloseDisposition::Retry,
             ),
             (
+                r#"{"event_type":"notice","asset_id":"b","price_changes":[
+                    {"asset_id":"b","side":"BUY","price":"0.1","size":"1"}]}"#,
+                "All subscribed assets resolved",
+                CloseDisposition::Retry,
+            ),
+            (
+                r#"{"asset_id":"b"}"#,
+                "All subscribed assets resolved",
+                CloseDisposition::Retry,
+            ),
+            (
                 r#"{"event_type":"book","asset_id":"b"}"#,
                 "All subscribed assets resolved",
-                CloseDisposition::Resolved,
+                CloseDisposition::Retry,
             ),
             (
                 r#"{"event_type":"price_change","price_changes":[
                     {"asset_id":"b","side":"BUY","price":"0.1","size":"1"}]}"#,
+                "All subscribed assets resolved",
+                CloseDisposition::Retry,
+            ),
+            (
+                r#"{"event_type":"market_resolved","assets_ids":["b"]}"#,
                 "All subscribed assets resolved",
                 CloseDisposition::Resolved,
             ),

@@ -23,6 +23,20 @@ use crate::types::SocketClose;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Reject credential writes when tungstenite would trace unmasked frames.
+pub(crate) fn ensure_private_wire() -> Result<()> {
+    check_wire_trace(|target| log::log_enabled!(target: target, log::Level::Trace))
+}
+
+fn check_wire_trace(enabled: impl Fn(&str) -> bool) -> Result<()> {
+    if enabled("tungstenite::protocol") || enabled("tungstenite::protocol::frame") {
+        return Err(PolyfillError::config(
+            "Disable tungstenite protocol and frame TRACE logging before sending credentials",
+        ));
+    }
+    Ok(())
+}
+
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -34,8 +48,14 @@ fn retry_after(error: &WsError, now: SystemTime) -> Option<Duration> {
         return None;
     }
     let value = response.headers().get("retry-after")?.to_str().ok()?.trim();
-    if value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return value.parse().ok().map(Duration::from_secs);
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        // Digit-only values can fail to parse only on overflow. Keep the server floor.
+        return Some(
+            value
+                .parse()
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::MAX),
+        );
     }
     // All HTTP-date forms end in " HH:MM:SS GMT" or " HH:MM:SS YYYY".
     // httpdate 1.0.3 does not enforce the space before the RFC 850 clock.
@@ -332,6 +352,7 @@ impl WsTransport {
 
     /// Reconnect with exponential backoff. HTTP 401/403 fail immediately; transient
     /// failures respect Retry-After and return a connection error on retry exhaustion.
+    /// If the retry deadline cannot be represented, return the triggering error.
     ///
     /// Streams should call this when they detect connection issues,
     /// then resubscribe to their topics after successful reconnection.
@@ -360,7 +381,11 @@ impl WsTransport {
                             PolyfillError::RateLimit { retry_after, .. } => retry_after,
                             _ => None,
                         };
-                        tokio::time::sleep(delay.max(minimum.unwrap_or_default())).await;
+                        let wait = delay.max(minimum.unwrap_or_default());
+                        let Some(deadline) = Instant::now().checked_add(wait) else {
+                            return Err(e);
+                        };
+                        tokio::time::sleep_until(deadline).await;
                         delay = std::cmp::min(
                             delay.mul_f64(self.reconnect_config.backoff_multiplier),
                             self.reconnect_config.max_delay,
@@ -428,6 +453,14 @@ pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn credential_writes_reject_protocol_and_frame_trace_only() {
+        for target in ["tungstenite::protocol", "tungstenite::protocol::frame"] {
+            assert!(check_wire_trace(|name| name == target).is_err());
+        }
+        assert!(check_wire_trace(|name| name == "unrelated").is_ok());
+    }
 
     /// Force the next TCP write in this task to yield, independent of socket buffer sizes.
     pub(crate) async fn exhaust_budget() {
@@ -507,6 +540,10 @@ pub(crate) mod tests {
             retry_after(&WsError::Http(response), now)
         };
         assert_eq!(delay(429, "90"), Some(Duration::from_secs(90)));
+        assert_eq!(delay(429, ""), None);
+        assert_eq!(delay(429, "  "), None);
+        assert_eq!(delay(429, "18446744073709551616"), Some(Duration::MAX));
+        assert_eq!(delay(429, "18446744073709551616x"), None);
         for date in [
             "Wed, 01 Jan 2025 00:01:00 GMT",
             "Wednesday, 01-Jan-25 00:01:00 GMT",
@@ -555,6 +592,27 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_returns_rate_limit_when_the_deadline_cannot_be_represented() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()));
+        let (_, result) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                reject_upgrade(&listener, 429, u64::MAX),
+                transport.reconnect()
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(PolyfillError::RateLimit {
+                retry_after: Some(delay),
+                ..
+            }) if delay == Duration::from_secs(u64::MAX)
+        ));
     }
 
     #[tokio::test]

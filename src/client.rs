@@ -33,7 +33,7 @@ const SIGNED_REJECTION: &str = "Authenticated request rejected";
 
 // Derived structs also accept positional arrays. Require named fields on the wire without
 // buffering a serde_json::Value or losing duplicate-field checks in the inner deserializer.
-struct Object<T>(T);
+pub(crate) struct Object<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
@@ -487,33 +487,16 @@ impl ClobClient {
             .map(|s| hex::encode_prefixed(s.address().as_slice()))
     }
 
-    /// Create WebSocket authentication for authenticated channels
-    ///
-    /// Returns `WssAuth` for `subscribe_user_channel`. Market data is public.
+    /// Return USER WebSocket authentication or an error if L2 credentials are not set.
+    /// Public market data does not require authentication.
     pub fn create_wss_auth(&self) -> Result<WssAuth> {
-        use alloy_primitives::hex::encode_prefixed;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let signer = self.signer().ok_or_else(|| {
-            PolyfillError::auth("No signer configured. Use with_l1_headers or with_l2_headers.")
-        })?;
-
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_secs();
-
-        let nonce = self.credential_nonce;
-
-        // Sign using the same EIP-712 auth message as REST API
-        let signature = crate::auth::sign_clob_auth_message(signer, timestamp.to_string(), nonce)?;
-        let address = encode_prefixed(signer.address().as_slice());
-
+        let creds = self
+            .get_api_creds()
+            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
         Ok(WssAuth {
-            address,
-            signature,
-            timestamp,
-            nonce: nonce.to_string(),
+            api_key: creds.api_key.clone(),
+            secret: creds.secret.clone(),
+            passphrase: creds.passphrase.clone(),
         })
     }
 
@@ -3247,6 +3230,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn user_subscription_requires_l2_and_redacts_credentials() {
+        let mut client = create_test_client_with_auth("https://example.invalid");
+        assert!(client.create_wss_auth().is_err());
+        client.set_api_creds(ApiCredentials {
+            api_key: "fixture-key".into(),
+            secret: "dGVzdA==".into(),
+            passphrase: "fixture-passphrase".into(),
+        });
+        let subscription = crate::types::WssSubscription {
+            auth: client.create_wss_auth().unwrap(),
+            markets: Some(vec!["condition".into()]),
+            asset_ids: None,
+            channel_type: "USER".into(),
+        };
+        let payload = serde_json::to_value(&subscription).unwrap();
+        assert_eq!(payload["type"], "USER");
+        assert_eq!(
+            payload["auth"],
+            json!({"apiKey":"fixture-key","secret":"dGVzdA==","passphrase":"fixture-passphrase"})
+        );
+        let debug = format!("{subscription:?}");
+        for credential in ["fixture-key", "dGVzdA==", "fixture-passphrase"] {
+            assert!(!debug.contains(credential));
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn credentials_reuse_nonce_until_explicit_rotation() {
         let mut server = Server::new_async().await;
@@ -3273,7 +3283,6 @@ mod tests {
             for _ in 0..2 {
                 let credentials = client.create_or_derive_api_key().await.unwrap();
                 client.set_api_creds(credentials);
-                assert_eq!(client.create_wss_auth().unwrap().nonce, nonce);
             }
             create.assert_async().await;
             derive.assert_async().await;

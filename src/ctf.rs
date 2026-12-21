@@ -12,7 +12,9 @@ use alloy_sol_types::{sol, SolCall};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
+use crate::client::Object;
 use crate::errors::{AuthErrorKind, PolyfillError, Result};
+use crate::http_config::signed_client_builder;
 use crate::orders::{COLLATERAL_PUSD, CONDITIONAL_TOKENS};
 
 sol! {
@@ -125,6 +127,23 @@ fn indeterminate(nonce: U256) -> PolyfillError {
     }
 }
 
+#[derive(Deserialize)]
+struct NonceResponse {
+    jsonrpc: String,
+    id: u64,
+    result: String,
+    #[serde(default, deserialize_with = "rpc_error_present")]
+    error: bool,
+}
+
+// Even an explicit `error: null` invalidates a successful result.
+fn rpc_error_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(true)
+}
+
 /// Relayer transaction request body.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,7 +184,8 @@ pub struct RelayerSubmitResponse {
 ///
 /// Nonce reservations are shared by all clients for a Safe in this process only.
 /// Coordinate other processes separately and reconcile outstanding writes after a restart.
-/// For an acknowledged transaction that later fails, see [`Self::reconcile_failed_submission`].
+/// A `STATE_FAILED` receipt returns [`PolyfillError::Api`] with the transaction ID and nonce.
+/// For this or a later failure, see [`Self::reconcile_failed_submission`] before resubmitting.
 pub struct CtfClient {
     http: Client,
     submit_url: Cow<'static, str>,
@@ -194,10 +214,7 @@ impl CtfClient {
         let signer_address = signer.address().to_checksum(None);
         let proxy_wallet = Address::from_str(&proxy_wallet)
             .map_err(|_| PolyfillError::config("invalid Safe address"))?;
-        // A redirect or transport retry could dispatch a signed write twice.
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+        let http = signed_client_builder()
             .build()
             .map_err(|_| PolyfillError::config("could not initialize CTF HTTP client"))?;
         Ok(Self {
@@ -373,22 +390,32 @@ impl CtfClient {
                 kind,
             });
         }
-        let receipt = response
-            .json::<RelayerSubmitResponse>()
+        let Object(receipt) = response
+            .json::<Object<RelayerSubmitResponse>>()
             .await
             .map_err(|_| indeterminate(nonce))?;
-        if receipt.transaction_id.trim().is_empty()
-            || !matches!(
-                receipt.state.as_str(),
-                "STATE_NEW" | "STATE_EXECUTED" | "STATE_MINED" | "STATE_CONFIRMED"
-            )
-        {
+        if receipt.transaction_id.trim().is_empty() {
             return Err(indeterminate(nonce));
         }
 
-        let accepted = Submission::Accepted(nonce, receipt.transaction_id.clone());
-        self.finish_submission(attempt, Some(accepted));
-        Ok(receipt)
+        match receipt.state.as_str() {
+            "STATE_NEW" | "STATE_EXECUTED" | "STATE_MINED" | "STATE_CONFIRMED" => {
+                let accepted = Submission::Accepted(nonce, receipt.transaction_id.clone());
+                self.finish_submission(attempt, Some(accepted));
+                Ok(receipt)
+            },
+            "STATE_FAILED" => {
+                // A named failure acknowledges the attempt but does not prove nonexecution.
+                let id = receipt.transaction_id;
+                let message = format!(
+                    "STATE_FAILED for transaction {id:?} at Safe nonce {nonce}; \
+                     reconcile before retrying"
+                );
+                self.finish_submission(attempt, Some(Submission::Accepted(nonce, id)));
+                Err(PolyfillError::api(status.as_u16(), message))
+            },
+            _ => Err(indeterminate(nonce)),
+        }
     }
 
     /// Get the CTF contract address.
@@ -518,22 +545,22 @@ impl CtfClient {
             ));
         }
 
-        let rpc_result: serde_json::Value = response
-            .json()
+        let bytes = response
+            .bytes()
             .await
             .map_err(|_| PolyfillError::parse("invalid nonce RPC response", None))?;
-
-        let nonce = rpc_result
-            .get("result")
-            .filter(|_| {
-                rpc_result.get("error").is_none()
-                    && rpc_result["id"] == 1
-                    && rpc_result["jsonrpc"] == "2.0"
-            })
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| value.starts_with("0x"))
-            .and_then(|value| FixedBytes::<32>::from_str(value).ok())
-            .ok_or_else(|| PolyfillError::parse("invalid Safe nonce result", None))?;
+        let invalid_result = || PolyfillError::parse("invalid Safe nonce result", None);
+        let Object(rpc) = serde_json::from_slice::<Object<NonceResponse>>(&bytes).map_err(|e| {
+            if e.is_data() {
+                invalid_result()
+            } else {
+                PolyfillError::parse("invalid nonce RPC response", None)
+            }
+        })?;
+        if rpc.error || rpc.id != 1 || rpc.jsonrpc != "2.0" || !rpc.result.starts_with("0x") {
+            return Err(invalid_result());
+        }
+        let nonce = FixedBytes::<32>::from_str(&rpc.result).map_err(|_| invalid_result())?;
         Ok(U256::from_be_bytes(nonce.0))
     }
 
@@ -829,6 +856,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_relayer_response_keeps_nonce_reserved() {
+        use tokio::time::{advance, pause, timeout, Duration};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 3, 1).await;
+        let mut a = client(&server.url(), &safe(0xcb));
+        a.submit_url = format!("http://{}/submit", listener.local_addr().unwrap()).into();
+
+        let submission = submit(&a, "3");
+        tokio::pin!(submission);
+        let _socket = tokio::select! {
+            result = &mut submission => panic!("submission ended before dispatch: {result:?}"),
+            socket = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read_exact(&mut [0; 1]).await.unwrap();
+                socket
+            } => socket,
+        };
+        // Keep the socket open and advance only after the write reached the server.
+        pause();
+        advance(Duration::from_secs(31)).await;
+        let result = timeout(Duration::from_secs(1), submission)
+            .await
+            .expect("relayer must enforce its own deadline");
+        assert_uncertain(result.unwrap_err(), "3");
+        assert_uncertain(submit(&a, "3").await.unwrap_err(), "3");
+        rpc.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn disconnect_after_dispatch_is_not_retryable() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -959,17 +1017,26 @@ mod tests {
         let wallet = safe(0xc2);
         let a = client(&server.url(), &wallet);
         assert_uncertain(submit(&a, "7").await.unwrap_err(), "7");
-        for malformed in ["ff".to_string(), "f".repeat(65), "g".repeat(64)] {
+        let advanced = format!(r#""result":"0x{:064x}""#, 8);
+        for fields in [
+            r#""result":"0xff""#.to_string(),
+            format!(r#""result":"0x{}""#, "f".repeat(65)),
+            format!(r#""result":"0x{}""#, "g".repeat(64)),
+            format!(r#""result":"0x{:064x}",{advanced}"#, 7),
+            format!(r#""id":1,{advanced}"#),
+            format!(r#""jsonrpc":"2.0",{advanced}"#),
+            format!(r#""error":null,{advanced}"#),
+            format!(r#""error":null,"error":null,{advanced}"#),
+        ] {
             let mut invalid = Server::new_async().await;
             let response = invalid
                 .mock("POST", "/rpc")
-                .with_body(format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"result":"0x{malformed}"}}"#
-                ))
+                .with_body(format!(r#"{{"jsonrpc":"2.0","id":1,{fields}}}"#))
                 .create_async()
                 .await;
             let b = client(&invalid.url(), &wallet);
             assert!(b.reconcile_submission("7").await.is_err());
+            assert_eq!(safe_nonces()[&a.proxy_wallet].highest, U256::from(7));
             assert_uncertain(submit(&a, "7").await.unwrap_err(), "7");
             response.assert_async().await;
         }
@@ -1058,21 +1125,32 @@ mod tests {
     async fn terminal_failure_release_is_bound_to_the_exact_accepted_attempt() {
         let mut server = Server::new_async().await;
         let rpc = mock_nonce(&mut server, 5, 4).await;
+        let failed = server
+            .mock("POST", "/submit")
+            .with_body(r#"{"transactionID":"tx","state":"STATE_FAILED"}"#)
+            .expect(1)
+            .create_async()
+            .await;
         let post = server
             .mock("POST", "/submit")
             .with_body(ACCEPTED)
-            .expect(2)
+            .expect(1)
             .create_async()
             .await;
         let a = client(&server.url(), &safe(0xc7));
         let b = client(&server.url(), &safe(0xc7));
-        let receipt = submit(&a, "5").await.unwrap();
+        let error = submit(&a, "5").await.unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(error
+            .to_string()
+            .contains(r#"transaction "tx" at Safe nonce 5"#));
+        failed.assert_async().await;
         assert!(b.reconcile_failed_submission("5", "other").await.is_err());
         assert!(b.reconcile_failed_submission("6", "tx").await.is_err());
         assert!(submit(&b, "5").await.is_err());
 
         // Suspend one reconciliation at its RPC while a second releases and replaces it.
-        let late = a.reconcile_failed_submission("5", &receipt.transaction_id);
+        let late = a.reconcile_failed_submission("5", "tx");
         tokio::pin!(late);
         assert!(futures::poll!(&mut late).is_pending());
         b.reconcile_failed_submission("5", "tx").await.unwrap();
@@ -1149,15 +1227,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_status_with_named_receipt_acknowledges_submission() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 5, 1).await;
+        let post = server
+            .mock("POST", "/submit")
+            .with_status(202)
+            .with_body(ACCEPTED)
+            .expect(1)
+            .create_async()
+            .await;
+        let a = client(&server.url(), &safe(0xcd));
+
+        let receipt = submit(&a, "5").await.unwrap();
+        assert_eq!(receipt.transaction_id, "tx");
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn ambiguous_status_and_invalid_acknowledgements_stay_reserved() {
         for (tag, status, body) in [
             (0xaf, 503, "private response"),
             (0xba, 200, "malformed"),
+            (0xcc, 200, r#"["tx",null,"STATE_NEW"]"#),
+            (0xce, 202, r#"["tx",null,"STATE_NEW"]"#),
             (0xbb, 200, r#"{"transactionID":" ","state":"STATE_NEW"}"#),
+            (0xbc, 200, r#"{"transactionID":" ","state":"STATE_FAILED"}"#),
             (
-                0xbc,
+                0xcf,
                 200,
-                r#"{"transactionID":"tx","state":"STATE_FAILED"}"#,
+                r#"{"transactionID":"tx","state":"STATE_UNKNOWN"}"#,
             ),
         ] {
             let mut server = Server::new_async().await;
