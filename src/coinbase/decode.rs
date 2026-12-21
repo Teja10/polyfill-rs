@@ -5,10 +5,54 @@
 
 use crate::coinbase::types::*;
 use crate::errors::{PolyfillError, Result};
-use crate::types::{decimal_to_price, decimal_to_qty, Price, Qty, Side};
+use crate::types::{decimal_to_price, decimal_to_qty, Price, Qty, Side, MAX_QTY, SCALE_FACTOR};
 use rust_decimal::Decimal;
 use serde_json::Value;
-use std::str::FromStr;
+
+fn parse_decimal(value: &str) -> Result<Decimal> {
+    Decimal::from_str_exact(value)
+        .map_err(|e| PolyfillError::parse(format!("Invalid Coinbase level: {e}"), None))
+}
+
+/// Parse without rounding: a sub-tick BTC size is not a deletion.
+pub(super) fn exact_level(price: &str, size: &str) -> Result<(Decimal, Decimal)> {
+    Ok((positive_price(price)?, nonnegative_size(size)?))
+}
+
+fn positive_price(value: &str) -> Result<Decimal> {
+    let price = parse_decimal(value)?;
+    if price <= Decimal::ZERO {
+        return Err(PolyfillError::parse("Nonpositive Coinbase price", None));
+    }
+    Ok(price)
+}
+
+fn nonnegative_size(value: &str) -> Result<Decimal> {
+    let size = parse_decimal(value)?;
+    if size < Decimal::ZERO || size > Decimal::from(MAX_QTY / SCALE_FACTOR + 1) {
+        return Err(PolyfillError::parse("Invalid Coinbase size", None));
+    }
+    Ok(size)
+}
+
+// Bound before scaling: Decimal multiplication can overflow even before
+// the legacy converter checks its integer range.
+fn price_ticks(price: Decimal) -> Option<Price> {
+    if price > Decimal::from(u32::MAX) {
+        return None;
+    }
+    decimal_to_price(price).ok()
+}
+
+fn quantity_units(size: Decimal) -> Result<Qty> {
+    decimal_to_qty(size).map_err(|e| PolyfillError::parse(e, None))
+}
+
+/// Only out-of-range prices are omitted from the legacy four-place view.
+pub(super) fn project_level(price: Decimal, size: Decimal) -> Result<Option<(Price, Qty)>> {
+    let units = quantity_units(size)?;
+    Ok(price_ticks(price).map(|ticks| (ticks, units)))
+}
 
 /// Parse a price string to fixed-point ticks
 ///
@@ -18,10 +62,8 @@ use std::str::FromStr;
 /// Note: BTC prices can be large (~$100k) but still fit in u32 ticks
 /// Max representable: $429,496.7295 (sufficient for BTC)
 pub fn parse_price(s: &str) -> Result<Price> {
-    let decimal = Decimal::from_str(s)
-        .map_err(|e| PolyfillError::parse(format!("Invalid price '{}': {}", s, e), None))?;
-    decimal_to_price(decimal)
-        .map_err(|e| PolyfillError::parse(format!("Price conversion failed: {}", e), None))
+    price_ticks(positive_price(s)?)
+        .ok_or_else(|| PolyfillError::parse("Coinbase price exceeds tick range", None))
 }
 
 /// Parse a size string to fixed-point quantity
@@ -29,10 +71,7 @@ pub fn parse_price(s: &str) -> Result<Price> {
 /// Coinbase sends sizes as strings like "0.00123456"
 /// We convert to our internal representation (4 decimal places)
 pub fn parse_size(s: &str) -> Result<Qty> {
-    let decimal = Decimal::from_str(s)
-        .map_err(|e| PolyfillError::parse(format!("Invalid size '{}': {}", s, e), None))?;
-    decimal_to_qty(decimal)
-        .map_err(|e| PolyfillError::parse(format!("Size conversion failed: {}", e), None))
+    quantity_units(nonnegative_size(s)?)
 }
 
 /// Parse side string ("buy" or "sell") to Side enum
@@ -119,24 +158,21 @@ pub fn parse_message_value(value: Value) -> Result<Message> {
 /// Note: Extreme prices (>$429k) that exceed u32 limits are silently skipped.
 /// These are deep book levels irrelevant for trading (e.g., BTC asks at $500k when price is $94k).
 pub fn snapshot_to_fast(snapshot: &Snapshot) -> Result<FastSnapshot> {
-    let mut bids = Vec::with_capacity(snapshot.bids.len());
-    for (price_str, size_str) in &snapshot.bids {
-        if let (Ok(price), Ok(size)) = (parse_price(price_str), parse_size(size_str)) {
-            bids.push((price, size));
+    fn project_side(levels: &[(String, String)]) -> Result<Vec<(Price, Qty)>> {
+        let mut projected = Vec::with_capacity(levels.len());
+        for (price, size) in levels {
+            let (price, size) = exact_level(price, size)?;
+            if let Some(level) = project_level(price, size)? {
+                projected.push(level);
+            }
         }
-    }
-
-    let mut asks = Vec::with_capacity(snapshot.asks.len());
-    for (price_str, size_str) in &snapshot.asks {
-        if let (Ok(price), Ok(size)) = (parse_price(price_str), parse_size(size_str)) {
-            asks.push((price, size));
-        }
+        Ok(projected)
     }
 
     Ok(FastSnapshot {
+        bids: project_side(&snapshot.bids)?,
+        asks: project_side(&snapshot.asks)?,
         product_id: snapshot.product_id.clone(),
-        bids,
-        asks,
     })
 }
 
@@ -147,11 +183,9 @@ pub fn snapshot_to_fast(snapshot: &Snapshot) -> Result<FastSnapshot> {
 pub fn l2update_to_fast(update: &L2Update) -> Result<FastL2Update> {
     let mut changes = Vec::with_capacity(update.changes.len());
     for (side_str, price_str, size_str) in &update.changes {
-        if let (Ok(side), Ok(price), Ok(size)) = (
-            parse_side(side_str),
-            parse_price(price_str),
-            parse_size(size_str),
-        ) {
+        let side = parse_side(side_str)?;
+        let (price, size) = exact_level(price_str, size_str)?;
+        if let Some((price, size)) = project_level(price, size)? {
             changes.push(FastDelta { side, price, size });
         }
     }
@@ -190,6 +224,28 @@ mod tests {
         // Small amount
         let size = parse_size("0.00010000").unwrap();
         assert_eq!(size, 1);
+    }
+
+    #[test]
+    fn projection_skips_deep_asks_but_rejects_malformed_levels() {
+        let mut snapshot = Snapshot {
+            product_id: "BTC-USD".into(),
+            bids: vec![],
+            asks: vec![("500000".into(), "1".into()), ("94000".into(), "2".into())],
+        };
+        assert_eq!(
+            snapshot_to_fast(&snapshot).unwrap().asks,
+            [(940000000, 20000)]
+        );
+        snapshot.asks[0].1 = "bad".into();
+        assert!(snapshot_to_fast(&snapshot).is_err());
+
+        let update = L2Update {
+            product_id: snapshot.product_id,
+            time: "2026-01-01T00:00:00Z".into(),
+            changes: vec![("bad".into(), "500000".into(), "0".into())],
+        };
+        assert!(l2update_to_fast(&update).is_err());
     }
 
     #[test]

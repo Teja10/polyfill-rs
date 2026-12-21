@@ -40,10 +40,15 @@ pub async fn prewarm_order_endpoint(client: &Client, base_url: &str) -> Result<(
     Ok(())
 }
 
-/// Create an optimized HTTP client for low-latency trading
-/// Benchmarked configuration: 309.3ms vs 349ms baseline (11.4% faster)
+/// Return a low-latency trading client that exposes redirects to the caller
+/// instead of forwarding signed requests and credentials to another URL.
+///
+/// # Errors
+///
+/// Returns a reqwest error if the HTTP client cannot be initialized.
 pub fn create_optimized_client() -> Result<Client, reqwest::Error> {
     ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
         // Connection pooling optimizations - aggressive reuse
         .pool_max_idle_per_host(10) // Keep connections alive
         .pool_idle_timeout(Duration::from_secs(90)) // Longer reuse window
@@ -63,10 +68,14 @@ pub fn create_optimized_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
-/// Create a client optimized for co-located environments
-/// (even more aggressive settings for when you're close to the exchange)
+/// Return a co-located trading client that exposes redirects instead of following them.
+///
+/// # Errors
+///
+/// Returns a reqwest error if the HTTP client cannot be initialized.
 pub fn create_colocated_client() -> Result<Client, reqwest::Error> {
     ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
         // More aggressive connection pooling
         .pool_max_idle_per_host(20) // More connections
         .pool_idle_timeout(Duration::from_secs(60)) // Longer reuse
@@ -88,10 +97,14 @@ pub fn create_colocated_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
-/// Create a client optimized for high-latency environments
-/// (more conservative settings for internet connections)
+/// Return a high-latency internet client that exposes redirects instead of following them.
+///
+/// # Errors
+///
+/// Returns a reqwest error if the HTTP client cannot be initialized.
 pub fn create_internet_client() -> Result<Client, reqwest::Error> {
     ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
         // Conservative connection pooling
         .pool_max_idle_per_host(5)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -112,6 +125,39 @@ pub fn create_internet_client() -> Result<Client, reqwest::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trading_clients_do_not_replay_orders_across_authorities() -> anyhow::Result<()> {
+        let mut origin = mockito::Server::new_async().await;
+        let mut destination = mockito::Server::new_async().await;
+        let redirected = destination
+            .mock("POST", "/order")
+            .expect(0)
+            .create_async()
+            .await;
+        let location = format!("{}/order", destination.url());
+        let redirect = origin
+            .mock("POST", "/order")
+            .with_status(307)
+            .with_header("location", location.as_str())
+            .expect(3)
+            .create_async()
+            .await;
+
+        let order_url = format!("{}/order", origin.url());
+        for build in [
+            create_optimized_client,
+            create_colocated_client,
+            create_internet_client,
+        ] {
+            let response = build()?.post(&order_url).body("{}").send().await?;
+            assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        }
+
+        redirect.assert_async().await;
+        redirected.assert_async().await;
+        Ok(())
+    }
 
     #[test]
     fn test_optimized_client_creation() {

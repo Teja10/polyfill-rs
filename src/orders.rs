@@ -16,15 +16,79 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Signature types for orders
-#[derive(Copy, Clone)]
-pub enum SigType {
-    /// ECDSA EIP712 signatures signed by EOAs
-    Eoa = 0,
-    /// EIP712 signatures signed by EOAs that own Polymarket Proxy wallets
-    PolyProxy = 1,
-    /// EIP712 signatures signed by EOAs that own Polymarket Gnosis safes
-    PolyGnosisSafe = 2,
+/// Funding account. Smart wallet variants require a nonzero address distinct from the key.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Wallet {
+    /// The signing key holds funds directly.
+    Eoa,
+    /// Legacy Polymarket proxy.
+    Proxy(Address),
+    /// Gnosis Safe.
+    Safe(Address),
+    /// Deposit wallet with an owner-signed nested order.
+    Deposit(Address),
+}
+
+impl Wallet {
+    /// Decode an explicit signature type and maker, rejecting unknown types or signer conflicts.
+    pub fn from_parts(signature_type: u8, maker: Address, signer: Address) -> Result<Self> {
+        let wallet = match signature_type {
+            0 if maker == signer => Self::Eoa,
+            1 => Self::Proxy(maker),
+            2 => Self::Safe(maker),
+            3 => Self::Deposit(maker),
+            _ => return Err(PolyfillError::config("Invalid wallet type or EOA maker")),
+        };
+        wallet.validate(signer)?;
+        Ok(wallet)
+    }
+
+    fn validate(self, signer: Address) -> Result<()> {
+        let maker = self.maker(signer);
+        if signer.is_zero() || maker.is_zero() || (self != Self::Eoa && maker == signer) {
+            return Err(PolyfillError::config(
+                "Invalid wallet and account signer pairing",
+            ));
+        }
+        Ok(())
+    }
+
+    fn maker(self, signer: Address) -> Address {
+        match self {
+            Self::Eoa => signer,
+            Self::Proxy(address) | Self::Safe(address) | Self::Deposit(address) => address,
+        }
+    }
+
+    pub(crate) fn order_signer(self, owner: Address) -> Address {
+        match self {
+            Self::Deposit(address) => address,
+            Self::Eoa | Self::Proxy(_) | Self::Safe(_) => owner,
+        }
+    }
+
+    /// Return the CLOB signature code for this funding account.
+    pub fn signature_type(self) -> u8 {
+        match self {
+            Self::Eoa => 0,
+            Self::Proxy(_) => 1,
+            Self::Safe(_) => 2,
+            Self::Deposit(_) => 3,
+        }
+    }
+}
+
+/// Trading approvals granted by `owner` on `ledger` to each applicable spender/operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TradingApproval {
+    /// Account holding the collateral or outcome tokens.
+    pub owner: Address,
+    /// ERC-20 for buys, ERC-1155 for sells.
+    pub ledger: &'static str,
+    /// Exchange spender or operator.
+    pub exchange: &'static str,
+    /// Additional spender or operator required on the negative-risk CTF route.
+    pub adapter: Option<&'static str>,
 }
 
 /// Validated six-decimal units. Only market buys target cash instead of shares.
@@ -51,8 +115,7 @@ pub const COLLATERAL_ONRAMP: &str = "0x93070a847efEf7F70739046A929D47a521F5B8ee"
 /// Order builder for creating and signing orders
 pub struct OrderBuilder {
     signer: PrivateKeySigner,
-    sig_type: SigType,
-    funder: Address,
+    wallet: Wallet,
 }
 
 /// Prices are always representable in ten-thousandths. The second result is
@@ -169,15 +232,7 @@ pub(crate) fn order_eip712_domain(
             "Unsupported order chain: {chain_id}"
         )));
     }
-    let (exchange, version) = match (options.protocol, options.neg_risk) {
-        (OrderProtocol::Ctf, Some(neg_risk)) => (ctf_exchange(neg_risk), "2"),
-        (OrderProtocol::Ctf, None) => {
-            return Err(PolyfillError::validation(
-                "Cannot create CTF order without neg_risk",
-            ));
-        },
-        (OrderProtocol::V2, _) => ("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "3"),
-    };
+    let (exchange, version) = exchange_route(options)?;
     let address = Address::from_str(exchange)
         .map_err(|e| PolyfillError::config(format!("Invalid exchange address: {e}")))?;
     Ok(alloy_sol_types::eip712_domain!(
@@ -186,6 +241,18 @@ pub(crate) fn order_eip712_domain(
         chain_id: chain_id,
         verifying_contract: address,
     ))
+}
+
+fn exchange_route(options: &OrderOptions) -> Result<(&'static str, &'static str)> {
+    Ok(match (options.protocol, options.neg_risk) {
+        (OrderProtocol::Ctf, Some(neg_risk)) => (ctf_exchange(neg_risk), "2"),
+        (OrderProtocol::Ctf, None) => {
+            return Err(PolyfillError::validation(
+                "Cannot create CTF order without neg_risk",
+            ));
+        },
+        (OrderProtocol::V2, _) => ("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "3"),
+    })
 }
 
 /// Return the CTF contracts for `chain_id` and `neg_risk`, or None outside Polygon.
@@ -219,43 +286,67 @@ fn generate_seed() -> u64 {
 }
 
 impl OrderBuilder {
-    /// Create a new order builder
-    pub fn new(
-        signer: PrivateKeySigner,
-        sig_type: Option<SigType>,
-        funder: Option<Address>,
-    ) -> Self {
-        let sig_type = sig_type.unwrap_or(SigType::Eoa);
-        let funder = funder.unwrap_or(signer.address());
-
-        OrderBuilder {
-            signer,
-            sig_type,
-            funder,
-        }
+    /// Bind a key to its funding account, rejecting invalid smart wallet addresses.
+    pub fn new(signer: PrivateKeySigner, wallet: Wallet) -> Result<Self> {
+        wallet.validate(signer.address())?;
+        Ok(Self { signer, wallet })
     }
 
-    /// Get signature type as u8
-    pub fn get_sig_type(&self) -> u8 {
-        self.sig_type as u8
+    pub(crate) fn signer(&self) -> &PrivateKeySigner {
+        &self.signer
     }
 
-    /// Return the marginal ask for a USD spend, walking best-first asks.
-    /// Reject invalid levels, arithmetic overflow and insufficient liquidity.
+    /// Return the validated funding account.
+    pub fn wallet(&self) -> Wallet {
+        self.wallet
+    }
+
+    /// Resolve approvals for the selected side and market, failing on missing CTF risk.
+    pub fn trading_approval(&self, side: Side, options: &OrderOptions) -> Result<TradingApproval> {
+        let (exchange, _) = exchange_route(options)?;
+        let ledger = match (side, options.protocol) {
+            (Side::BUY, _) => COLLATERAL_PUSD,
+            (Side::SELL, OrderProtocol::Ctf) => CONDITIONAL_TOKENS,
+            (Side::SELL, OrderProtocol::V2) => "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+        };
+        Ok(TradingApproval {
+            owner: self.wallet.maker(self.signer.address()),
+            ledger,
+            exchange,
+            adapter: (exchange == NEG_RISK_EXCHANGE_V2).then_some(NEG_RISK_ADAPTER),
+        })
+    }
+
+    /// Walk `positions` best-first and return the marginal ask for `amount_to_match` USD.
+    /// Spend must fit in a positive `u64` count of millionths of a dollar.
+    /// Ask prices support four decimal places and share sizes six, ignoring trailing zeros.
+    ///
+    /// # Errors
+    /// Returns a validation error for unsupported spend, invalid asks or arithmetic overflow,
+    /// or `OrderErrorKind::InsufficientLiquidity` if the book cannot cover the spend.
     pub fn calculate_market_price(
         &self,
         positions: &[crate::types::OrderSummary],
         amount_to_match: Decimal,
     ) -> Result<Decimal> {
-        let mut sum = Decimal::ZERO;
+        scaled_units(amount_to_match, 6)?;
 
+        // Any cost or sum below the spend has at most 14 integer and 10 fractional
+        // digits, so Decimal represents it exactly. Larger values already fill the order.
+        let mut sum = Decimal::ZERO;
         for level in positions {
-            if level.price <= Decimal::ZERO || level.size <= Decimal::ZERO {
+            let price = level.price.normalize();
+            let size = level.size.normalize();
+            if price <= Decimal::ZERO
+                || price >= Decimal::ONE
+                || price.scale() > 4
+                || size <= Decimal::ZERO
+                || size.scale() > 6
+            {
                 return Err(PolyfillError::validation("Invalid ask level"));
             }
-            sum = level
-                .size
-                .checked_mul(level.price)
+            sum = size
+                .checked_mul(price)
                 .and_then(|cost| sum.checked_add(cost))
                 .ok_or_else(amount_overflow)?;
             if sum >= amount_to_match {
@@ -268,7 +359,7 @@ impl OrderBuilder {
                 "Not enough liquidity to create market order with amount {}",
                 amount_to_match
             ),
-            crate::errors::OrderErrorKind::InsufficientBalance,
+            crate::errors::OrderErrorKind::InsufficientLiquidity,
         ))
     }
 
@@ -353,13 +444,13 @@ impl OrderBuilder {
 
         let order = crate::auth::Order {
             salt: U256::from(seed),
-            maker: self.funder,
-            signer: self.signer.address(),
+            maker: self.wallet.maker(self.signer.address()),
+            signer: self.wallet.order_signer(self.signer.address()),
             tokenId: u256_token_id,
             makerAmount: U256::from(amounts.maker),
             takerAmount: U256::from(amounts.taker),
             side: side as u8,
-            signatureType: self.sig_type as u8,
+            signatureType: self.wallet.signature_type(),
             timestamp: U256::from(timestamp),
             metadata: B256::ZERO,
             builder: options.builder,
@@ -407,7 +498,7 @@ mod tests {
     #[test]
     fn limit_grid_and_exact_signed_ratios() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         for tick in [
             dec!(0.1),
             dec!(0.01),
@@ -456,9 +547,136 @@ mod tests {
     }
 
     #[test]
+    fn limit_cash_preserves_six_decimal_units() {
+        let mut grid = options(dec!(0.0001));
+        grid.minimum_order_size = Some(dec!(0.01));
+        for (price, size, cash) in [
+            (dec!(0.0001), dec!(0.01), 1),
+            (dec!(0.5), dec!(3), 1_500_000),
+            (dec!(0.5), dec!(2000), 1_000_000_000),
+        ] {
+            let args = OrderArgs::new("123", price, size, Side::BUY);
+            assert_eq!(OrderAmounts::limit(&args, &grid).unwrap().maker, cash);
+        }
+    }
+
+    #[test]
+    fn market_price_distinguishes_exact_fill_from_insufficient_depth() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let asks = [
+            crate::types::OrderSummary {
+                price: dec!(0.4),
+                size: dec!(2),
+            },
+            crate::types::OrderSummary {
+                price: dec!(0.5),
+                size: dec!(1),
+            },
+        ];
+        assert_eq!(
+            builder.calculate_market_price(&asks, dec!(1.30)).unwrap(),
+            dec!(0.5)
+        );
+        for book in [&asks[..0], &asks[..]] {
+            let error = builder
+                .calculate_market_price(book, dec!(1.31))
+                .unwrap_err();
+            assert!(!error.is_critical());
+            assert!(matches!(
+                error,
+                PolyfillError::Order {
+                    kind: crate::errors::OrderErrorKind::InsufficientLiquidity,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn market_price_rejects_invalid_spend_and_asks_before_matching() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        for amount in [
+            Decimal::ZERO,
+            dec!(-1),
+            dec!(0.0000001),
+            dec!(18446744073709.551616),
+        ] {
+            assert!(matches!(
+                builder.calculate_market_price(&[], amount),
+                Err(PolyfillError::Validation { .. })
+            ));
+        }
+        for price in [dec!(-0.01), Decimal::ZERO, Decimal::ONE, dec!(1.01)] {
+            let ask = crate::types::OrderSummary {
+                price,
+                size: dec!(2),
+            };
+            assert!(matches!(
+                builder.calculate_market_price(&[ask], dec!(1)),
+                Err(PolyfillError::Validation { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn market_price_rejects_oversized_spend_even_when_ask_cost_rounds_up() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        for (price, size, spend) in [
+            (
+                dec!(0.9),
+                dec!(40000000000000000000000000001),
+                dec!(36000000000000000000000000001),
+            ),
+            (dec!(0.5), Decimal::MAX, dec!(39614081257132168796771975168)),
+        ] {
+            let asks = [crate::types::OrderSummary { price, size }];
+            assert!(matches!(
+                builder.calculate_market_price(&asks, spend),
+                Err(PolyfillError::Validation { .. })
+            ));
+            let max_spend = Decimal::from_i128_with_scale(i128::from(u64::MAX), 6);
+            assert_eq!(
+                builder.calculate_market_price(&asks, max_spend).unwrap(),
+                price
+            );
+        }
+    }
+
+    #[test]
+    fn market_price_does_not_round_up_ask_depth() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let ask = |price, size| crate::types::OrderSummary { price, size };
+        for invalid in [
+            ask(dec!(0.25), dec!(3.9999999999999999999999999999)),
+            ask(dec!(0.25), dec!(4.0000001)),
+            ask(dec!(0.25001), dec!(4)),
+        ] {
+            assert!(matches!(
+                builder.calculate_market_price(&[invalid], dec!(1)),
+                Err(PolyfillError::Validation { .. })
+            ));
+        }
+
+        // The first two asks total $0.9999999998, so a $1 buy needs the third.
+        let asks = [
+            ask(dec!(0.49990), dec!(1.0000010)),
+            ask(dec!(0.5001), dec!(0.999999)),
+            ask(dec!(0.5002), dec!(0.000001)),
+        ];
+        assert_eq!(
+            builder.calculate_market_price(&asks, dec!(1)).unwrap(),
+            dec!(0.5002)
+        );
+    }
+
+    #[test]
     fn market_buy_floors_derived_shares_not_spend() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let grid = options(dec!(0.01));
         let mut args = MarketOrderArgs {
             token_id: "123".into(),
@@ -499,7 +717,7 @@ mod tests {
     #[test]
     fn market_buy_bounds_signed_price_at_full_decimal_precision() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let grid = options(dec!(0.01));
         let buy = |price, max_price| {
             let args = MarketOrderArgs {
@@ -584,7 +802,7 @@ mod tests {
     #[test]
     fn unsupported_tick_size_is_rejected_before_signing() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let mut options = OrderOptions::new(OrderProtocol::V2);
         options.tick_size = Some(Decimal::new(3, 3));
         options.minimum_order_size = Some(Decimal::ONE);
@@ -611,7 +829,7 @@ mod tests {
             "0x1234567890123456789012345678901234567890123456789012345678901234"
                 .parse()
                 .unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let order_args = OrderArgs::new(
             "123456",
             Decimal::from_str("0.50").unwrap(),
@@ -656,11 +874,159 @@ mod tests {
     }
 
     #[test]
+    fn wallet_identity_and_approvals_follow_the_order_route() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let owner = signer.address();
+        let smart = Address::from([17; 20]);
+        for (wallet, code, maker, order_signer) in [
+            (Wallet::Eoa, 0, owner, owner),
+            (Wallet::Proxy(smart), 1, smart, owner),
+            (Wallet::Safe(smart), 2, smart, owner),
+            (Wallet::Deposit(smart), 3, smart, smart),
+        ] {
+            let builder = OrderBuilder::new(signer.clone(), wallet).unwrap();
+            for (protocol, risk, exchange, ledger, adapter) in [
+                (
+                    OrderProtocol::Ctf,
+                    false,
+                    EXCHANGE_V2,
+                    CONDITIONAL_TOKENS,
+                    None,
+                ),
+                (
+                    OrderProtocol::Ctf,
+                    true,
+                    NEG_RISK_EXCHANGE_V2,
+                    CONDITIONAL_TOKENS,
+                    Some(NEG_RISK_ADAPTER),
+                ),
+                (
+                    OrderProtocol::V2,
+                    true,
+                    "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa",
+                    "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+                    None,
+                ),
+            ] {
+                let mut options = OrderOptions::new(protocol);
+                options.neg_risk = Some(risk);
+                for (side, ledger) in [(Side::BUY, COLLATERAL_PUSD), (Side::SELL, ledger)] {
+                    assert_eq!(
+                        builder.trading_approval(side, &options).unwrap(),
+                        TradingApproval {
+                            owner: maker,
+                            ledger,
+                            exchange,
+                            adapter
+                        }
+                    );
+                }
+                let signed = builder
+                    .build_signed_order(
+                        "123",
+                        Side::BUY,
+                        137,
+                        &options,
+                        OrderAmounts {
+                            maker: 100,
+                            taker: 200,
+                            market_buy: false,
+                        },
+                        0,
+                        7,
+                        1_777_000_000_123,
+                    )
+                    .unwrap();
+                assert_eq!(signed.order.maker, maker.to_checksum(None));
+                assert_eq!(signed.order.signer, order_signer.to_checksum(None));
+                assert_eq!(signed.order.signature_type, code);
+                let signature = alloy_primitives::hex::decode(&signed.order.signature).unwrap();
+                let id = signed.expected_order_id.parse::<B256>().unwrap();
+                if code == 3 {
+                    assert_deposit_envelope(&signature, id, &options, &signer, smart);
+                } else {
+                    use alloy_signer::SignerSync;
+                    assert_eq!(
+                        signature.as_slice(),
+                        signer.sign_hash_sync(&id).unwrap().as_bytes()
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_deposit_envelope(
+        signature: &[u8],
+        id: B256,
+        options: &OrderOptions,
+        signer: &PrivateKeySigner,
+        maker: Address,
+    ) {
+        use alloy_primitives::keccak256;
+        use alloy_signer::SignerSync;
+        use alloy_sol_types::SolStruct;
+
+        let schema = crate::auth::Order::eip712_encode_type();
+        let domain = order_eip712_domain(137, options).unwrap().separator();
+        assert_eq!(&signature[65..97], domain.as_slice());
+        let contents = &signature[97..129];
+        assert_eq!(
+            id,
+            keccak256([b"\x19\x01".as_slice(), domain.as_slice(), contents].concat())
+        );
+        assert_eq!(&signature[129..signature.len() - 2], schema.as_bytes());
+        assert_eq!(
+            &signature[signature.len() - 2..],
+            &(schema.len() as u16).to_be_bytes()
+        );
+
+        // Independently ABI-encode the documented TypedDataSign fields as 32-byte words.
+        let nested = keccak256(
+            [
+                keccak256(format!(
+                    "TypedDataSign(Order contents,string name,string version,uint256 chainId,\
+                 address verifyingContract,bytes32 salt){schema}"
+                )),
+                B256::from_slice(contents),
+                keccak256("DepositWallet"),
+                keccak256("1"),
+                B256::from(U256::from(137).to_be_bytes::<32>()),
+                maker.into_word(),
+                B256::ZERO,
+            ]
+            .iter()
+            .flat_map(|word| word.as_slice())
+            .copied()
+            .collect::<Vec<_>>(),
+        );
+        let digest =
+            keccak256([b"\x19\x01".as_slice(), domain.as_slice(), nested.as_slice()].concat());
+        assert_eq!(
+            &signature[..65],
+            signer.sign_hash_sync(&digest).unwrap().as_bytes()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_wallet_pairs_before_signing() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let owner = signer.address();
+        let smart = Address::from([17; 20]);
+        assert!(Wallet::from_parts(4, smart, owner).is_err());
+        assert!(Wallet::from_parts(0, smart, owner).is_err());
+        for code in 1..=3 {
+            assert!(Wallet::from_parts(code, owner, owner).is_err());
+            assert!(Wallet::from_parts(code, Address::ZERO, owner).is_err());
+        }
+        assert!(OrderBuilder::new(signer, Wallet::Deposit(owner)).is_err());
+    }
+
+    #[test]
     fn signing_domains_match_independent_vectors_before_post() {
         // eth-account 0.13.7: Account.sign_message(encode_typed_data(domain, types, message)).
         // Reuse the same synthetic decimal ID so only the signing domain changes.
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let id = "987654321012345678909876543210123456789098765432101234567890";
         let vectors = [
             (

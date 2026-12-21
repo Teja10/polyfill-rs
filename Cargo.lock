@@ -2649,6 +2649,8 @@ dependencies = [
  "futures",
  "futures-util",
  "hmac",
+ "httpdate",
+ "log",
  "mockito",
  "proptest",
  "rand 0.8.5",

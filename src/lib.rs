@@ -19,15 +19,14 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Create client (compatible with polymarket-rs-client)
 //!     let mut client = ClobClient::with_l1_headers(
 //!         "https://clob.polymarket.com",
-//!         "your_private_key",
+//!         &std::env::var("PRIVATE_KEY")?,
 //!         137,
-//!     );
+//!         polyfill_rs::Wallet::Eoa,
+//!     )?;
 //!
-//!     // Get API credentials
-//!     let api_creds = client.create_or_derive_api_key(None).await.unwrap();
+//!     let api_creds = client.create_or_derive_api_key().await?;
 //!     client.set_api_creds(api_creds);
 //!
 //!     // Create and post order
@@ -85,20 +84,22 @@ pub fn init() {
 }
 
 // Re-export main types
+pub use crate::orders::{TradingApproval, Wallet};
 pub use crate::types::{
     gtd_expiration,
     ApiCredentials,
     // Additional compatibility types
     ApiKeysResponse,
-    AssetType,
     Balance,
     BalanceAllowance,
-    BalanceAllowanceParams,
+    BalanceAsset,
     BatchMidpointRequest,
     BatchMidpointResponse,
     BatchPriceRequest,
     BatchPriceResponse,
     BookParams,
+    CancelResponse,
+    CancelScope,
     ClientConfig,
     ClientResult,
     ClobFeeDetails,
@@ -106,14 +107,10 @@ pub use crate::types::{
     ClobRewardRate,
     ClobRewards,
     ClobToken,
+    CloseDisposition,
     // Exchange enum for multi-venue orderbook management
     Exchange,
     FillEvent,
-    // Live data types
-    LiveDataMessage,
-    LiveDataRequest,
-    LiveDataSubscription,
-    LiveTopic,
     Market,
     MarketOrderArgs,
     MarketSnapshot,
@@ -135,21 +132,19 @@ pub use crate::types::{
     OrderType,
     PostOrderArgs,
     PriceResponse,
-    PriceUpdate,
     Rewards,
     Side,
     SignedOrderWithHash,
     SimplifiedMarket,
     SimplifiedMarketsResponse,
+    SocketClose,
     SpreadResponse,
     StreamMessage,
-    Symbol,
     TickSizeResponse,
     Token,
     TokenPrice,
     TradeParams,
     WssAuth,
-    WssChannelType,
     WssSubscription,
 };
 
@@ -168,14 +163,15 @@ pub use crate::decode::Decoder;
 pub use crate::fill::{
     BookUpdate, FillEngine, FillResult, QueueFillEngine, QueueFillStats, QueuedOrder,
 };
+#[cfg(feature = "stream")]
 pub use crate::stream::{
-    BookChange, BookLevel, BookMessage, LiveDataStream, MarketStream, StreamManager,
-    WebSocketStream,
+    BookChange, BookLevel, BookMessage, MarketStream, StreamManager, WebSocketStream,
 };
+#[cfg(feature = "stream")]
 pub use crate::transport::{RawMessage, WsTransport};
 
 // Re-export fee estimation
-pub use crate::fees::calculate_taker_fee;
+pub use crate::fees::{calculate_fee, FeeRole};
 
 // Re-export utilities
 pub use crate::utils::{crypto, math, rate_limit, retry, time, url};
@@ -185,6 +181,7 @@ pub mod auth;
 pub mod book;
 pub mod buffer_pool;
 pub mod client;
+#[cfg(feature = "stream")]
 pub mod coinbase;
 pub mod connection_manager;
 pub mod ctf;
@@ -195,7 +192,11 @@ pub mod fees;
 pub mod fill;
 pub mod http_config;
 pub mod orders;
+#[cfg(feature = "stream")]
+pub mod polybolt;
+#[cfg(feature = "stream")]
 pub mod stream;
+#[cfg(feature = "stream")]
 pub mod transport;
 pub mod types;
 pub mod utils;

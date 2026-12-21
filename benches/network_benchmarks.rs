@@ -1,7 +1,6 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use polyfill_rs::{ClobClient, OrderArgs, Side};
-use rust_decimal::Decimal;
-use std::str::FromStr;
+use polyfill_rs::{ClobClient, OrderArgs, OrderOptions, OrderProtocol, Side, Wallet};
+use rust_decimal_macros::dec;
 use tokio::runtime::Runtime;
 
 // Benchmark: Real network request to get simplified markets
@@ -38,41 +37,35 @@ fn benchmark_real_markets(c: &mut Criterion) {
     });
 }
 
-// Benchmark: Real order creation (requires API credentials)
+// Benchmark EIP-712 signing with complete local market settings; never submit the order.
 fn benchmark_real_order_creation(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
-    // Skip if no credentials available
-    let private_key = std::env::var("POLYMARKET_PRIVATE_KEY").ok();
-    if private_key.is_none() {
+    let Ok(private_key) = std::env::var("POLYMARKET_PRIVATE_KEY") else {
         println!("Skipping order creation benchmark - no POLYMARKET_PRIVATE_KEY env var");
         return;
-    }
+    };
+    let Ok(client) = ClobClient::with_l1_headers(
+        "https://clob.polymarket.com",
+        &private_key,
+        137,
+        Wallet::Eoa,
+    ) else {
+        tracing::error!("Skipping order creation benchmark - invalid POLYMARKET_PRIVATE_KEY");
+        return;
+    };
+    let rt = Runtime::new().expect("Benchmark requires a Tokio runtime");
+    let order_args = OrderArgs::new("12345", dec!(0.75), dec!(100), Side::BUY);
+    let options = OrderOptions {
+        tick_size: Some(dec!(0.01)),
+        minimum_order_size: Some(dec!(5)),
+        ..OrderOptions::new(OrderProtocol::V2)
+    };
 
     c.bench_function("real_create_order_eip712", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let client = ClobClient::new("https://clob.polymarket.com");
-
-                // Set up credentials
-                if let Ok(_key) = std::env::var("POLYMARKET_PRIVATE_KEY") {
-                    // This would require implementing credential setup
-                    // let creds = ApiCredentials::from_private_key(&key)?;
-                    // client.set_credentials(creds);
-                }
-
-                let order_args = OrderArgs::new(
-                    "test_token_id",
-                    Decimal::from_str("0.75").unwrap(),
-                    Decimal::from_str("100.0").unwrap(),
-                    Side::BUY,
-                );
-
-                // This is the real EIP-712 signing + network request
-                let options = polyfill_rs::OrderOptions::new(polyfill_rs::OrderProtocol::Ctf);
-                let result = client.create_order(&order_args, 0, &options).await;
-                black_box(result)
-            })
+            let signed = rt
+                .block_on(client.create_order(&order_args, 0, &options))
+                .expect("Benchmark order must be signable");
+            black_box(signed)
         })
     });
 }

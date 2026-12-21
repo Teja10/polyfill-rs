@@ -22,7 +22,10 @@ use polyfill_rs::{
     stream::{StreamManager, WebSocketStream},
 
     // Types and structures
-    types::*,
+    types::{
+        FillEvent, MarketOrderArgs, MarketOrderRequest, OrderDelta, OrderRequest, StreamMessage,
+        WssAuth, WssSubscription,
+    },
 
     // Utility functions
     utils::{address, crypto, math, rate_limit, retry, time, url},
@@ -200,27 +203,12 @@ impl PolyfillDemo {
                 // Create local order book
                 let mut local_book = OrderBook::new(token_id.to_string(), 50);
 
-                // Apply order book data to local book
-                for (i, bid) in order_book.bids.iter().enumerate() {
-                    local_book.apply_delta(OrderDelta {
-                        token_id: token_id.to_string(),
-                        timestamp: chrono::Utc::now(),
-                        side: Side::BUY,
-                        price: bid.price,
-                        size: bid.size,
-                        sequence: i as u64,
-                    })?;
+                // REST snapshot levels have no per-update sequence.
+                for bid in &order_book.bids {
+                    local_book.apply_level(Side::BUY, bid.price, bid.size)?;
                 }
-
-                for (i, ask) in order_book.asks.iter().enumerate() {
-                    local_book.apply_delta(OrderDelta {
-                        token_id: token_id.to_string(),
-                        timestamp: chrono::Utc::now(),
-                        side: Side::SELL,
-                        price: ask.price,
-                        size: ask.size,
-                        sequence: (order_book.bids.len() + i) as u64,
-                    })?;
+                for ask in &order_book.asks {
+                    local_book.apply_level(Side::SELL, ask.price, ask.size)?;
                 }
 
                 // Get analytics
@@ -344,16 +332,14 @@ impl PolyfillDemo {
 
         info!("Created order args: {:?}", order_args);
 
-        // Create market order request
-        let market_order = MarketOrderRequest {
-            token_id: "12345".to_string(),
-            side: Side::BUY,
+        // A market BUY specifies USD spend and a ceiling on signed USD per share.
+        let market_order = MarketOrderArgs {
+            token_id: order_args.token_id,
             amount: dec!(100.0),
-            slippage_tolerance: Some(dec!(1.0)), // 1% slippage
-            client_id: Some("demo_market_order".to_string()),
+            max_price: dec!(0.76),
         };
 
-        info!("Created market order request: {:?}", market_order);
+        info!("Created market BUY args: {:?}", market_order);
 
         // Create limit order request
         let limit_order = OrderRequest {
@@ -543,7 +529,7 @@ impl PolyfillDemo {
             }
         };
 
-        match retry::with_retry(&retry_config, operation).await {
+        match retry::with_retry(&retry_config, retry::OperationSafety::ReadOnly, operation).await {
             Ok(result) => {
                 info!("Retry operation succeeded: {}", result);
             },
@@ -579,7 +565,7 @@ impl PolyfillDemo {
         info!("=== Demo 8: Streaming Capabilities ===");
 
         // Create a mock WebSocket stream
-        let _stream = WebSocketStream::new("wss://stream.polymarket.com");
+        let _stream = WebSocketStream::new("wss://ws-subscriptions-clob.polymarket.com/ws/user");
 
         info!("Created WebSocket stream");
 
@@ -592,11 +578,16 @@ impl PolyfillDemo {
                 nonce: crypto::generate_nonce().to_string(),
             },
             markets: Some(vec!["market1".to_string(), "market2".to_string()]),
-            asset_ids: Some(vec!["12345".to_string(), "67890".to_string()]),
+            asset_ids: None,
             channel_type: "USER".to_string(),
         };
 
-        info!("Created subscription: {:?}", subscription);
+        info!("Created {} subscription", subscription.channel_type);
+
+        // Register the book before its first delta.
+        self.book_manager
+            .get_or_create_book(Exchange::Polymarket, "12345")
+            .await;
 
         // Simulate receiving stream messages
         let messages = vec![

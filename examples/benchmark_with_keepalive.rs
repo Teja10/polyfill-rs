@@ -21,11 +21,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Delay: 100ms between requests\n");
 
     let mut times = Vec::new();
+    let http = client.http_client();
 
     for i in 1..=20 {
         let start = Instant::now();
-        let response = client
-            .http_client
+        let response = http
             .get(format!(
                 "{}/simplified-markets?next_cursor=MA==",
                 client.base_url

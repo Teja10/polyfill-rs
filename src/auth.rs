@@ -4,6 +4,7 @@
 //! for secure communication with the Polymarket CLOB API.
 
 use crate::errors::{PolyfillError, Result};
+use crate::orders::Wallet;
 use crate::types::{ApiCredentials, OrderOptions};
 use alloy_primitives::{hex::encode_prefixed, B256, U256};
 use alloy_signer::SignerSync;
@@ -11,7 +12,6 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{eip712_domain, sol, SolStruct};
 use base64::engine::Engine;
 use hmac::{Hmac, Mac};
-use serde::Serialize;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,6 +50,15 @@ sol! {
         uint256 timestamp;
         bytes32 metadata;
         bytes32 builder;
+    }
+
+    struct TypedDataSign {
+        Order contents;
+        string name;
+        string version;
+        uint256 chainId;
+        address verifyingContract;
+        bytes32 salt;
     }
 }
 
@@ -98,14 +107,43 @@ pub fn sign_order_message(
     chain_id: u64,
     options: &OrderOptions,
 ) -> Result<(String, String)> {
-    let digest = hash_order_message(order, chain_id, options)?;
-    let signature = signer
-        .sign_hash_sync(&digest)
-        .map_err(|e| PolyfillError::crypto(format!("Order signature failed: {e}")))?;
-    Ok((
-        encode_prefixed(digest),
-        encode_prefixed(signature.as_bytes()),
-    ))
+    let owner = signer.address();
+    let wallet = Wallet::from_parts(order.signatureType, order.maker, owner)?;
+    if order.signer != wallet.order_signer(owner) {
+        return Err(PolyfillError::validation(
+            "Order signer does not match wallet",
+        ));
+    }
+    let domain = crate::orders::order_eip712_domain(chain_id, options)?;
+    let digest = order.eip712_signing_hash(&domain);
+    let signature = if let Wallet::Deposit(address) = wallet {
+        let nested = TypedDataSign {
+            contents: order.clone(),
+            name: "DepositWallet".into(),
+            version: "1".into(),
+            chainId: U256::from(chain_id),
+            verifyingContract: address,
+            salt: B256::ZERO,
+        };
+        let inner = signer
+            .sign_typed_data_sync(&nested, &domain)
+            .map_err(|e| PolyfillError::crypto(format!("Deposit signature failed: {e}")))?;
+        // ERC-7739: the exchange still indexes the unwrapped order digest.
+        let schema = Order::eip712_encode_type();
+        let mut envelope = Vec::with_capacity(131 + schema.len());
+        envelope.extend_from_slice(&inner.as_bytes());
+        envelope.extend_from_slice(domain.separator().as_slice());
+        envelope.extend_from_slice(order.eip712_hash_struct().as_slice());
+        envelope.extend_from_slice(schema.as_bytes());
+        envelope.extend_from_slice(&(schema.len() as u16).to_be_bytes());
+        encode_prefixed(envelope)
+    } else {
+        let signature = signer
+            .sign_hash_sync(&digest)
+            .map_err(|e| PolyfillError::crypto(format!("Order signature failed: {e}")))?;
+        encode_prefixed(signature.as_bytes())
+    };
+    Ok((encode_prefixed(digest), signature))
 }
 
 /// Compute the EIP-712 order ID for `order` on `chain_id` using `options`.
@@ -115,63 +153,46 @@ pub fn hash_order_message(order: &Order, chain_id: u64, options: &OrderOptions) 
     Ok(order.eip712_signing_hash(&domain))
 }
 
-/// Build HMAC signature for L2 authentication
-///
-/// Performs cryptographic message authentication using SHA-256 with
-/// specialized key derivation and encoding schemes for API compliance.
-pub fn build_hmac_signature<T>(
+/// Return the URL-safe L2 signature for `timestamp`, `method`, path and exact transmitted body.
+/// The query in `request_path` is excluded. An empty or malformed Base64 `secret` is an error.
+pub fn build_hmac_signature(
     secret: &str,
     timestamp: u64,
     method: &str,
     request_path: &str,
-    body: Option<&T>,
-) -> Result<String>
-where
-    T: ?Sized + Serialize,
-{
-    // Apply inverse transformation to key material for digest initialization
-    // This ensures compatibility with the expected cryptographic envelope format
+    body: Option<&[u8]>,
+) -> Result<String> {
     let decoded_secret = base64::engine::general_purpose::URL_SAFE
         .decode(secret)
-        .map_err(|e| PolyfillError::crypto(format!("Failed to decode base64 secret: {}", e)))?;
-
-    // Initialize MAC with transformed key material to maintain protocol coherence
+        .map_err(|_| PolyfillError::crypto("Invalid API secret encoding"))?;
+    if decoded_secret.is_empty() {
+        return Err(PolyfillError::crypto("Empty API secret"));
+    }
     let mut mac = Hmac::<Sha256>::new_from_slice(&decoded_secret)
-        .map_err(|e| PolyfillError::crypto(format!("Invalid HMAC key: {}", e)))?;
-
-    // Construct canonical message representation for signature verification
-    // Message components are concatenated in strict order to preserve cryptographic binding
-    let message = format!(
-        "{}{}{}{}",
-        timestamp,
-        method.to_uppercase(),
-        request_path,
-        match body {
-            Some(b) => serde_json::to_string(b).map_err(|e| PolyfillError::parse(
-                format!("Failed to serialize body: {}", e),
-                None
-            ))?,
-            None => String::new(),
-        }
-    );
-
-    // Compute authentication tag over canonical message form
-    mac.update(message.as_bytes());
-    let result = mac.finalize();
-
-    // Apply URL-safe encoding transformation for transport layer compatibility
-    // This encoding scheme ensures proper signature validation across network boundaries
-    Ok(base64::engine::general_purpose::URL_SAFE.encode(result.into_bytes()))
+        .map_err(|_| PolyfillError::crypto("Invalid HMAC key"))?;
+    let path = request_path
+        .split_once('?')
+        .map_or(request_path, |(path, _)| path);
+    mac.update(timestamp.to_string().as_bytes());
+    if method.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        mac.update(method.to_ascii_uppercase().as_bytes());
+    } else {
+        mac.update(method.as_bytes());
+    }
+    mac.update(path.as_bytes());
+    if let Some(bytes) = body {
+        mac.update(bytes);
+    }
+    Ok(base64::engine::general_purpose::URL_SAFE.encode(mac.finalize().into_bytes()))
 }
 
 /// Create L1 headers for authentication (using private key signature)
 ///
 /// Generates initial authentication envelope using elliptic curve cryptography
 /// for establishing trusted communication channels with the distributed ledger API.
-pub fn create_l1_headers(signer: &PrivateKeySigner, nonce: Option<U256>) -> Result<Headers> {
+pub fn create_l1_headers(signer: &PrivateKeySigner, nonce: U256) -> Result<Headers> {
     // Capture temporal context for replay prevention at protocol boundary
     let timestamp = get_current_unix_time_secs().to_string();
-    let nonce = nonce.unwrap_or(U256::ZERO);
 
     // Generate EIP-712 compliant signature for cryptographic proof of authority
     let signature = sign_clob_auth_message(signer, timestamp.clone(), nonce)?;
@@ -186,20 +207,16 @@ pub fn create_l1_headers(signer: &PrivateKeySigner, nonce: Option<U256>) -> Resu
     ]))
 }
 
-/// Create L2 headers for API calls (using API key and HMAC)
-///
-/// Assembles authentication header set with computed signature digest
-/// to satisfy bilateral verification requirements at the protocol layer.
-pub fn create_l2_headers<T>(
+/// Return L2 headers identifying `signer` and authenticating `method` and `req_path`.
+/// `body` must be the exact bytes sent by the HTTP client. Invalid `api_creds.secret`
+/// encoding or an empty secret returns a cryptographic error.
+pub fn create_l2_headers(
     signer: &PrivateKeySigner,
     api_creds: &ApiCredentials,
     method: &str,
     req_path: &str,
-    body: Option<&T>,
-) -> Result<Headers>
-where
-    T: ?Sized + Serialize,
-{
+    body: Option<&[u8]>,
+) -> Result<Headers> {
     // Extract identity from signing authority for header binding
     let address = encode_prefixed(signer.address().as_slice());
     let timestamp = get_current_unix_time_secs();
@@ -230,8 +247,22 @@ mod tests {
     }
 
     #[test]
+    fn hmac_matches_openssl_over_exact_body_without_query() {
+        // OpenSSL dgst -sha256 -hmac synthetic, then padded URL-safe Base64.
+        let sign = |path: &str, bytes: &[u8]| {
+            build_hmac_signature("c3ludGhldGlj", 1_700_000_000, "POST", path, Some(bytes)).unwrap()
+        };
+        let expected = "2c95w8gTMPXaWHP_GwmNpbaL5rLLkmOjOPca7_IC16I=";
+        let body = br#"{"size": "2"}"#;
+        assert_eq!(sign("/order", body), expected);
+        assert_eq!(sign("/order?a=1", body), expected);
+        assert_eq!(sign("/order?a=2", body), expected);
+        assert_ne!(sign("/order", br#"{"size":"2"}"#), expected);
+    }
+
+    #[test]
     fn test_hmac_signature() {
-        let result = build_hmac_signature::<String>(
+        let result = build_hmac_signature(
             "dGVzdF9zZWNyZXRfa2V5XzEyMzQ1",
             1234567890,
             "GET",
@@ -249,11 +280,13 @@ mod tests {
             1234567890,
             "POST",
             "/orders",
-            Some(body),
+            Some(body.as_bytes()),
         );
-        assert!(result.is_ok());
-        let signature = result.unwrap();
-        assert!(!signature.is_empty());
+        // The whitespace inside this JSON is part of the transmitted and signed bytes.
+        assert_eq!(
+            result.unwrap(),
+            "Y-Kj7JyUYfySBNsGWA6brogbAb7SnrBP0-ZbHv1V8cU="
+        );
     }
 
     #[test]
@@ -263,8 +296,8 @@ mod tests {
         let method = "GET";
         let path = "/test";
 
-        let sig1 = build_hmac_signature::<String>(secret, timestamp, method, path, None).unwrap();
-        let sig2 = build_hmac_signature::<String>(secret, timestamp, method, path, None).unwrap();
+        let sig1 = build_hmac_signature(secret, timestamp, method, path, None).unwrap();
+        let sig2 = build_hmac_signature(secret, timestamp, method, path, None).unwrap();
 
         // Same inputs should produce same signature
         assert_eq!(sig1, sig2);
@@ -275,11 +308,9 @@ mod tests {
         let secret = "dGVzdF9zZWNyZXRfa2V5XzEyMzQ1";
         let timestamp = 1234567890;
 
-        let sig1 = build_hmac_signature::<String>(secret, timestamp, "GET", "/test", None).unwrap();
-        let sig2 =
-            build_hmac_signature::<String>(secret, timestamp, "POST", "/test", None).unwrap();
-        let sig3 =
-            build_hmac_signature::<String>(secret, timestamp, "GET", "/other", None).unwrap();
+        let sig1 = build_hmac_signature(secret, timestamp, "GET", "/test", None).unwrap();
+        let sig2 = build_hmac_signature(secret, timestamp, "POST", "/test", None).unwrap();
+        let sig3 = build_hmac_signature(secret, timestamp, "GET", "/other", None).unwrap();
 
         // Different inputs should produce different signatures
         assert_ne!(sig1, sig2);
@@ -295,7 +326,7 @@ mod tests {
         let private_key = "0x1234567890123456789012345678901234567890123456789012345678901234";
         let signer: PrivateKeySigner = private_key.parse().expect("Valid private key");
 
-        let result = create_l1_headers(&signer, Some(U256::from(12345)));
+        let result = create_l1_headers(&signer, U256::from(12345));
         assert!(result.is_ok());
 
         let headers = result.unwrap();
@@ -313,8 +344,11 @@ mod tests {
         let private_key = "0x1234567890123456789012345678901234567890123456789012345678901234";
         let signer: PrivateKeySigner = private_key.parse().expect("Valid private key");
 
-        let headers_1 = create_l1_headers(&signer, Some(U256::from(12345))).unwrap();
-        let headers_2 = create_l1_headers(&signer, Some(U256::from(54321))).unwrap();
+        let headers_1 = create_l1_headers(&signer, U256::from(12345)).unwrap();
+        let headers_2 = create_l1_headers(&signer, U256::from(54321)).unwrap();
+
+        assert_eq!(headers_1["poly_nonce"], "12345");
+        assert_eq!(headers_2["poly_nonce"], "54321");
 
         // Different nonces should produce different signatures
         assert_ne!(
@@ -339,7 +373,7 @@ mod tests {
             passphrase: "test_passphrase".to_string(),
         };
 
-        let result = create_l2_headers::<String>(&signer, &api_creds, "/test", "GET", None);
+        let result = create_l2_headers(&signer, &api_creds, "GET", "/test", None);
         assert!(result.is_ok());
 
         let headers = result.unwrap();
@@ -348,6 +382,7 @@ mod tests {
         assert!(headers.contains_key("poly_timestamp"));
         assert!(headers.contains_key("poly_passphrase"));
 
+        assert_eq!(headers["poly_address"], encode_prefixed(signer.address()));
         assert_eq!(headers.get("poly_api_key").unwrap(), "test_key");
         assert_eq!(headers.get("poly_passphrase").unwrap(), "test_passphrase");
     }
@@ -361,7 +396,7 @@ mod tests {
         let signer: PrivateKeySigner = private_key.parse().expect("Valid private key");
 
         // Test that we can create and sign EIP-712 messages
-        let result = create_l1_headers(&signer, Some(U256::from(12345)));
+        let result = create_l1_headers(&signer, U256::from(12345));
         assert!(result.is_ok());
 
         let headers = result.unwrap();
@@ -370,6 +405,31 @@ mod tests {
         // EIP-712 signatures should be hex strings of specific length
         assert!(signature.starts_with("0x"));
         assert_eq!(signature.len(), 132); // 0x + 130 hex chars = 132 total
+    }
+
+    #[test]
+    fn raw_order_cannot_use_owner_as_deposit_signer_or_unknown_scheme() {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        let mut order = Order {
+            salt: U256::from(7),
+            maker: alloy_primitives::Address::from([17; 20]),
+            signer: signer.address(),
+            tokenId: U256::from(123),
+            makerAmount: U256::from(100),
+            takerAmount: U256::from(200),
+            side: 0,
+            signatureType: 3,
+            timestamp: U256::from(1_777_000_000_123u64),
+            metadata: B256::ZERO,
+            builder: B256::ZERO,
+        };
+        let options = OrderOptions::new(crate::types::OrderProtocol::V2);
+        assert!(sign_order_message(&signer, &order, 137, &options).is_err());
+        order.signatureType = 4;
+        assert!(sign_order_message(&signer, &order, 137, &options).is_err());
+        order.signatureType = 1;
+        order.signer = order.maker;
+        assert!(sign_order_message(&signer, &order, 137, &options).is_err());
     }
 
     #[test]

@@ -1,25 +1,32 @@
 //! Fee estimation and order submission test
 //!
-//! This example:
-//! 1. Estimates fees from V2 market info without adding fees to signed orders
-//! 2. Tests maker and taker order submission on a test market
+//! Without PRIVATE_KEY, estimate fees for sampling markets only. With PRIVATE_KEY, use
+//! the target book and submit live orders. Even a post-only bid can fill before cancellation.
 //!
-//! Required environment variables:
+//! Environment variables for live orders:
 //! - PRIVATE_KEY: Ethereum private key for signing orders
 //! - MINIMUM_MARKET_BUY_CASH: applicable USD minimum for the test market
 //! - MARKET_BUY_MAX_PRICE: explicit maximum USD per share, strictly between 0 and 1.
 //!   The displayed ask is only a snapshot. Filling across levels and rounding shares
 //!   down can raise the signed cash per share. The SDK rejects orders above your cap.
-//! - POLYMARKET_API_KEY: API key (optional, will be derived if not set)
-//! - POLYMARKET_SECRET: API secret (optional, will be derived if not set)
-//! - POLYMARKET_PASSPHRASE: API passphrase (optional, will be derived if not set)
+//! - POLYMARKET_FUNDER: account holding collateral and positions
+//! - POLYMARKET_SIG_TYPE: 0 EOA, 1 proxy, 2 Safe, 3 deposit wallet
+//! - POLYMARKET_API_KEY, POLYMARKET_SECRET, POLYMARKET_PASSPHRASE: supply all three
+//!   or omit all three to create or derive credentials.
 
+use std::borrow::Cow;
+use std::env::VarError;
+
+use polyfill_rs::errors::OrderErrorKind;
+use polyfill_rs::types::SignedOrderRequest;
 use polyfill_rs::{
-    calculate_taker_fee, ClobClient, MarketOrderArgs, OrderArgs, OrderType, Result, Side,
+    calculate_fee, CancelScope, ClobClient, ClobFeeDetails, FeeRole, MarketOrderArgs, OrderArgs,
+    OrderSummary, OrderType, PolyfillError, Result, Side, SignedOrderWithHash, Wallet,
 };
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use tracing::{error, info, warn};
+use serde_json::Value;
+use tracing::{info, warn};
 
 // Greenland market YES token for live order testing
 const GREENLAND_YES_TOKEN: &str =
@@ -36,33 +43,27 @@ async fn main() -> Result<()> {
     // Load environment variables
     dotenv::dotenv().ok();
 
-    // Create basic client for market-info lookups
-    let client = ClobClient::new("https://clob.polymarket.com");
-
-    // Part A: Estimate fees from market info
-    info!("\n[Part A] Fee Estimation From Market Info");
-    info!("--------------------------------------");
-    estimate_fees_from_market_info(&client).await?;
-
-    // Part B: Test live order submission (requires credentials)
-    info!("\n[Part B] Live Order Submission Test");
-    info!("------------------------------------");
-
-    if let Ok(private_key) = std::env::var("PRIVATE_KEY") {
-        let buy = market_buy_args(
-            std::env::var("MARKET_BUY_MAX_PRICE").ok().as_deref(),
-            std::env::var("MINIMUM_MARKET_BUY_CASH").ok().as_deref(),
-        )?;
-        info!(
-            "Live market BUY: ${} at most ${} per share",
-            buy.amount, buy.max_price
-        );
-        match setup_authenticated_client(&private_key).await {
-            Ok(auth_client) => test_order_submission(&auth_client, &buy).await?,
-            Err(e) => warn!("Skipping order submission test: {}", e),
-        }
-    } else {
-        warn!("Set PRIVATE_KEY environment variable to enable order testing");
+    match std::env::var("PRIVATE_KEY") {
+        Ok(private_key) => {
+            let buy = market_buy_args(
+                std::env::var("MARKET_BUY_MAX_PRICE").ok().as_deref(),
+                std::env::var("MINIMUM_MARKET_BUY_CASH").ok().as_deref(),
+            )?;
+            info!(
+                "Live market BUY: ${} at most ${} per share",
+                buy.amount, buy.max_price
+            );
+            let client = setup_authenticated_client(&private_key).await?;
+            test_order_submission(&client, &buy).await?;
+        },
+        Err(VarError::NotPresent) => {
+            info!("No PRIVATE_KEY: estimating fees without submitting orders");
+            let client = ClobClient::new("https://clob.polymarket.com");
+            estimate_fees_from_market_info(&client).await?;
+        },
+        Err(VarError::NotUnicode(_)) => {
+            return Err(PolyfillError::config("Invalid PRIVATE_KEY"));
+        },
     }
 
     info!("\nFee test completed successfully!");
@@ -93,6 +94,10 @@ async fn estimate_fees_from_market_info(client: &ClobClient) -> Result<()> {
         }
 
         let market_info = client.get_clob_market_info(&market.condition_id).await?;
+        let Some(schedule) = market_info.fee_details else {
+            warn!("Skipping market without a fee schedule");
+            continue;
+        };
 
         for token in &market.tokens {
             if token.token_id.is_empty() {
@@ -104,14 +109,11 @@ async fn estimate_fees_from_market_info(client: &ClobClient) -> Result<()> {
                 continue;
             }
 
-            let estimated_fee = calculate_taker_fee(dec!(100), price, &market_info.fee_details);
+            let estimated_fee = calculate_fee(dec!(100), price, &schedule, FeeRole::Taker)?;
             estimated_count += 1;
             info!(
-                "  {} ({}): price={:.4}, fee={} for $100 quote",
-                token.outcome,
-                &token.token_id[..20],
-                price,
-                estimated_fee
+                "  {} ({:.20}): price={:.4}, fee={} for 100 shares",
+                token.outcome, token.token_id, price, estimated_fee
             );
 
             // Limit to avoid too many API calls
@@ -138,16 +140,14 @@ fn market_buy_args(max_price: Option<&str>, cash: Option<&str>) -> Result<Market
         .and_then(|value| Decimal::from_str_exact(value).ok())
         .filter(|price| *price > Decimal::ZERO && *price < Decimal::ONE)
         .ok_or_else(|| {
-            polyfill_rs::PolyfillError::validation(
+            PolyfillError::validation(
                 "Set MARKET_BUY_MAX_PRICE to a decimal strictly between 0 and 1",
             )
         })?;
     let amount = cash
         .and_then(|value| Decimal::from_str_exact(value).ok())
         .filter(|amount| *amount > dec!(0) && amount.normalize().scale() <= 2)
-        .ok_or_else(|| {
-            polyfill_rs::PolyfillError::validation("Set MINIMUM_MARKET_BUY_CASH in whole cents")
-        })?;
+        .ok_or_else(|| PolyfillError::validation("Set MINIMUM_MARKET_BUY_CASH in whole cents"))?;
     Ok(MarketOrderArgs {
         token_id: GREENLAND_YES_TOKEN.to_owned(),
         amount,
@@ -156,59 +156,198 @@ fn market_buy_args(max_price: Option<&str>, cash: Option<&str>) -> Result<Market
 }
 
 /// Set up authenticated client for order submission
-async fn setup_authenticated_client(private_key: &str) -> std::result::Result<ClobClient, String> {
-    // Create client with L1 headers for order signing
-    let mut client = ClobClient::with_l1_headers(
-        "https://clob.polymarket.com",
-        private_key,
-        137, // Polygon mainnet
-    );
+async fn setup_authenticated_client(private_key: &str) -> Result<ClobClient> {
+    let signer = private_key
+        .parse::<alloy_signer_local::PrivateKeySigner>()
+        .map_err(|_| PolyfillError::config("Invalid PRIVATE_KEY"))?;
+    let maker = std::env::var("POLYMARKET_FUNDER")
+        .map_err(|_| PolyfillError::config("POLYMARKET_FUNDER not set"))?
+        .parse()
+        .map_err(|_| PolyfillError::config("Invalid POLYMARKET_FUNDER"))?;
+    let signature_type = std::env::var("POLYMARKET_SIG_TYPE")
+        .map_err(|_| PolyfillError::config("POLYMARKET_SIG_TYPE not set"))?
+        .parse()
+        .map_err(|_| PolyfillError::config("Invalid POLYMARKET_SIG_TYPE"))?;
+    let wallet = Wallet::from_parts(signature_type, maker, signer.address())?;
+    let mut client =
+        ClobClient::with_l1_headers("https://clob.polymarket.com", private_key, 137, wallet)?;
 
-    // Print wallet address
-    if let Some(addr) = client.get_address() {
-        info!("EOA (signer) address: {}", addr);
-    }
-    if let Some(proxy) = client.derive_proxy_address() {
-        info!("Derived proxy address: {}", proxy);
-    }
-
-    // Set the actual funder/proxy address from Polymarket UI
-    // sig_type: 1 = PolyProxy, 2 = PolyGnosisSafe
-    let funder = std::env::var("POLYMARKET_FUNDER")
-        .unwrap_or_else(|_| "0x2884bBb0F04ADca41e7F21A9b18CE43345223E06".to_string());
-    let sig_type: u8 = std::env::var("POLYMARKET_SIG_TYPE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2); // Default to PolyGnosisSafe
-
-    info!("Setting funder address: {} (sig_type={})", funder, sig_type);
-    client.set_funder(&funder, sig_type);
-
-    // Check if we have API credentials or need to derive them
-    if let (Ok(api_key), Ok(secret), Ok(passphrase)) = (
+    let credentials = match (
         std::env::var("POLYMARKET_API_KEY"),
         std::env::var("POLYMARKET_SECRET"),
         std::env::var("POLYMARKET_PASSPHRASE"),
     ) {
-        let api_creds = polyfill_rs::ApiCredentials {
-            api_key,
-            secret,
-            passphrase,
-        };
-        client.set_api_creds(api_creds);
-        info!("Using provided API credentials");
-    } else {
-        // Derive API credentials
-        info!("Deriving API credentials...");
-        let api_creds = client
-            .create_or_derive_api_key(None)
-            .await
-            .map_err(|e| format!("Failed to derive API key: {}", e))?;
-        client.set_api_creds(api_creds);
-        info!("API credentials derived successfully");
-    }
-
+        (Ok(api_key), Ok(secret), Ok(passphrase))
+            if !api_key.is_empty() && !secret.is_empty() && !passphrase.is_empty() =>
+        {
+            polyfill_rs::ApiCredentials {
+                api_key,
+                secret,
+                passphrase,
+            }
+        },
+        (Err(VarError::NotPresent), Err(VarError::NotPresent), Err(VarError::NotPresent)) => {
+            client.create_or_derive_api_key().await?
+        },
+        _ => return Err(PolyfillError::config("Supply all API credentials or none")),
+    };
+    client.set_api_creds(credentials);
     Ok(client)
+}
+
+/// A signed BUY's taker amount is the rounded share count in millionths, not the cash spend.
+fn estimate_buy_fee(
+    order: &SignedOrderRequest,
+    price: Decimal,
+    schedule: &ClobFeeDetails,
+) -> Result<Decimal> {
+    let units = order
+        .taker_amount()
+        .parse::<u64>()
+        .map_err(|_| PolyfillError::validation("Invalid signed BUY share quantity"))?;
+    let shares = Decimal::from_i128_with_scale(i128::from(units), 6);
+    calculate_fee(shares, price, schedule, FeeRole::Taker)
+}
+
+/// Join the highest usable bid, or rest at the minimum tick if there is room.
+fn passive_bid(bids: &[OrderSummary], ask: Decimal, tick: Decimal) -> Option<Decimal> {
+    let upper_bound = ask.min(Decimal::ONE);
+    if tick <= Decimal::ZERO || tick >= upper_bound {
+        return None;
+    }
+    bids.iter()
+        .filter(|bid| bid.size > Decimal::ZERO)
+        .map(|bid| bid.price)
+        .filter(|&price| price >= tick && price < upper_bound && price % tick == Decimal::ZERO)
+        .max()
+        .or(Some(tick))
+}
+
+// Exchange messages can echo signed requests. Report only known, static descriptions.
+fn rejection_reason(message: &str) -> &'static str {
+    let message = message.to_ascii_lowercase();
+    if message.trim() == "matched" {
+        return "matched";
+    }
+    if message.contains("not enough balance / allowance")
+        || message.contains("insufficient balance / allowance")
+    {
+        return "insufficient balance / allowance";
+    }
+    if message.contains("not enough balance") || message.contains("insufficient balance") {
+        return "insufficient balance";
+    }
+    if message.contains("not enough allowance") || message.contains("insufficient allowance") {
+        return "insufficient allowance";
+    }
+    [
+        "insufficient funds",
+        "funding",
+        "invalid signature",
+        "insufficient liquidity",
+        "already filled",
+        "already matched",
+        "already canceled or matched",
+        "already canceled",
+        "not found",
+    ]
+    .into_iter()
+    .find(|reason| message.contains(*reason))
+    .unwrap_or("exchange rejection (details withheld)")
+}
+
+fn request_failure(error: PolyfillError) -> Cow<'static, str> {
+    match error {
+        PolyfillError::Api {
+            status, message, ..
+        } => format!("HTTP {status}: {}", rejection_reason(&message)).into(),
+        PolyfillError::Parse { .. } => "response decoding failed".into(),
+        PolyfillError::Order { kind, .. } => format!("{kind:?}").into(),
+        _ => error.category().into(),
+    }
+}
+
+fn validate_post(
+    post: Result<Value>,
+    expected_id: &str,
+) -> std::result::Result<Value, Cow<'static, str>> {
+    let response = post.map_err(request_failure)?;
+    let error_msg = response.get("errorMsg");
+    if response
+        .get("success")
+        .is_some_and(|ok| ok.as_bool() != Some(true))
+        || error_msg.is_some_and(|msg| msg.as_str() != Some(""))
+    {
+        let reason = error_msg
+            .and_then(Value::as_str)
+            .map_or("success not confirmed", rejection_reason);
+        return Err(reason.into());
+    }
+    if response.get("orderID").and_then(Value::as_str) != Some(expected_id) {
+        return Err("missing or mismatched orderID".into());
+    }
+    Ok(response)
+}
+
+async fn post_and_cancel_maker(client: &ClobClient, maker: SignedOrderWithHash) -> Result<()> {
+    let id = maker.expected_order_id;
+    info!("    Posting post-only maker order: {id}");
+    // A failed POST can still leave a resting order. Never retry or trust a returned
+    // ID as the cancellation target, and defer propagating POST errors until cleanup.
+    let post = client
+        .post_order_with_options(maker.order, OrderType::GTC, true)
+        .await;
+    let posted = validate_post(post, &id).map(drop);
+    if posted.is_err() {
+        warn!("    Maker post unconfirmed; attempting cancellation for {id}");
+    }
+    let reason = match client.cancel(CancelScope::Order(&id)).await {
+        Ok(response) if response.is_canceled(&id) => {
+            info!("    Maker cancellation confirmed: {id}");
+            return posted.map_err(|reason| {
+                PolyfillError::order(
+                    format!("Maker post unconfirmed for {id}: {reason}"),
+                    OrderErrorKind::ExecutionFailed,
+                )
+            });
+        },
+        Ok(response) => response
+            .not_canceled
+            .get(&id)
+            .map_or("missing confirmation", |reason| rejection_reason(reason))
+            .into(),
+        Err(error) => request_failure(error),
+    };
+    let cleanup = format!(
+        "Maker cancellation not confirmed: {reason}; reconcile order {id} before continuing"
+    );
+    Err(PolyfillError::order(
+        match posted {
+            Ok(()) => cleanup,
+            Err(reason) => format!("Maker post unconfirmed: {reason}; {cleanup}"),
+        },
+        OrderErrorKind::CancellationFailed,
+    ))
+}
+
+fn confirm_taker(post: Result<Value>, id: &str) -> Result<()> {
+    let reason = match validate_post(post, id) {
+        Ok(response) => match response.get("status").and_then(Value::as_str) {
+            Some(status)
+                if status.eq_ignore_ascii_case("matched")
+                    || status.eq_ignore_ascii_case("filled") =>
+            {
+                return Ok(());
+            },
+            Some(_) => "status did not confirm a fill".into(),
+            None => "missing status".into(),
+        },
+        Err(reason) => reason,
+    };
+    Err(PolyfillError::order(
+        format!("Taker execution unconfirmed for {id}: {reason}; reconcile before retrying"),
+        OrderErrorKind::ExecutionFailed,
+    ))
 }
 
 /// Test maker and taker order submission
@@ -216,119 +355,52 @@ async fn test_order_submission(client: &ClobClient, buy: &MarketOrderArgs) -> Re
     info!("Testing order submission on Greenland market...");
 
     // Get order book to find current prices
-    let order_book = client.get_order_book(GREENLAND_YES_TOKEN).await?;
+    let order_book = client.get_order_book(&buy.token_id).await?;
+    if order_book.asset_id != buy.token_id || order_book.market.trim().is_empty() {
+        return Err(PolyfillError::validation(
+            "Order book has the wrong asset or no condition ID",
+        ));
+    }
 
     let Some(best_ask) = order_book.asks.iter().min_by_key(|ask| ask.price) else {
         warn!("No asks in order book, skipping taker order test");
         return Ok(());
     };
-    let best_bid = order_book.bids.first();
-
-    info!(
-        "  Order book: best_ask={}, best_bid={:?}",
-        best_ask.price,
-        best_bid.map(|b| b.price)
-    );
-
-    let market = client
-        .get_sampling_markets(None)
-        .await?
-        .data
-        .into_iter()
-        .find(|market| {
-            market
-                .tokens
-                .iter()
-                .any(|token| token.token_id == GREENLAND_YES_TOKEN)
-        })
-        .ok_or_else(|| polyfill_rs::PolyfillError::validation("Greenland market not found"))?;
-    let market_info = client.get_clob_market_info(&market.condition_id).await?;
-    let mut options = market_info.order_options(&market.condition_id, GREENLAND_YES_TOKEN)?;
+    let market_info = client.get_clob_market_info(&order_book.market).await?;
+    let mut options = market_info.order_options(&order_book.market, &buy.token_id)?;
     options.minimum_market_buy_cash = Some(buy.amount);
     let tick_size = market_info.minimum_tick_size;
     info!("  Tick size: {}", tick_size);
     let min_size = market_info.minimum_order_size;
+    let schedule = market_info
+        .fee_details
+        .ok_or_else(|| PolyfillError::validation("Market fee schedule unavailable"))?;
 
     // Test 1: Maker order (passive, resting on book)
     info!("\n  [Test 1] Maker Order");
 
-    // Place order well below best ask to ensure it rests
-    let maker_price = if let Some(bid) = best_bid {
-        bid.price
+    if let Some(price) = passive_bid(&order_book.bids, best_ask.price, tick_size) {
+        let args = OrderArgs::new(&buy.token_id, price, min_size, Side::BUY);
+        let maker = client.create_order(&args, 0, &options).await?;
+        post_and_cancel_maker(client, maker).await?;
     } else {
-        best_ask.price - tick_size * dec!(10)
-    };
-
-    let maker_order_args = OrderArgs::new(GREENLAND_YES_TOKEN, maker_price, min_size, Side::BUY);
-
-    match client.create_order(&maker_order_args, 0, &options).await {
-        Ok(signed_order) => {
-            info!("    Created maker order: salt={}", signed_order.order.salt);
-
-            match client.post_order(signed_order.order, OrderType::GTC).await {
-                Ok(result) => {
-                    if let Some(order_id) = result.get("orderID").and_then(|v| v.as_str()) {
-                        info!("    Maker order posted: {}", order_id);
-
-                        // Cancel the order immediately
-                        match client.cancel(order_id).await {
-                            Ok(_) => info!("    Maker order cancelled"),
-                            Err(e) => warn!("    Failed to cancel: {}", e),
-                        }
-                    } else {
-                        info!("    Maker order result: {:?}", result);
-                    }
-                },
-                Err(e) => {
-                    error!("    Failed to post maker order: {}", e);
-                    return Err(e);
-                },
-            }
-        },
-        Err(e) => {
-            error!("    Failed to create maker order: {}", e);
-            return Err(e);
-        },
+        warn!("    No positive passive tick below the ask; skipping maker order");
     }
 
     // Test 2: Taker order (crossing, taking liquidity)
     info!("\n  [Test 2] Taker Order");
-
-    let estimated_fee = calculate_taker_fee(buy.amount, best_ask.price, &market_info.fee_details);
+    let taker = client.create_market_order(buy, &options).await?;
+    let estimated_fee = estimate_buy_fee(&taker.order, best_ask.price, &schedule)?;
     info!(
         "    Displayed ask: {}, estimated fee at ask: {}, maximum signed USD/share: {}",
         best_ask.price, estimated_fee, buy.max_price
     );
 
-    match client.create_market_order(buy, &options).await {
-        Ok(signed_order) => {
-            info!("    Created taker order: salt={}", signed_order.order.salt);
-
-            // For taker orders, use FOK (Fill-or-Kill) to ensure immediate execution
-            match client.post_order(signed_order.order, OrderType::FOK).await {
-                Ok(result) => {
-                    if let Some(order_id) = result.get("orderID").and_then(|v| v.as_str()) {
-                        let status = result
-                            .get("status")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown");
-                        info!("    Taker order result: id={}, status={}", order_id, status);
-                    } else {
-                        info!("    Taker order result: {:?}", result);
-                    }
-                },
-                Err(e) => {
-                    // FOK orders may be rejected if liquidity insufficient
-                    warn!("    Taker order not executed: {}", e);
-                    warn!("    This may be expected if liquidity is insufficient for FOK");
-                },
-            }
-        },
-        Err(e) => {
-            error!("    Failed to create taker order: {}", e);
-            return Err(e);
-        },
-    }
+    let id = taker.expected_order_id;
+    info!("    Posting FOK taker order: {id}");
+    let post = client.post_order(taker.order, OrderType::FOK).await;
+    confirm_taker(post, &id)?;
+    info!("    Taker execution confirmed: {id}");
 
     info!("\nOrder submission tests completed!");
     Ok(())
@@ -339,7 +411,178 @@ mod tests {
     use super::*;
     use alloy_primitives::B256;
     use alloy_signer_local::PrivateKeySigner;
-    use polyfill_rs::{orders::OrderBuilder, OrderOptions, OrderProtocol};
+    use mockito::{Matcher, Server};
+    use polyfill_rs::{orders::OrderBuilder, ApiCredentials, OrderOptions, OrderProtocol};
+    use serde_json::json;
+
+    #[test]
+    fn best_passive_bid_ignores_crosses_and_off_grid_levels() {
+        let bids = [dec!(0.01), dec!(0.49), dec!(0.495), dec!(0.5), dec!(0.51)].map(|price| {
+            OrderSummary {
+                price,
+                size: dec!(1),
+            }
+        });
+        assert_eq!(passive_bid(&bids, dec!(0.5), dec!(0.01)), Some(dec!(0.49)));
+        assert_eq!(passive_bid(&[], dec!(0.05), dec!(0.01)), Some(dec!(0.01)));
+        assert_eq!(passive_bid(&[], dec!(0.01), dec!(0.01)), None);
+        assert_eq!(passive_bid(&bids, dec!(0.5), dec!(0)), None);
+    }
+
+    #[tokio::test]
+    async fn invalid_live_key_fails_setup_without_deriving_credentials() {
+        assert!(matches!(
+            setup_authenticated_client("invalid").await,
+            Err(PolyfillError::Config { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn wrong_asset_or_missing_condition_is_not_an_empty_market() {
+        let mut server = Server::new_async().await;
+        let client = ClobClient::new(&server.url());
+        let buy = market_buy_args(Some("0.5"), Some("1")).unwrap();
+        for (asset, condition) in [("other", "market"), (GREENLAND_YES_TOKEN, " ")] {
+            let book = server
+                .mock("GET", "/book")
+                .match_query(Matcher::UrlEncoded("token_id".into(), buy.token_id.clone()))
+                .with_body(
+                    json!({
+                        "market": condition, "asset_id": asset, "timestamp": "1", "hash": "hash",
+                        "bids": [], "asks": [], "tick_size": "0.01", "min_order_size": "5",
+                        "neg_risk": false
+                    })
+                    .to_string(),
+                )
+                .create_async()
+                .await;
+            assert!(matches!(
+                test_order_submission(&client, &buy).await,
+                Err(PolyfillError::Validation { .. })
+            ));
+            book.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn maker_always_cancels_only_the_signed_id_and_requires_both_confirmations() {
+        let mut server = Server::new_async().await;
+        let client = ClobClient::with_l2_headers(
+            &server.url(),
+            &B256::from([42; 32]).to_string(),
+            137,
+            Wallet::Eoa,
+            ApiCredentials {
+                api_key: "fixture".into(),
+                secret: "dGVzdA==".into(),
+                passphrase: "fixture".into(),
+            },
+        )
+        .unwrap();
+        let options = OrderOptions {
+            tick_size: Some(dec!(0.01)),
+            minimum_order_size: Some(dec!(5)),
+            ..OrderOptions::new(OrderProtocol::V2)
+        };
+        let args = OrderArgs::new(GREENLAND_YES_TOKEN, dec!(0.25), dec!(5), Side::BUY);
+        for (status, body, canceled, succeeds) in [
+            (503, "unavailable", true, false),
+            (200, "{", true, false),
+            (200, "{}", true, false),
+            (200, r#"{"orderID":"foreign"}"#, true, false),
+            (200, r#"{"orderID":"$id","success":false}"#, true, false),
+            (400, "insufficient allowance: sensitive", false, false),
+            (200, r#"{"orderID":"$id"}"#, false, false),
+            (200, r#"{"orderID":"$id"}"#, true, true),
+        ] {
+            let maker = client.create_order(&args, 0, &options).await.unwrap();
+            let id = &maker.expected_order_id;
+            let post = server
+                .mock("POST", "/order")
+                .match_body(Matcher::PartialJson(json!({
+                    "orderType": "GTC", "postOnly": true, "order": maker.order
+                })))
+                .with_status(status)
+                .with_body(body.replace("$id", id))
+                .expect(1)
+                .create_async()
+                .await;
+            let cancellation = if canceled {
+                json!({"canceled": [id]})
+            } else if status == 400 {
+                json!({"not_canceled": {(id): "already filled: sensitive"}})
+            } else {
+                json!({"canceled": ["foreign"]})
+            };
+            let cancel = server
+                .mock("DELETE", "/order")
+                .match_body(Matcher::Json(json!({"orderID": id})))
+                .with_body(cancellation.to_string())
+                .expect(1)
+                .create_async()
+                .await;
+            let expected_id = id.clone();
+            let result = post_and_cancel_maker(&client, maker).await;
+            post.assert_async().await;
+            cancel.assert_async().await;
+            assert_eq!(result.is_ok(), succeeds, "{body}: {result:?}");
+            if let Err(error) = result {
+                let message = error.to_string();
+                assert!(message.contains(&expected_id));
+                assert!(!format!("{error:?}").contains("sensitive"));
+                if status == 400 {
+                    assert!(message.contains("HTTP 400"));
+                    assert!(message.contains("insufficient allowance"));
+                    assert!(message.contains("already filled"));
+                } else if !canceled {
+                    assert!(message.contains("missing confirmation"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn balance_and_allowance_metadata_do_not_imply_insufficiency() {
+        assert_eq!(
+            rejection_reason("already matched; balance updated"),
+            "already matched"
+        );
+        assert_eq!(
+            rejection_reason(r#"{"error":"invalid signature","balance":"100"}"#),
+            "invalid signature"
+        );
+        assert_eq!(
+            rejection_reason("allowance updated: sensitive"),
+            "exchange rejection (details withheld)"
+        );
+        assert_eq!(
+            rejection_reason("not enough balance / allowance: sensitive"),
+            "insufficient balance / allowance"
+        );
+    }
+
+    #[test]
+    fn ambiguous_taker_execution_reports_signed_id_without_response_data() {
+        for post in [
+            Err(PolyfillError::Network {
+                message: "sensitive request".into(),
+                source: None,
+            }),
+            Err(PolyfillError::parse("sensitive response", None)),
+            Ok(json!({"orderID": "sensitive", "status": "matched"})),
+            Ok(json!({"orderID": "signed"})),
+            Ok(json!({"orderID": "signed", "status": "sensitive"})),
+            Ok(json!({"success": false, "errorMsg": "insufficient funds: sensitive"})),
+        ] {
+            let error = confirm_taker(post, "signed").unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("Taker execution unconfirmed for signed"));
+            assert!(!format!("{error:?}").contains("sensitive"));
+        }
+        let matched = json!({"orderID": "signed", "status": "matched"});
+        confirm_taker(Ok(matched), "signed").unwrap();
+    }
 
     #[test]
     fn requires_an_exact_in_range_ceiling() {
@@ -360,7 +603,7 @@ mod tests {
     #[test]
     fn explicit_ceiling_must_cover_the_rounded_signed_price() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, None, None);
+        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
         let options = OrderOptions {
             tick_size: Some(dec!(0.01)),
             minimum_market_buy_cash: Some(dec!(1.01)),
@@ -372,6 +615,16 @@ mod tests {
         };
         assert!(sign("0.52").is_err());
         assert!(sign("0.520001").is_err());
-        assert!(sign("0.52001").is_ok());
+        let signed = sign("0.52001").unwrap();
+        let schedule = ClobFeeDetails {
+            fee_rate: dec!(0.05),
+            fee_exponent: 1,
+            taker_only: true,
+        };
+        // $1.01 at $0.52 signs 1.9423 shares, not 1.01 shares.
+        assert_eq!(
+            estimate_buy_fee(&signed.order, dec!(0.52), &schedule).unwrap(),
+            dec!(0.02424)
+        );
     }
 }

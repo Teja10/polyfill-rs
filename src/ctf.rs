@@ -1,12 +1,16 @@
 //! CTF (Conditional Token Framework) operations: split, merge, redeem.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
 use alloy_primitives::{hex, keccak256, Address, FixedBytes, U256};
 use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{sol, SolCall};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
 
 use crate::errors::{PolyfillError, Result};
 use crate::orders::{COLLATERAL_PUSD, CONDITIONAL_TOKENS};
@@ -31,37 +35,120 @@ sol! {
     function approve(address spender, uint256 amount);
 }
 
-const RELAYER_URL: &str = "https://relayer-v2.polymarket.com";
+const RELAYER_SUBMIT: &str = "https://relayer-v2.polymarket.com/submit";
 const POLYGON_RPC: &str = "https://polygon-bor-rpc.publicnode.com";
 const CTF_COLLATERAL_ADAPTER: &str = "0xAdA100Db00Ca00073811820692005400218FcE1f";
 const NEG_RISK_CTF_COLLATERAL_ADAPTER: &str = "0xadA2005600Dec949baf300f4C6120000bDB6eAab";
 const PARENT_COLLECTION_ID: FixedBytes<32> = FixedBytes::ZERO;
 const BINARY_PARTITION: [u64; 2] = [1, 2];
 
+// Observations must survive both outstanding submissions and the last client being dropped.
+#[derive(Default)]
+struct SafeNonce {
+    highest: U256,
+    pending: Option<Submission>,
+    // A connection failure can allow a different submission at the same nonce.
+    attempt: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Submission {
+    // Set *before* dispatch. Cancellation or any uncertain outcome leaves it in place.
+    Unconfirmed(U256),
+    Accepted(U256),
+}
+
+impl SafeNonce {
+    fn check_pending(&self, requested: Option<U256>) -> Result<()> {
+        match self.pending {
+            Some(Submission::Unconfirmed(nonce)) => return Err(indeterminate(nonce)),
+            Some(Submission::Accepted(nonce)) if requested.is_some_and(|n| n <= nonce) => {
+                return Err(PolyfillError::validation("Safe submission still pending"));
+            },
+            Some(Submission::Accepted(_)) | None => {},
+        }
+        if requested.is_some_and(|nonce| nonce < self.highest) {
+            return Err(PolyfillError::validation("stale Safe nonce"));
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, current: U256) {
+        self.highest = self.highest.max(current);
+        if matches!(self.pending, Some(Submission::Accepted(n)) if current > n) {
+            self.pending = None;
+        }
+    }
+}
+
+fn safe_nonces() -> MutexGuard<'static, HashMap<Address, SafeNonce>> {
+    static NONCES: LazyLock<Mutex<HashMap<Address, SafeNonce>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    NONCES.lock().expect("Safe nonce registry poisoned")
+}
+
+fn parse_nonce(nonce: &str) -> Result<U256> {
+    if nonce.is_empty() || !nonce.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PolyfillError::validation("expected a decimal Safe nonce"));
+    }
+    U256::from_str_radix(nonce, 10)
+        .map_err(|_| PolyfillError::validation("Safe nonce exceeds uint256"))
+}
+
+fn validate_safe_call(to: &str, data: &str, signature: &str) -> Result<()> {
+    if !to.starts_with("0x") || Address::from_str(to).is_err() {
+        return Err(PolyfillError::validation("invalid Safe destination"));
+    }
+    if !data
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.len() % 2 == 0 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(PolyfillError::validation("invalid Safe calldata"));
+    }
+
+    // A single owner's packed r || s || v, with either EIP-712 or eth_sign recovery ID.
+    let mut bytes = [0u8; 65];
+    if !signature
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 130 && hex::decode_to_slice(hex, &mut bytes).is_ok())
+        || !matches!(bytes[64], 27 | 28 | 31 | 32)
+        || alloy_signer::k256::ecdsa::Signature::from_slice(&bytes[..64]).is_err()
+    {
+        return Err(PolyfillError::validation("invalid Safe signature"));
+    }
+    Ok(())
+}
+
+fn indeterminate(nonce: U256) -> PolyfillError {
+    PolyfillError::IndeterminateSubmission {
+        nonce: nonce.to_string(),
+    }
+}
+
 /// Relayer transaction request body.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RelayerSubmitRequest {
-    from: String,
-    to: String,
+struct RelayerSubmitRequest<'a> {
+    from: &'a str,
+    to: &'a str,
     proxy_wallet: String,
-    data: String,
+    data: &'a str,
     nonce: String,
-    signature: String,
+    signature: &'a str,
     #[serde(rename = "type")]
-    wallet_type: String,
+    wallet_type: &'static str,
     signature_params: SignatureParams,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SignatureParams {
-    gas_price: String,
-    operation: String,
-    safe_txn_gas: String,
-    base_gas: String,
-    gas_token: String,
-    refund_receiver: String,
+    gas_price: &'static str,
+    operation: &'static str,
+    safe_txn_gas: &'static str,
+    base_gas: &'static str,
+    gas_token: &'static str,
+    refund_receiver: &'static str,
 }
 
 /// Relayer transaction response.
@@ -75,17 +162,25 @@ pub struct RelayerSubmitResponse {
 }
 
 /// Client for CTF contract operations via the Polymarket relayer.
+///
+/// Nonce reservations are shared by all clients for a Safe in this process only.
+/// Coordinate other processes separately and reconcile outstanding writes after a restart.
 pub struct CtfClient {
     http: Client,
+    submit_url: Cow<'static, str>,
+    rpc_url: Cow<'static, str>,
     signer: PrivateKeySigner,
     relayer_api_key: String,
     relayer_api_key_address: String,
     signer_address: String,
-    proxy_wallet: String,
+    proxy_wallet: Address,
 }
 
 impl CtfClient {
-    /// Create a new CTF client for relayer-sponsored operations.
+    /// Create a client for `proxy_wallet` using the owner's `private_key` and the
+    /// `relayer_api_key` issued for `relayer_api_key_address`.
+    ///
+    /// Returns a configuration error for an invalid key, Safe address or HTTP setup.
     pub fn new(
         private_key: &str,
         relayer_api_key: String,
@@ -94,10 +189,20 @@ impl CtfClient {
     ) -> Result<Self> {
         let key = private_key.strip_prefix("0x").unwrap_or(private_key);
         let signer = PrivateKeySigner::from_str(key)
-            .map_err(|e| PolyfillError::config(format!("invalid private key: {e}")))?;
+            .map_err(|_| PolyfillError::config("invalid private key"))?;
         let signer_address = signer.address().to_checksum(None);
+        let proxy_wallet = Address::from_str(&proxy_wallet)
+            .map_err(|_| PolyfillError::config("invalid Safe address"))?;
+        // A redirect or transport retry could dispatch a signed write twice.
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| PolyfillError::config("could not initialize CTF HTTP client"))?;
         Ok(Self {
-            http: Client::new(),
+            http,
+            submit_url: RELAYER_SUBMIT.into(),
+            rpc_url: POLYGON_RPC.into(),
             signer,
             relayer_api_key,
             relayer_api_key_address,
@@ -107,7 +212,11 @@ impl CtfClient {
     }
 
     /// Encode a splitPosition calldata for the CTF contract.
-    pub fn encode_split(condition_id: &str, amount: u64, neg_risk: bool) -> Result<(String, String)> {
+    pub fn encode_split(
+        condition_id: &str,
+        amount: u64,
+        neg_risk: bool,
+    ) -> Result<(String, String)> {
         let collateral = Address::from_str(COLLATERAL_PUSD)
             .map_err(|e| PolyfillError::config(format!("invalid collateral address: {e}")))?;
         let cond_id = FixedBytes::<32>::from_str(condition_id)
@@ -146,7 +255,15 @@ impl CtfClient {
         Ok(format!("0x{}", hex::encode(call.abi_encode())))
     }
 
-    /// Submit a transaction to the Polymarket relayer (gasless).
+    /// Submit `data` to `to` using a Safe `signature` over the decimal `nonce`.
+    ///
+    /// Use a `0x`-prefixed address, hex calldata and 65-byte owner signature.
+    /// Returns the relayer acknowledgement, not a guarantee of execution. Invalid
+    /// encodings, RPC errors and nonces other than the current available on-chain
+    /// nonce fail before dispatch. A connection failure before dispatch can be retried.
+    ///
+    /// On [`PolyfillError::IndeterminateSubmission`] or cancellation during dispatch,
+    /// do not replay the operation. See [`Self::reconcile_submission`].
     pub async fn submit_to_relayer(
         &self,
         to: &str,
@@ -154,50 +271,111 @@ impl CtfClient {
         nonce: &str,
         signature: &str,
     ) -> Result<RelayerSubmitResponse> {
-        let body = RelayerSubmitRequest {
-            from: self.signer_address.clone(),
-            to: to.to_string(),
-            proxy_wallet: self.proxy_wallet.clone(),
-            data: data.to_string(),
-            nonce: nonce.to_string(),
-            signature: signature.to_string(),
-            wallet_type: "SAFE".to_string(),
-            signature_params: SignatureParams {
-                gas_price: "0".to_string(),
-                operation: "0".to_string(),
-                safe_txn_gas: "0".to_string(),
-                base_gas: "0".to_string(),
-                gas_token: "0x0000000000000000000000000000000000000000".to_string(),
-                refund_receiver: "0x0000000000000000000000000000000000000000".to_string(),
-            },
+        let nonce = parse_nonce(nonce)?;
+        validate_safe_call(to, data, signature)?;
+        self.submission_nonce(Some(nonce)).await?;
+        self.submit_signed(to, data, nonce, signature).await
+    }
+
+    async fn submission_nonce(&self, requested: Option<U256>) -> Result<U256> {
+        if let Some(state) = safe_nonces().get(&self.proxy_wallet) {
+            state.check_pending(requested)?;
+        }
+        let current = self.observe_nonce().await?;
+        if requested.is_some_and(|nonce| nonce != current) {
+            return Err(PolyfillError::validation("Safe nonce does not match chain"));
+        }
+        Ok(current)
+    }
+
+    fn reserve_nonce(&self, nonce: U256) -> Result<u64> {
+        let mut nonces = safe_nonces();
+        let state = nonces
+            .get_mut(&self.proxy_wallet)
+            .expect("submission requires an observed Safe nonce");
+        // Another client may have observed a newer block or reserved while we signed.
+        state.check_pending(Some(nonce))?;
+        if nonce != state.highest {
+            return Err(PolyfillError::validation("Safe nonce does not match chain"));
+        }
+        state.attempt += 1;
+        state.pending = Some(Submission::Unconfirmed(nonce));
+        Ok(state.attempt)
+    }
+
+    fn finish_submission(&self, attempt: u64, outcome: Option<Submission>) -> bool {
+        // Explicit reconciliation may already have advanced past this request.
+        let mut nonces = safe_nonces();
+        let Some(state) = nonces.get_mut(&self.proxy_wallet) else {
+            return false;
         };
+        if state.attempt != attempt || !matches!(state.pending, Some(Submission::Unconfirmed(_))) {
+            return false;
+        }
+        state.pending = outcome;
+        true
+    }
 
-        let body_json = serde_json::to_string_pretty(&body)
-            .unwrap_or_else(|_| "serialization failed".to_string());
-        tracing::debug!("Relayer submit body: {}", body_json);
-
-        let response = self
+    async fn submit_signed(
+        &self,
+        to: &str,
+        data: &str,
+        nonce: U256,
+        signature: &str,
+    ) -> Result<RelayerSubmitResponse> {
+        let request = self
             .http
-            .post(format!("{RELAYER_URL}/submit"))
+            .post(self.submit_url.as_ref())
             .header("RELAYER_API_KEY", &self.relayer_api_key)
             .header("RELAYER_API_KEY_ADDRESS", &self.relayer_api_key_address)
-            .json(&body)
-            .send()
+            .json(&RelayerSubmitRequest {
+                from: &self.signer_address,
+                to,
+                proxy_wallet: self.proxy_wallet.to_checksum(None),
+                data,
+                nonce: nonce.to_string(),
+                signature,
+                wallet_type: "SAFE",
+                signature_params: SignatureParams {
+                    gas_price: "0",
+                    operation: "0",
+                    safe_txn_gas: "0",
+                    base_gas: "0",
+                    gas_token: "0x0000000000000000000000000000000000000000",
+                    refund_receiver: "0x0000000000000000000000000000000000000000",
+                },
+            })
+            .build()
+            .map_err(|_| PolyfillError::config("invalid relayer request"))?;
+
+        let attempt = self.reserve_nonce(nonce)?;
+        let response = self.http.execute(request).await.map_err(|error| {
+            // A connect timeout precedes dispatch; other timeouts may follow a write.
+            if error.is_connect() {
+                self.finish_submission(attempt, None);
+                PolyfillError::network("relayer connection failed", error)
+            } else {
+                indeterminate(nonce)
+            }
+        })?;
+        if !response.status().is_success() {
+            return Err(indeterminate(nonce));
+        }
+        let receipt = response
+            .json::<RelayerSubmitResponse>()
             .await
-            .map_err(|e| PolyfillError::network(format!("relayer request failed: {e}"), e))?;
-
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            return Err(PolyfillError::config(format!(
-                "relayer returned {status}: {text}"
-            )));
+            .map_err(|_| indeterminate(nonce))?;
+        if receipt.transaction_id.trim().is_empty()
+            || !matches!(
+                receipt.state.as_str(),
+                "STATE_NEW" | "STATE_EXECUTED" | "STATE_MINED" | "STATE_CONFIRMED"
+            )
+        {
+            return Err(indeterminate(nonce));
         }
 
-        tracing::info!("Relayer response: {text}");
-        serde_json::from_str::<RelayerSubmitResponse>(&text)
-            .map_err(|e| PolyfillError::parse(format!("failed to parse relayer response: {e} body={text}"), None))
+        self.finish_submission(attempt, Some(Submission::Accepted(nonce)));
+        Ok(receipt)
     }
 
     /// Get the CTF contract address.
@@ -219,14 +397,53 @@ impl CtfClient {
         }
     }
 
-    /// Get the current on-chain nonce for the Safe contract.
+    /// Return the Safe's on-chain decimal nonce, or an RPC or decoding error.
+    ///
+    /// Advancement reconciles acknowledged submissions, never ambiguous ones.
     pub async fn get_nonce(&self) -> Result<String> {
+        Ok(self.observe_nonce().await?.to_string())
+    }
+
+    async fn observe_nonce(&self) -> Result<U256> {
+        let current = self.read_nonce().await?;
+        safe_nonces()
+            .entry(self.proxy_wallet)
+            .or_default()
+            .observe(current);
+        Ok(current)
+    }
+
+    /// Reconcile an ambiguous submission at the exact decimal `nonce` after independently
+    /// checking its outcome with the relayer and on-chain. A nonce advance alone does
+    /// not prove that the intended operation succeeded. Never replay it blindly.
+    ///
+    /// Returns `Ok(())` only if this Safe still has that uncertain reservation and the
+    /// chain has consumed its nonce. A mismatch, RPC error or unchanged nonce leaves
+    /// the reservation intact. This method never submits a transaction.
+    pub async fn reconcile_submission(&self, nonce: &str) -> Result<()> {
+        let nonce = parse_nonce(nonce)?;
+        let expected = Some(Submission::Unconfirmed(nonce));
+        let attempt = safe_nonces()
+            .get(&self.proxy_wallet)
+            .filter(|state| state.pending == expected)
+            .map(|state| state.attempt)
+            .ok_or_else(|| PolyfillError::validation("no matching uncertain submission"))?;
+        if self.observe_nonce().await? <= nonce {
+            return Err(indeterminate(nonce));
+        }
+        if !self.finish_submission(attempt, None) {
+            return Err(PolyfillError::validation("Safe reservation changed"));
+        }
+        Ok(())
+    }
+
+    async fn read_nonce(&self) -> Result<U256> {
         // Call nonce() on the Safe contract directly (selector: 0xaffed0e0)
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "eth_call",
             "params": [{
-                "to": self.proxy_wallet,
+                "to": self.proxy_wallet.to_checksum(None),
                 "data": "0xaffed0e0"
             }, "latest"],
             "id": 1
@@ -234,49 +451,50 @@ impl CtfClient {
 
         let response = self
             .http
-            .post(POLYGON_RPC)
+            .post(self.rpc_url.as_ref())
             .json(&body)
             .send()
             .await
-            .map_err(|e| PolyfillError::network(format!("nonce RPC failed: {e}"), e))?;
+            .map_err(|e| PolyfillError::network("nonce RPC failed", e))?;
+        if !response.status().is_success() {
+            return Err(PolyfillError::api(
+                response.status().as_u16(),
+                "nonce RPC failed",
+            ));
+        }
 
         let rpc_result: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| PolyfillError::parse(format!("nonce RPC parse failed: {e}"), None))?;
+            .map_err(|_| PolyfillError::parse("invalid nonce RPC response", None))?;
 
-        let hex_nonce = rpc_result
+        let nonce = rpc_result
             .get("result")
-            .and_then(|r| r.as_str())
-            .ok_or_else(|| PolyfillError::config(format!("bad nonce RPC response: {rpc_result}")))?;
-
-        let nonce = u64::from_str_radix(hex_nonce.trim_start_matches("0x"), 16)
-            .map_err(|e| PolyfillError::config(format!("bad nonce hex {hex_nonce}: {e}")))?;
-
-        tracing::info!(nonce, "Safe on-chain nonce");
-        Ok(nonce.to_string())
+            .filter(|_| {
+                rpc_result.get("error").is_none()
+                    && rpc_result["id"] == 1
+                    && rpc_result["jsonrpc"] == "2.0"
+            })
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| value.starts_with("0x"))
+            .and_then(|value| FixedBytes::<32>::from_str(value).ok())
+            .ok_or_else(|| PolyfillError::parse("invalid Safe nonce result", None))?;
+        Ok(U256::from_be_bytes(nonce.0))
     }
 
     /// Sign a Gnosis Safe transaction hash for relayer submission.
     /// Uses the pre-image: keccak256(0x19 || 0x01 || domainSeparator || safeTxHash)
-    async fn sign_safe_tx(&self, to: &str, data: &str, nonce: &str) -> Result<String> {
-        let safe_addr = Address::from_str(&self.proxy_wallet)
-            .map_err(|e| PolyfillError::config(format!("invalid proxy wallet: {e}")))?;
+    async fn sign_safe_tx(&self, to: &str, data: &str, nonce: U256) -> Result<String> {
         let to_addr = Address::from_str(to)
             .map_err(|e| PolyfillError::config(format!("invalid to address: {e}")))?;
         let data_bytes = hex::decode(data.strip_prefix("0x").unwrap_or(data))
             .map_err(|e| PolyfillError::config(format!("invalid data hex: {e}")))?;
-        let nonce_val = U256::from_str(nonce).unwrap_or(U256::ZERO);
 
         // Gnosis Safe domain separator
-        let domain_separator = self.compute_domain_separator(safe_addr);
+        let domain_separator = self.compute_domain_separator(self.proxy_wallet);
 
         // Safe transaction type hash
-        let safe_tx_hash = self.compute_safe_tx_hash(
-            to_addr,
-            &data_bytes,
-            nonce_val,
-        );
+        let safe_tx_hash = self.compute_safe_tx_hash(to_addr, &data_bytes, nonce);
 
         // EIP-712 encoding: keccak256(0x19 || 0x01 || domainSeparator || safeTxHash)
         let mut encoded = Vec::with_capacity(66);
@@ -308,7 +526,8 @@ impl CtfClient {
     }
 
     fn compute_domain_separator(&self, safe_address: Address) -> FixedBytes<32> {
-        let domain_type_hash = keccak256(b"EIP712Domain(uint256 chainId,address verifyingContract)");
+        let domain_type_hash =
+            keccak256(b"EIP712Domain(uint256 chainId,address verifyingContract)");
         let chain_id = U256::from(137u64);
         let mut padded_addr = [0u8; 32];
         padded_addr[12..].copy_from_slice(safe_address.as_slice());
@@ -320,12 +539,7 @@ impl CtfClient {
         keccak256(&encoded)
     }
 
-    fn compute_safe_tx_hash(
-        &self,
-        to: Address,
-        data: &[u8],
-        nonce: U256,
-    ) -> FixedBytes<32> {
+    fn compute_safe_tx_hash(&self, to: Address, data: &[u8], nonce: U256) -> FixedBytes<32> {
         // SAFE_TX_TYPEHASH = keccak256("SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)")
         let type_hash = keccak256(b"SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)");
         let data_hash = keccak256(data);
@@ -340,23 +554,32 @@ impl CtfClient {
         padded_refund[12..].copy_from_slice(zero_addr.as_slice());
 
         let mut encoded = Vec::with_capacity(352);
-        encoded.extend_from_slice(type_hash.as_slice());          // typehash
-        encoded.extend_from_slice(&padded_to);                     // to
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>());      // value = 0
-        encoded.extend_from_slice(data_hash.as_slice());           // keccak256(data)
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>());      // operation = 0 (CALL)
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>());      // safeTxGas = 0
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>());      // baseGas = 0
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>());      // gasPrice = 0
-        encoded.extend_from_slice(&padded_gas_token);              // gasToken = 0x0
-        encoded.extend_from_slice(&padded_refund);                 // refundReceiver = 0x0
-        encoded.extend_from_slice(&nonce.to_be_bytes::<32>());     // nonce
+        encoded.extend_from_slice(type_hash.as_slice()); // typehash
+        encoded.extend_from_slice(&padded_to); // to
+        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // value = 0
+        encoded.extend_from_slice(data_hash.as_slice()); // keccak256(data)
+        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // operation = 0 (CALL)
+        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // safeTxGas = 0
+        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // baseGas = 0
+        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // gasPrice = 0
+        encoded.extend_from_slice(&padded_gas_token); // gasToken = 0x0
+        encoded.extend_from_slice(&padded_refund); // refundReceiver = 0x0
+        encoded.extend_from_slice(&nonce.to_be_bytes::<32>()); // nonce
 
         keccak256(&encoded)
     }
 
-    /// Split pUSD into complete sets (UP + DOWN tokens) via the relayer.
-    /// Assumes pUSD is already approved to the adapter (Polymarket UI does this).
+    async fn sign_and_submit(&self, to: &str, data: &str) -> Result<RelayerSubmitResponse> {
+        let nonce = self.submission_nonce(None).await?;
+        let signature = self.sign_safe_tx(to, data, nonce).await?;
+        self.submit_signed(to, data, nonce, &signature).await
+    }
+
+    /// Split `amount_pusd` into complete sets for `condition_id` using the `neg_risk`
+    /// adapter when requested. Assumes pUSD is already approved to the adapter.
+    ///
+    /// Returns a relayer acknowledgement or an encoding, RPC, signing or submission
+    /// error. For uncertain outcomes follow [`Self::reconcile_submission`].
     pub async fn split_position(
         &self,
         condition_id: &str,
@@ -364,18 +587,14 @@ impl CtfClient {
         neg_risk: bool,
     ) -> Result<RelayerSubmitResponse> {
         let (split_target, split_data) = Self::encode_split(condition_id, amount_pusd, neg_risk)?;
-        let nonce = self.get_nonce().await?;
-        let split_sig = self
-            .sign_safe_tx(&split_target, &split_data, &nonce)
-            .await?;
-        let result = self
-            .submit_to_relayer(&split_target, &split_data, &nonce, &split_sig)
-            .await?;
-        tracing::info!(tx_id = %result.transaction_id, "splitPosition submitted");
-        Ok(result)
+        self.sign_and_submit(&split_target, &split_data).await
     }
 
-    /// Merge complete sets (UP + DOWN tokens) back into pUSD via the relayer.
+    /// Merge `amount` complete sets for `condition_id` back into pUSD using the
+    /// `neg_risk` adapter when requested.
+    ///
+    /// Returns a relayer acknowledgement or an encoding, RPC, signing or submission
+    /// error. For uncertain outcomes follow [`Self::reconcile_submission`].
     pub async fn merge_positions(
         &self,
         condition_id: &str,
@@ -399,8 +618,381 @@ impl CtfClient {
         let data = format!("0x{}", hex::encode(call.abi_encode()));
         let target = Self::adapter_address(neg_risk);
 
-        let nonce = self.get_nonce().await?;
-        let sig = self.sign_safe_tx(target, &data, &nonce).await?;
-        self.submit_to_relayer(target, &data, &nonce, &sig).await
+        self.sign_and_submit(target, &data).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mockito::{Matcher, Server};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    const ACCEPTED: &str = r#"{"transactionID":"tx","state":"STATE_NEW"}"#;
+    const CONDITION: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn client(url: &str, safe: &str) -> CtfClient {
+        let mut client = CtfClient::new(
+            &format!("{:064x}", 1),
+            "test".into(),
+            "test".into(),
+            safe.into(),
+        )
+        .expect("valid test client");
+        client.submit_url = format!("{url}/submit").into();
+        client.rpc_url = format!("{url}/rpc").into();
+        client
+    }
+
+    fn safe(tag: u8) -> String {
+        Address::from([tag; 20]).to_checksum(None)
+    }
+
+    async fn mock_nonce(server: &mut Server, nonce: u64, count: usize) -> mockito::Mock {
+        server
+            .mock("POST", "/rpc")
+            .with_body(format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":"0x{nonce:064x}"}}"#
+            ))
+            .expect(count)
+            .create_async()
+            .await
+    }
+
+    async fn submit(client: &CtfClient, nonce: &str) -> Result<RelayerSubmitResponse> {
+        let signature = client
+            .sign_safe_tx(CTF_COLLATERAL_ADAPTER, "0x00", parse_nonce(nonce)?)
+            .await?;
+        client
+            .submit_to_relayer(CTF_COLLATERAL_ADAPTER, "0x00", nonce, &signature)
+            .await
+    }
+
+    fn assert_uncertain(error: PolyfillError, expected: &str) {
+        assert!(!error.is_retryable());
+        assert!(matches!(
+            error,
+            PolyfillError::IndeterminateSubmission { nonce } if nonce == expected
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_split_and_merge_share_one_reservation_across_clients() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 9, 2).await;
+        let post = server
+            .mock("POST", "/submit")
+            .match_body(Matcher::PartialJson(serde_json::json!({"nonce":"9"})))
+            .with_body(ACCEPTED)
+            .expect(1)
+            .create_async()
+            .await;
+        let a = client(&server.url(), &safe(0xab));
+        let b = client(&server.url(), &safe(0xab).to_ascii_lowercase());
+        let (split, merge) = tokio::join!(
+            a.split_position(CONDITION, 1, false),
+            b.merge_positions(CONDITION, 1, true)
+        );
+        assert_ne!(split.is_ok(), merge.is_ok());
+        let rejected = split.err().or_else(|| merge.err()).expect("one rejection");
+        assert!(!rejected.is_retryable());
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn acknowledged_nonce_requires_chain_progress_and_never_rewinds() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 10, 2).await;
+        let post = server
+            .mock("POST", "/submit")
+            .with_body(ACCEPTED)
+            .expect(2)
+            .create_async()
+            .await;
+        let a = client(&server.url(), &safe(0xac));
+        let mut b = client(&server.url(), &safe(0xac).to_ascii_lowercase());
+        a.split_position(CONDITION, 2, false).await.unwrap();
+        drop(a);
+        assert!(submit(&b, "010").await.is_err());
+        assert!(submit(&b, "9").await.is_err());
+        assert!(submit(&b, "11").await.is_err());
+        rpc.assert_async().await;
+        let mut next_block = Server::new_async().await;
+        b.rpc_url = format!("{}/rpc", next_block.url()).into();
+        let advanced = mock_nonce(&mut next_block, 11, 2).await;
+        assert_eq!(b.get_nonce().await.unwrap(), "11");
+        assert!(submit(&b, "10").await.is_err());
+        b.merge_positions(CONDITION, 2, false).await.unwrap();
+        advanced.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_dispatch_survives_client_drop_and_nonce_advance() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut first_block = Server::new_async().await;
+        let initial = mock_nonce(&mut first_block, 7, 1).await;
+        let mut a = client(&first_block.url(), &safe(0xad));
+        a.submit_url = format!("{url}/submit").into();
+        let mut server = Server::new_async().await;
+        let b = client(&server.url(), &safe(0xad).to_ascii_lowercase());
+        let rpc = mock_nonce(&mut server, 8, 3).await;
+        let post = server
+            .mock("POST", "/submit")
+            .match_body(Matcher::PartialJson(serde_json::json!({"nonce":"8"})))
+            .with_body(ACCEPTED)
+            .expect(1)
+            .create_async()
+            .await;
+        {
+            let first = submit(&a, "7");
+            tokio::pin!(first);
+            tokio::select! {
+                result = &mut first => panic!("unexpected result: {result:?}"),
+                () = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    socket.read_exact(&mut [0; 1]).await.unwrap();
+                    assert_uncertain(submit(&b, "7").await.unwrap_err(), "7");
+                } => {}
+            }
+        }
+        drop(a);
+        initial.assert_async().await;
+        assert_eq!(b.get_nonce().await.unwrap(), "8");
+        assert_uncertain(submit(&b, "6").await.unwrap_err(), "7");
+        assert_uncertain(submit(&b, "8").await.unwrap_err(), "7");
+        assert!(b.reconcile_submission("6").await.is_err());
+        b.reconcile_submission("7").await.unwrap();
+        assert!(submit(&b, "7").await.is_err());
+        submit(&b, "8").await.unwrap();
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_dispatch_is_not_retryable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 3, 1).await;
+        let mut a = client(&server.url(), &safe(0xae));
+        a.submit_url = format!("{url}/submit").into();
+        let (result, ()) = tokio::join!(submit(&a, "3"), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0; 1]).await.unwrap();
+        });
+        assert_uncertain(result.unwrap_err(), "3");
+        drop(listener);
+        assert_uncertain(submit(&a, "3").await.unwrap_err(), "3");
+        rpc.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn local_failures_do_not_reserve_or_block_other_safes() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 0, 3).await;
+        let post = server
+            .mock("POST", "/submit")
+            .match_body(Matcher::PartialJson(serde_json::json!({"nonce":"0"})))
+            .with_body(ACCEPTED)
+            .expect(2)
+            .create_async()
+            .await;
+        let mut a = client(&server.url(), &safe(0xbd));
+        let b = client(&server.url(), &safe(0xbe));
+        let to = CTF_COLLATERAL_ADAPTER;
+        let signature = a.sign_safe_tx(to, "0x00", U256::ZERO).await.unwrap();
+        let invalid_v = format!("{}00", &signature[..130]);
+        let zero_s = format!("{}{}1f", &signature[..66], "00".repeat(32));
+        let out_of_range = format!("0x{}1b", "ff".repeat(64));
+        for (target, data, nonce, sig) in [
+            (to, "0x00", "", signature.as_str()),
+            (to, "0x00", "-1", &signature),
+            ("0x01", "0x00", "0", &signature),
+            (to, "0xgg", "0", &signature),
+            (to, "0x0", "0", &signature),
+            (to, "00", "0", &signature),
+            (to, "0x00", "0", ""),
+            (to, "0x00", "0", "0x01"),
+            (to, "0x00", "0", &invalid_v),
+            (to, "0x00", "0", &zero_s),
+            (to, "0x00", "0", &out_of_range),
+        ] {
+            assert!(a.submit_to_relayer(target, data, nonce, sig).await.is_err());
+        }
+        a.relayer_api_key = "bad\nheader".into();
+        assert!(submit(&a, "0").await.is_err());
+        a.relayer_api_key = "test".into();
+        submit(&a, "0").await.unwrap();
+        submit(&b, "0").await.unwrap();
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn raw_nonce_must_match_current_chain_on_cold_and_warm_clients() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 7, 3).await;
+        let post = server
+            .mock("POST", "/submit")
+            .match_body(Matcher::PartialJson(serde_json::json!({"nonce":"7"})))
+            .with_body(ACCEPTED)
+            .expect(1)
+            .create_async()
+            .await;
+        let a = client(&server.url(), &safe(0xc0));
+        assert!(submit(&a, "9").await.is_err());
+        assert!(submit(&a, "6").await.is_err());
+        assert!(submit(&a, "8").await.is_err());
+        submit(&a, "7").await.unwrap();
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn stale_reconciliation_cannot_rewind_observations_during_uncertainty() {
+        let mut server = Server::new_async().await;
+        let initial = mock_nonce(&mut server, 5, 1).await;
+        let failure = server
+            .mock("POST", "/submit")
+            .with_status(503)
+            .create_async()
+            .await;
+        let wallet = safe(0xc1);
+        let a = client(&server.url(), &wallet);
+        assert_uncertain(submit(&a, "5").await.unwrap_err(), "5");
+        initial.assert_async().await;
+        failure.assert_async().await;
+
+        let mut latest = Server::new_async().await;
+        let advanced = mock_nonce(&mut latest, 9, 2).await;
+        let post = latest
+            .mock("POST", "/submit")
+            .match_body(Matcher::PartialJson(serde_json::json!({"nonce":"9"})))
+            .with_body(ACCEPTED)
+            .create_async()
+            .await;
+        let b = client(&latest.url(), &wallet);
+        assert_eq!(b.get_nonce().await.unwrap(), "9");
+        assert_uncertain(submit(&b, "9").await.unwrap_err(), "5");
+
+        let mut lagging = Server::new_async().await;
+        let stale = mock_nonce(&mut lagging, 6, 2).await;
+        let c = client(&lagging.url(), &wallet);
+        c.reconcile_submission("5").await.unwrap();
+        assert!(submit(&c, "6").await.is_err());
+        assert!(c.split_position(CONDITION, 1, false).await.is_err());
+        submit(&b, "9").await.unwrap();
+        stale.assert_async().await;
+        advanced.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn malformed_rpc_result_cannot_release_an_uncertain_submission() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 7, 1).await;
+        let post = server
+            .mock("POST", "/submit")
+            .with_status(503)
+            .create_async()
+            .await;
+        let wallet = safe(0xc2);
+        let a = client(&server.url(), &wallet);
+        assert_uncertain(submit(&a, "7").await.unwrap_err(), "7");
+        for malformed in ["ff".to_string(), "f".repeat(65), "g".repeat(64)] {
+            let mut invalid = Server::new_async().await;
+            let response = invalid
+                .mock("POST", "/rpc")
+                .with_body(format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":"0x{malformed}"}}"#
+                ))
+                .create_async()
+                .await;
+            let b = client(&invalid.url(), &wallet);
+            assert!(b.reconcile_submission("7").await.is_err());
+            assert_uncertain(submit(&a, "7").await.unwrap_err(), "7");
+            response.assert_async().await;
+        }
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn late_completion_cannot_clear_a_new_attempt_at_the_same_nonce() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 4, 1).await;
+        let a = client(&server.url(), &safe(0xc4));
+        let nonce = a.observe_nonce().await.unwrap();
+        let first = a.reserve_nonce(nonce).unwrap();
+        assert!(a.finish_submission(first, None));
+        a.reserve_nonce(nonce).unwrap();
+        // A reconciliation started during the failed connection returns after a retry.
+        assert!(!a.finish_submission(first, None));
+        assert_uncertain(submit(&a, "4").await.unwrap_err(), "4");
+        rpc.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn connection_refused_leaves_the_same_nonce_available() {
+        // Keep the local port bound but not listening so another test cannot claim it.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 4, 2).await;
+        let post = server
+            .mock("POST", "/submit")
+            .with_body(ACCEPTED)
+            .create_async()
+            .await;
+        let wallet = safe(0xc3);
+        let mut a = client(&server.url(), &wallet);
+        a.submit_url = format!("http://{}/submit", socket.local_addr().unwrap()).into();
+        assert!(matches!(
+            submit(&a, "4").await,
+            Err(PolyfillError::Network { .. })
+        ));
+        let b = client(&server.url(), &wallet);
+        submit(&b, "4").await.unwrap();
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn non_success_and_invalid_acknowledgements_stay_reserved() {
+        for (tag, status, body) in [
+            (0xaf, 503, "private response"),
+            (0xba, 200, "malformed"),
+            (0xbb, 200, r#"{"transactionID":" ","state":"STATE_NEW"}"#),
+            (
+                0xbc,
+                200,
+                r#"{"transactionID":"tx","state":"STATE_FAILED"}"#,
+            ),
+        ] {
+            let mut server = Server::new_async().await;
+            let rpc = mock_nonce(&mut server, 5, 2).await;
+            let post = server
+                .mock("POST", "/submit")
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let a = client(&server.url(), &safe(tag));
+            let b = client(&server.url(), &safe(tag).to_ascii_lowercase());
+            assert_uncertain(submit(&a, "5").await.unwrap_err(), "5");
+            assert_uncertain(b.reconcile_submission("5").await.unwrap_err(), "5");
+            assert_uncertain(submit(&b, "5").await.unwrap_err(), "5");
+            assert_uncertain(
+                b.merge_positions(CONDITION, 1, false).await.unwrap_err(),
+                "5",
+            );
+            rpc.assert_async().await;
+            post.assert_async().await;
+        }
     }
 }

@@ -129,6 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create client with API credentials only (no private key needed for custodial trading)
     let mut client = ClobClient::new("https://clob.polymarket.com");
     client.set_api_creds(api_creds);
+    let http = client.http_client();
 
     println!("✅ Client configured for custodial API trading");
 
@@ -141,8 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let market_times = measure_multiple_runs("Market Data Fetch", 10, || async {
         // Use raw HTTP call to avoid type parsing issues for benchmarking
-        let response = client
-            .http_client
+        let response = http
             .get(format!(
                 "{}/sampling-markets?next_cursor=MA==",
                 client.base_url
@@ -172,8 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let simplified_times = measure_multiple_runs("Simplified Markets", 10, || async {
         // Use raw HTTP call to avoid type parsing issues for benchmarking
-        let response = client
-            .http_client
+        let response = http
             .get(format!(
                 "{}/simplified-markets?next_cursor=MA==",
                 client.base_url
@@ -203,8 +202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let batch_times = measure_multiple_runs("Batch Market Requests", 3, || async {
         // Make two sequential requests to test connection reuse
-        let response1 = client
-            .http_client
+        let response1 = http
             .get(format!(
                 "{}/sampling-markets?next_cursor=MA==",
                 client.base_url
@@ -219,8 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Box::new(std::io::Error::other(e.to_string())) as Box<dyn std::error::Error>
         })?;
 
-        let response2 = client
-            .http_client
+        let response2 = http
             .get(format!(
                 "{}/simplified-markets?next_cursor=MA==",
                 client.base_url

@@ -4,7 +4,7 @@
 //! for clear error handling in trading environments where fast error recovery
 //! is critical.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 
 /// Main error type for the Polymarket client
@@ -28,6 +28,15 @@ pub enum PolyfillError {
         status: u16,
         message: String,
         error_code: Option<String>,
+        /// Original Retry-After header (delay seconds or HTTP date), if provided.
+        retry_after: Option<String>,
+    },
+
+    /// The relayer may have accepted this write. Reconcile its outcome before resubmitting.
+    #[error("Relayer submission outcome unknown for nonce {nonce}; reconcile before retrying")]
+    IndeterminateSubmission {
+        /// Safe transaction nonce used in the submitted request.
+        nonce: String,
     },
 
     /// Authentication/authorization errors
@@ -123,6 +132,8 @@ pub enum OrderErrorKind {
     ExecutionFailed,
     SizeConstraint,
     PriceConstraint,
+    /// The book lacks enough depth to fill the order, independent of wallet balance.
+    InsufficientLiquidity,
 }
 
 /// Market data error subcategories
@@ -149,32 +160,38 @@ impl PolyfillError {
     /// Check if this error is retryable
     pub fn is_retryable(&self) -> bool {
         match self {
-            PolyfillError::Network { .. } => true,
-            PolyfillError::Api { status, .. } => {
-                // 5xx errors are typically retryable
-                *status >= 500 && *status < 600
-            },
-            PolyfillError::Timeout { .. } => true,
-            PolyfillError::RateLimit { .. } => true,
-            PolyfillError::Stream { kind, .. } => {
-                matches!(
-                    kind,
-                    StreamErrorKind::ConnectionLost | StreamErrorKind::Reconnecting
-                )
-            },
-            _ => false,
+            Self::Network { .. } | Self::Timeout { .. } | Self::RateLimit { .. } => true,
+            // Transient does not imply that replaying an unconfirmed write is safe.
+            Self::Api { status, .. } => matches!(*status, 425 | 429 | 500..=599),
+            Self::Stream { kind, .. } => matches!(
+                kind,
+                StreamErrorKind::ConnectionLost | StreamErrorKind::Reconnecting
+            ),
+            Self::IndeterminateSubmission { .. }
+            | Self::UnsupportedProtocolVersion(_)
+            | Self::Auth { .. }
+            | Self::Order { .. }
+            | Self::MarketData { .. }
+            | Self::Config { .. }
+            | Self::Parse { .. }
+            | Self::Validation { .. }
+            | Self::Internal { .. } => false,
         }
     }
 
-    /// Get suggested retry delay
+    /// Return the suggested delay, saturating oversized Retry-After values so callers
+    /// can reject them against their retry budget rather than ignoring the hint.
     pub fn retry_delay(&self) -> Option<Duration> {
         match self {
             PolyfillError::Network { .. } => Some(Duration::from_millis(100)),
-            PolyfillError::Api { status, .. } => {
-                if *status >= 500 {
-                    Some(Duration::from_millis(500))
-                } else {
-                    None
+            PolyfillError::Api { retry_after, .. } => {
+                let hint = retry_after.as_deref()?.trim();
+                match hint.parse::<u64>() {
+                    Ok(seconds) => Some(Duration::from_secs(seconds)),
+                    Err(err) if err.kind() == &std::num::IntErrorKind::PosOverflow => {
+                        Some(Duration::MAX)
+                    },
+                    Err(_) => retry_date_delay(hint, SystemTime::now()),
                 }
             },
             PolyfillError::Timeout { .. } => Some(Duration::from_millis(50)),
@@ -182,20 +199,35 @@ impl PolyfillError {
                 retry_after.or(Some(Duration::from_secs(1)))
             },
             PolyfillError::Stream { .. } => Some(Duration::from_millis(250)),
-            _ => None,
+            Self::IndeterminateSubmission { .. }
+            | Self::UnsupportedProtocolVersion(_)
+            | Self::Auth { .. }
+            | Self::Order { .. }
+            | Self::MarketData { .. }
+            | Self::Config { .. }
+            | Self::Parse { .. }
+            | Self::Validation { .. }
+            | Self::Internal { .. } => None,
         }
     }
 
     /// Check if this is a critical error that should stop trading
     pub fn is_critical(&self) -> bool {
         match self {
-            PolyfillError::Auth { .. } => true,
-            PolyfillError::Config { .. } => true,
-            PolyfillError::Internal { .. } => true,
-            PolyfillError::Order { kind, .. } => {
-                matches!(kind, OrderErrorKind::InsufficientBalance)
-            },
-            _ => false,
+            Self::IndeterminateSubmission { .. }
+            | Self::Auth { .. }
+            | Self::Config { .. }
+            | Self::Internal { .. } => true,
+            Self::Order { kind, .. } => matches!(kind, OrderErrorKind::InsufficientBalance),
+            Self::UnsupportedProtocolVersion(_)
+            | Self::Network { .. }
+            | Self::Api { .. }
+            | Self::MarketData { .. }
+            | Self::Parse { .. }
+            | Self::Timeout { .. }
+            | Self::RateLimit { .. }
+            | Self::Stream { .. }
+            | Self::Validation { .. } => false,
         }
     }
 
@@ -204,6 +236,7 @@ impl PolyfillError {
         match self {
             PolyfillError::Network { .. } => "network",
             PolyfillError::Api { .. } => "api",
+            PolyfillError::IndeterminateSubmission { .. } => "indeterminate_submission",
             PolyfillError::Auth { .. } => "auth",
             PolyfillError::Order { .. } => "order",
             PolyfillError::MarketData { .. } => "market_data",
@@ -218,6 +251,11 @@ impl PolyfillError {
             PolyfillError::Internal { .. } => "internal",
         }
     }
+}
+
+fn retry_date_delay(hint: &str, now: SystemTime) -> Option<Duration> {
+    let date = httpdate::parse_http_date(hint).ok()?;
+    Some(date.duration_since(now).unwrap_or_default())
 }
 
 // Convenience constructors
@@ -237,6 +275,7 @@ impl PolyfillError {
             status,
             message: message.into(),
             error_code: None,
+            retry_after: None,
         }
     }
 
@@ -338,8 +377,16 @@ impl From<reqwest::Error> for PolyfillError {
                 duration: Duration::from_secs(30), // default timeout
                 operation: "HTTP request".to_string(),
             }
-        } else if err.is_connect() || err.is_request() {
-            PolyfillError::network("HTTP request failed", err)
+        } else if let Some(status) = err.status() {
+            Self::api(
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("HTTP request failed"),
+            )
+        } else if err.is_decode() {
+            // Serde may quote an echoed credential in the source, even without the URL.
+            Self::parse("HTTP response decoding failed", None)
+        } else if err.is_connect() || err.is_request() || err.is_body() {
+            Self::network("HTTP request failed", err.without_url())
         } else {
             PolyfillError::internal("Unexpected reqwest error", err)
         }
@@ -392,10 +439,15 @@ impl Clone for PolyfillError {
                 status,
                 message,
                 error_code,
+                retry_after,
             } => PolyfillError::Api {
                 status: *status,
                 message: message.clone(),
                 error_code: error_code.clone(),
+                retry_after: retry_after.clone(),
+            },
+            Self::IndeterminateSubmission { nonce } => Self::IndeterminateSubmission {
+                nonce: nonce.clone(),
             },
             PolyfillError::Auth { message, kind } => PolyfillError::Auth {
                 message: message.clone(),
@@ -448,3 +500,83 @@ impl Clone for PolyfillError {
 
 /// Result type alias for convenience
 pub type Result<T> = std::result::Result<T, PolyfillError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_dates_accept_all_http_formats_and_clamp_expired_dates() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        for hint in [
+            "Wed, 01 Jan 2025 00:00:07 GMT",
+            "Wednesday, 01-Jan-25 00:00:07 GMT",
+            "Wed Jan  1 00:00:07 2025",
+        ] {
+            assert_eq!(retry_date_delay(hint, now), Some(Duration::from_secs(7)));
+        }
+        assert_eq!(
+            retry_date_delay("Tue, 31 Dec 2024 23:59:59 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_date_delay("invalid", now), None);
+    }
+
+    #[test]
+    fn retry_seconds_preserve_the_server_floor_even_on_overflow() {
+        for (hint, expected) in [
+            (" 7 ", Duration::from_secs(7)),
+            ("18446744073709551616", Duration::MAX),
+        ] {
+            let err = PolyfillError::Api {
+                status: 429,
+                message: String::new(),
+                error_code: None,
+                retry_after: Some(hint.to_owned()),
+            };
+            assert_eq!(err.retry_delay(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn reqwest_status_and_decode_errors_have_distinct_retry_policies() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/")
+            .with_status(503)
+            .with_body(r#""credential-sentinel""#)
+            .create_async()
+            .await;
+        let response = reqwest::get(server.url()).await.unwrap();
+
+        let status = PolyfillError::from(response.error_for_status_ref().unwrap_err());
+        assert!(matches!(status, PolyfillError::Api { status: 503, .. }));
+        assert!(status.is_retryable());
+
+        let decode = PolyfillError::from(response.json::<u64>().await.unwrap_err());
+        assert!(matches!(decode, PolyfillError::Parse { source: None, .. }));
+        assert!(!format!("{decode:?} {decode}").contains("credential-sentinel"));
+        assert!(!decode.is_retryable());
+    }
+
+    #[test]
+    fn insufficient_balance_still_stops_trading() {
+        let error = PolyfillError::order("Insufficient funds", OrderErrorKind::InsufficientBalance);
+        assert!(error.is_critical());
+    }
+
+    #[test]
+    fn uncertain_submissions_require_reconciliation_instead_of_retry() {
+        let err = PolyfillError::IndeterminateSubmission {
+            nonce: "42".to_owned(),
+        };
+        assert!(err.is_critical());
+        assert!(!err.is_retryable());
+        assert_eq!(err.retry_delay(), None);
+        assert_eq!(err.category(), "indeterminate_submission");
+        assert!(matches!(
+            err.clone(),
+            PolyfillError::IndeterminateSubmission { nonce } if nonce == "42"
+        ));
+    }
+}

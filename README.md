@@ -132,20 +132,31 @@ All benchmarks use identical testing methodology and are reproducible on any mac
 
 **Basic Trading Bot:**
 ```rust
-use polyfill_rs::{ClobClient, OrderArgs, Side, OrderType};
+use polyfill_rs::{CancelScope, ClobClient, OrderArgs, Side};
 use rust_decimal_macros::dec;
 
-let client = ClobClient::with_l2_headers(host, private_key, chain_id, api_creds);
+let wallet = polyfill_rs::Wallet::Deposit(deposit_address);
+let client = ClobClient::with_l2_headers(host, private_key, chain_id, wallet, api_creds)?;
 
-// Create and submit order
-let order_args = OrderArgs::new("token_id", dec!(0.75), dec!(100.0), Side::BUY);
-let options = polyfill_rs::OrderOptions::new(polyfill_rs::OrderProtocol::Ctf);
+// Validate the token and use the market's version, tick and minimum share size.
+let market = client.get_clob_market_info(condition_id).await?;
+let options = market.order_options(condition_id, token_id)?;
+let order_args = OrderArgs::new(token_id, dec!(0.75), dec!(100), Side::BUY);
 let result = client.create_and_post_order(&order_args, &options).await?;
+let order_id = result["orderID"].as_str().filter(|id| !id.is_empty())
+    .ok_or("Order submission not confirmed")?;
+
+// To cancel this order, check the per-order outcome, not just the HTTP status.
+let outcome = client.cancel(CancelScope::Order(order_id)).await?;
+if !outcome.is_canceled(order_id) {
+    return Err(format!("Cancellation not confirmed: {outcome:?}").into());
+}
 ```
 
 Polymarket applies fees at match time. Signed orders do not include fee information; query
 `client.get_clob_market_info(condition_id).await?.fee_details` when you need fee parameters for
-estimation or simulation.
+estimation or simulation. A missing schedule is unknown, not zero. Pass shares, not USD, to
+`calculate_fee(shares, price, &schedule, FeeRole::Taker)?`.
 
 API-only users must wrap USDC.e into pUSD through Polymarket's Collateral Onramp before trading.
 This crate exposes the V2 contract addresses only; it does not include an onchain provider or wrap
@@ -153,17 +164,18 @@ helper.
 
 **High-Frequency Market Making:**
 ```rust
-use polyfill_rs::{OrderBookImpl, WebSocketStream};
+use polyfill_rs::{OrderBookImpl, Side};
 
-// Real-time order book with fixed-point optimizations
-let mut book = OrderBookImpl::new("token_id".to_string(), 100);
-let mut stream = WebSocketStream::new("wss://ws-subscriptions-clob.polymarket.com").await?;
-
-// Process thousands of updates per second
-while let Some(update) = stream.next().await {
-    book.apply_delta_fast(&update.into())?;
-    let spread = book.spread_fast(); // Returns in ticks for maximum speed
+// Build a local book from an initial snapshot before processing live updates.
+let snapshot = client.get_order_book(token_id).await?;
+let mut book = OrderBookImpl::new(token_id.to_owned(), 100);
+for bid in snapshot.bids {
+    book.apply_level(Side::BUY, bid.price, bid.size)?;
 }
+for ask in snapshot.asks {
+    book.apply_level(Side::SELL, ask.price, ask.size)?;
+}
+let spread = book.spread_fast(); // Returns in ticks
 ```
 
 ## How It Works
@@ -191,7 +203,7 @@ let impact = book.calculate_market_impact(Side::BUY, Decimal::from(1000));
 Implements linear and square-root market impact models with parameterizable liquidity curves. Includes circuit breakers for adverse selection protection and maximum drawdown controls.
 
 ### Market Data Infrastructure
-Fault-tolerant WebSocket implementation with sequence gap detection and automatic recovery. Exponential backoff with jitter prevents thundering herd reconnection patterns. Message ordering guarantees maintained across reconnection boundaries.
+Public CLOB streams expose market events and peer close details. Your application controls retries and rebuilds its book from fresh snapshots after a disconnect.
 
 ### Protocol Layer
 EIP-712 signature validation, HMAC-SHA256 authentication, and adaptive rate limiting with token bucket algorithms. Request pipelining and connection pooling optimized for co-located deployment patterns.
@@ -240,12 +252,12 @@ client.prewarm_connections().await?;
 #### **Request Batching & Parallelization**
 ```rust
 // Sequential requests (slow)
-for token_id in token_ids {
-    let price = client.get_price(&token_id).await?;
+for token_id in &token_ids {
+    let price = client.get_price(token_id, Side::BUY).await?;
 }
 
 // Parallel requests (200% faster)
-let futures = token_ids.iter().map(|id| client.get_price(id));
+let futures = token_ids.iter().map(|id| client.get_price(id, Side::BUY));
 let prices = futures_util::future::join_all(futures).await;
 ```
 
@@ -300,34 +312,37 @@ Missing or unsupported versions must not fall back to CTF.
 
 ```rust
 use polyfill_rs::{ClobClient, OrderArgs, Side};
-use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 
-// Same initialization as before
+// Select Eoa only when the signing key holds the funds itself.
 let mut client = ClobClient::with_l1_headers(
     "https://clob.polymarket.com",
-    "your_private_key",
+    &std::env::var("PRIVATE_KEY")?,
     137,
-);
+    polyfill_rs::Wallet::Eoa,
+)?;
 
-// Same API calls
-let api_creds = client.create_or_derive_api_key(None).await?;
+// Nonce defaults to zero. Call set_credential_nonce before changing credential sets.
+let api_creds = client.create_or_derive_api_key().await?;
 client.set_api_creds(api_creds);
 
-// Same order creation
-let order_args = OrderArgs::new(
-    "token_id",
-    Decimal::from_str("0.75")?,
-    Decimal::from_str("100.0")?,
-    Side::BUY,
-);
-
-let options = polyfill_rs::OrderOptions::new(polyfill_rs::OrderProtocol::Ctf);
+let market = client.get_clob_market_info(condition_id).await?;
+let options = market.order_options(condition_id, token_id)?;
+let order_args = OrderArgs::new(token_id, dec!(0.75), dec!(100), Side::BUY);
 let result = client.create_and_post_order(&order_args, &options).await?;
+let order_id = result["orderID"].as_str().filter(|id| !id.is_empty())
+    .ok_or("Order submission not confirmed")?;
 ```
 
+Limit orders use shares. For an immediate BUY, set `options.minimum_market_buy_cash` to
+the applicable USD minimum and pass `MarketOrderArgs { token_id, amount, max_price }` to
+`client.create_market_order(&args, &options).await?`. `amount` is USD in whole cents;
+`max_price` caps signed USD per share after rounding. Submit with `OrderType::FOK` or
+`OrderType::FAK`, not a resting order type.
+
 Order creation does not accept or serialize fees. Fee parameters come from
-`get_clob_market_info(condition_id).fee_details` and are only needed for local estimates; the
-protocol applies fees when orders match.
+`client.get_clob_market_info(condition_id).await?.fee_details` and are only needed for local
+estimates; the protocol applies fees when orders match.
 
 The difference is sub-microsecond order book operations and deterministic latency profiles.
 
@@ -336,24 +351,27 @@ The difference is sub-microsecond order book operations and deterministic latenc
 Here's where it gets interesting. You can track live order books for multiple tokens:
 
 ```rust
-use polyfill_rs::{OrderBookManager, OrderDelta, Side};
+use polyfill_rs::{Exchange, OrderBookManager, OrderDelta, Side};
+use rust_decimal_macros::dec;
 
-let mut book_manager = OrderBookManager::new(50); // Keep top 50 price levels
+let book_manager = OrderBookManager::new(50); // Keep top 50 price levels
+let exchange = Exchange::Polymarket;
+book_manager.get_or_create_book(exchange, "market_token").await;
 
 // This is what happens when you get a WebSocket update
 let delta = OrderDelta {
     token_id: "market_token".to_string(),
     timestamp: chrono::Utc::now(),
     side: Side::BUY,
-    price: Decimal::from_str("0.75")?,
-    size: Decimal::from_str("100.0")?,  // 0 means remove this price level
+    price: dec!(0.75),
+    size: dec!(100), // 0 means remove this price level
     sequence: 1,
 };
 
-book_manager.apply_delta(delta)?;  // This is now super fast
+book_manager.apply_delta(exchange, delta).await?;
 
-// Get current market state
-let book = book_manager.get_book("market_token")?;
+// Get a local copy for analytics
+let book = book_manager.get_or_create_book(exchange, "market_token").await;
 let spread = book.spread();           // How tight is the market?
 let mid_price = book.mid_price();     // Fair value estimate
 let best_bid = book.best_bid();       // Highest buy price
@@ -367,20 +385,21 @@ The `apply_delta` operation now executes in constant time with predictable cache
 Before you place a big order, you probably want to know what it'll cost you:
 
 ```rust
-use polyfill_rs::FillEngine;
+use polyfill_rs::{types::MarketOrderRequest, FillEngine, Side};
+use rust_decimal_macros::dec;
 
 let mut fill_engine = FillEngine::new(
-    Decimal::from_str("0.001")?, // minimum fill size
-    Decimal::from_str("0.02")?,  // max slippage: 2%
-    10,                          // simulation fee in basis points
+    dec!(0.001), // minimum fill size
+    dec!(0.02),  // max slippage: 2%
+    10,          // simulation fee in basis points
 );
 
 // Simulate buying $1000 worth
 let order = MarketOrderRequest {
     token_id: "market_token".to_string(),
     side: Side::BUY,
-    amount: Decimal::from_str("1000.0")?,
-    slippage_tolerance: Some(Decimal::from_str("0.005")?), // 0.5%
+    amount: dec!(1000),
+    slippage_tolerance: Some(dec!(0.005)), // 0.5%
     client_id: None,
 };
 
@@ -390,58 +409,61 @@ println!("If you bought $1000 worth right now:");
 println!("- Average price: ${}", result.average_price);
 println!("- Total tokens: {}", result.total_size);
 println!("- Fees: ${}", result.fees);
-println!("- Market impact: {}%", result.impact_pct * 100);
+if let Some(impact) = book.calculate_market_impact(order.side, result.total_size) {
+    println!("- Market impact: {}%", impact.impact_pct);
+}
 ```
 
 This tells you exactly what would happen without actually placing the order. Super useful for position sizing.
 
 ### WebSocket Streaming (The Fun Part)
 
-Here's how you connect to live market data. The library handles all the annoying reconnection stuff:
+Public order books need no credentials. Pass asset IDs and request an initial snapshot with `true`.
+Keep polling: the market stream sends text `PING` every ten seconds and consumes text `PONG`.
+WebSocket control frames are separate from this heartbeat.
 
 ```rust
-use polyfill_rs::{WebSocketStream, StreamManager};
+use futures::StreamExt;
+use polyfill_rs::{CloseDisposition, StreamMessage, WebSocketStream};
+use std::time::Duration;
 
-let mut stream = WebSocketStream::new("wss://clob.polymarket.com/ws");
-
-// Set up authentication (you'll need API credentials)
-let auth = WssAuth {
-    address: "your_eth_address".to_string(),
-    signature: "your_signature".to_string(),
-    timestamp: chrono::Utc::now().timestamp() as u64,
-    nonce: "random_nonce".to_string(),
-};
-stream = stream.with_auth(auth);
-
-// Subscribe to specific markets
-stream.subscribe_market_channel(vec!["token_id_1".to_string(), "token_id_2".to_string()]).await?;
-
-// Process live updates
-while let Some(message) = stream.next().await {
-    match message? {
-        StreamMessage::MarketBookUpdate { data } => {
-            // This is where the fast order book updates happen
-            book_manager.apply_delta_fast(data)?;
+let mut stream = WebSocketStream::new("wss://ws-subscriptions-clob.polymarket.com/ws/market");
+let mut delay = Duration::from_secs(1);
+'connect: loop {
+    stream.subscribe_public_orderbook(vec!["token_id_1".into(), "token_id_2".into()], true).await?;
+    while let Some(message) = stream.next().await {
+        match message? {
+            StreamMessage::Market { data } => {
+                println!("{:?}: {:?}", data.event_type, data.asset_id);
+            }
+            StreamMessage::Closed { close, disposition } => match disposition {
+                CloseDisposition::Retry => break,
+                CloseDisposition::Resolved => break 'connect,
+                CloseDisposition::Review => {
+                    eprintln!("Review close {:?}: {}", close.code, close.reason);
+                    break 'connect;
+                }
+            },
+            _ => {}
         }
-        StreamMessage::MarketTrade { data } => {
-            println!("Trade: {} tokens at ${}", data.size, data.price);
-        }
-        StreamMessage::Heartbeat { .. } => {
-            // Connection is alive
-        }
-        _ => {}
     }
+    tokio::time::sleep(delay).await;
+    delay = (delay * 2).min(Duration::from_secs(60));
 }
 ```
 
-The stream automatically reconnects when it drops. You just keep processing messages.
+Use a separate connection for authenticated USER subscriptions. `unsubscribe_async` takes
+asset IDs on the public socket and condition IDs on the USER socket. Removing all IDs does
+not switch channels.
 
 ### Example: Simple Spread Trading Bot
 
 Here's a basic bot that looks for wide spreads and tries to capture them:
 
 ```rust
-use polyfill_rs::{ClobClient, OrderBookManager, FillEngine};
+use polyfill_rs::{ClobClient, Exchange, OrderBookManager, Result, Side};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 
 struct SpreadBot {
     client: ClobClient,
@@ -452,7 +474,7 @@ struct SpreadBot {
 
 impl SpreadBot {
     async fn check_opportunity(&mut self, token_id: &str) -> Result<bool> {
-        let book = self.book_manager.get_book(token_id)?;
+        let book = self.book_manager.get_or_create_book(Exchange::Polymarket, token_id).await;
         
         // Get current market state
         let spread_pct = book.spread_pct().unwrap_or_default();
@@ -466,7 +488,7 @@ impl SpreadBot {
             // Check if our order size would move the market too much
             let impact = book.calculate_market_impact(Side::BUY, self.position_size);
             if let Some(impact) = impact {
-                if impact.impact_pct < Decimal::from_str("0.01")? { // < 1% impact
+                if impact.impact_pct < dec!(0.01) { // < 1% impact
                     return Ok(true);
                 }
             }
@@ -511,19 +533,11 @@ Why this matters: Each price level takes memory, but 90% of trading happens in t
 
 ### WebSocket Reconnection
 
-The defaults are pretty good, but you can tune them:
-
-```rust
-let reconnect_config = ReconnectConfig {
-    max_retries: 5,                                    // Give up after 5 attempts
-    base_delay: Duration::from_secs(1),               // Start with 1 second delay
-    max_delay: Duration::from_secs(60),               // Cap at 1 minute
-    backoff_multiplier: 2.0,                          // Double delay each time
-};
-
-let stream = WebSocketStream::new("wss://clob.polymarket.com/ws")
-    .with_reconnect_config(reconnect_config);
-```
+`WebSocketStream` does not reconnect automatically. A peer close yields one `Closed`
+event, then EOF. Code 1013 suggests retry; code 1000 also suggests retry unless all
+subscribed assets resolved. The example above backs off on `Retry` or bare EOF and
+propagates connection, read and decoding errors to its caller. Discard old book state
+before processing snapshots from a new connection.
 
 ### Memory Usage
 
@@ -531,7 +545,7 @@ If you're tracking lots of tokens, you might want to clean up stale books:
 
 ```rust
 // Remove books that haven't updated in 5 minutes
-let removed = book_manager.cleanup_stale_books(Duration::from_secs(300))?;
+let removed = book_manager.cleanup_stale_books(Duration::from_secs(300)).await;
 println!("Cleaned up {} stale order books", removed);
 ```
 

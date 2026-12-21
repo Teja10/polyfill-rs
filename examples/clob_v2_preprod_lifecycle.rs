@@ -1,15 +1,28 @@
-use alloy_primitives::B256;
-use polyfill_rs::errors::OrderErrorKind;
-use polyfill_rs::types::{ApiCredentials, PostOrder};
-use polyfill_rs::{ClobClient, OrderArgs, OrderType, PolyfillError, Result, Side};
-use serde_json::Value;
+use std::borrow::Cow;
 use std::env;
+use std::future::Future;
 use std::str::FromStr;
 
+use alloy_primitives::B256;
+use polyfill_rs::errors::OrderErrorKind;
+use polyfill_rs::types::{ApiCredentials, CancelResponse, OpenOrder, PostOrder};
+use polyfill_rs::{CancelScope, ClobClient, OrderArgs, OrderType, PolyfillError, Result, Side};
+use serde_json::Value;
+
 const CHAIN_ID: u64 = 137;
+const PREPROD_HOST: &str = "https://clob-v2.polymarket.com";
+
+fn preprod_host(host: &str) -> Result<&'static str> {
+    if host.strip_suffix('/').unwrap_or(host) != PREPROD_HOST {
+        return Err(PolyfillError::config(format!(
+            "Blocked: POLYMARKET_CLOB_HOST must be {PREPROD_HOST}"
+        )));
+    }
+    Ok(PREPROD_HOST)
+}
 
 struct RequiredEnv {
-    host: String,
+    host: &'static str,
     private_key: String,
     api_key: String,
     api_secret: String,
@@ -42,7 +55,7 @@ impl RequiredEnv {
         }
 
         Ok(Self {
-            host: required_env("POLYMARKET_CLOB_HOST")?,
+            host: preprod_host(&required_env("POLYMARKET_CLOB_HOST")?)?,
             private_key: required_env("POLYMARKET_PRIVATE_KEY")?,
             api_key: required_env("POLYMARKET_API_KEY")?,
             api_secret: required_env("POLYMARKET_API_SECRET")?,
@@ -73,12 +86,14 @@ async fn main() -> Result<()> {
         },
     };
 
+    let owner = api_creds.api_key.clone();
     let client = ClobClient::with_l2_headers(
-        &required_env.host,
+        required_env.host,
         &required_env.private_key,
         CHAIN_ID,
-        api_creds.clone(),
-    );
+        polyfill_rs::Wallet::Eoa,
+        api_creds,
+    )?;
 
     let market = client
         .get_clob_market_info(&required_env.condition_id)
@@ -101,45 +116,151 @@ async fn main() -> Result<()> {
         Side::BUY,
     );
     let signed_order = client.create_order(&order_args, 0, &options).await?;
-    let body = PostOrder::new(
-        signed_order.order.clone(),
-        api_creds.api_key.clone(),
-        OrderType::GTC,
-        true,
-    )?;
+    let body = PostOrder::new(signed_order.order.clone(), owner, OrderType::GTC, true)?;
     verify_v2_body(&body)?;
     println!("V1-field absence check: taker=false nonce=false feeRateBps=false");
 
-    let post_response = client
+    // The exchange may accept the order even if the POST response never arrives.
+    let expected_id = signed_order.expected_order_id;
+    println!("posting signed order: order_id={expected_id}");
+    let post = client
         .post_order_with_options(signed_order.order, OrderType::GTC, true)
-        .await?;
-    println!("post response: {}", post_response);
+        .await;
+    finish_order(
+        &expected_id,
+        post,
+        |id| client.get_order(id),
+        |id| client.cancel(CancelScope::Order(id)),
+    )
+    .await
+}
 
-    let order_id = post_response
-        .get("orderID")
-        .and_then(Value::as_str)
-        .ok_or_else(|| PolyfillError::parse("Post response missing orderID", None))?;
-
-    match client.get_order(order_id).await {
-        Ok(order) => println!("query response: {:?}", order),
-        Err(error) => {
-            if let Err(cancel_error) = client.cancel(order_id).await {
-                return Err(PolyfillError::order(
-                    format!(
-                        "query failed after post: {}; cleanup cancel failed: {}",
-                        error, cancel_error
-                    ),
-                    OrderErrorKind::CancellationFailed,
-                ));
-            }
-            return Err(error);
-        },
+// Exchange messages can echo signed requests. Report only known, static descriptions.
+fn rejection_reason(message: &str) -> &'static str {
+    let message = message.to_ascii_lowercase();
+    if message.trim() == "matched" {
+        return "matched";
     }
+    if message.contains("not enough balance / allowance")
+        || message.contains("insufficient balance / allowance")
+    {
+        return "insufficient balance / allowance";
+    }
+    if message.contains("not enough balance") || message.contains("insufficient balance") {
+        return "insufficient balance";
+    }
+    if message.contains("not enough allowance") || message.contains("insufficient allowance") {
+        return "insufficient allowance";
+    }
+    [
+        "insufficient funds",
+        "funding",
+        "invalid signature",
+        "already filled",
+        "already matched",
+        "already canceled or matched",
+        "already canceled",
+        "not found",
+    ]
+    .into_iter()
+    .find(|reason| message.contains(*reason))
+    .unwrap_or("exchange rejection (details withheld)")
+}
 
-    let cancel_response = client.cancel(order_id).await?;
-    println!("cancel response: {}", cancel_response);
+fn request_failure(error: PolyfillError) -> Cow<'static, str> {
+    match error {
+        PolyfillError::Api {
+            status, message, ..
+        } => format!("HTTP {status}: {}", rejection_reason(&message)).into(),
+        PolyfillError::Parse { .. } => "response decoding failed".into(),
+        PolyfillError::Order { kind, .. } => format!("{kind:?}").into(),
+        _ => error.category().into(),
+    }
+}
 
+fn verify_post(response: &Value, expected_id: &str) -> Result<()> {
+    let error_msg = response.get("errorMsg");
+    if response
+        .get("success")
+        .is_some_and(|value| value.as_bool() != Some(true))
+        || error_msg.is_some_and(|value| value.as_str() != Some(""))
+    {
+        let reason = error_msg
+            .and_then(Value::as_str)
+            .map_or("success not confirmed", rejection_reason);
+        return Err(PolyfillError::order(
+            format!("Post rejected for {expected_id}: {reason}"),
+            OrderErrorKind::ExecutionFailed,
+        ));
+    }
+    if response.get("orderID").and_then(Value::as_str) != Some(expected_id) {
+        return Err(PolyfillError::validation(format!(
+            "Post response missing or mismatched orderID; expected {expected_id}"
+        )));
+    }
     Ok(())
+}
+
+async fn finish_order<'a, Q, C>(
+    expected_id: &'a str,
+    post: Result<Value>,
+    query: impl FnOnce(&'a str) -> Q,
+    cancel: impl FnOnce(&'a str) -> C,
+) -> Result<()>
+where
+    Q: Future<Output = Result<OpenOrder>>,
+    C: Future<Output = Result<CancelResponse>>,
+{
+    // Keep early returns inside this block so every POST attempt reaches cleanup.
+    let outcome = async {
+        let response = post.map_err(|error| {
+            PolyfillError::order(
+                format!("Post failed for {expected_id}: {}", request_failure(error)),
+                OrderErrorKind::ExecutionFailed,
+            )
+        })?;
+        verify_post(&response, expected_id)?;
+        let order = query(expected_id).await.map_err(|error| {
+            PolyfillError::order(
+                format!(
+                    "Order {expected_id} lookup failed: {}",
+                    request_failure(error)
+                ),
+                OrderErrorKind::ExecutionFailed,
+            )
+        })?;
+        if order.id != expected_id {
+            return Err(PolyfillError::validation(format!(
+                "Query returned a different order; expected {expected_id}"
+            )));
+        }
+        Ok(())
+    }
+    .await;
+
+    let reason = match cancel(expected_id).await {
+        Ok(response) if response.is_canceled(expected_id) => {
+            outcome?;
+            println!("post response: order_id={expected_id} confirmed=true");
+            println!("query response: order_id={expected_id} confirmed=true");
+            println!("cancel response: order_id={expected_id} confirmed=true");
+            return Ok(());
+        },
+        Ok(response) => response
+            .not_canceled
+            .get(expected_id)
+            .map_or("missing confirmation", |reason| rejection_reason(reason))
+            .into(),
+        Err(error) => request_failure(error),
+    };
+    let cleanup = format!("Cancellation not confirmed for {expected_id}: {reason}");
+    Err(PolyfillError::order(
+        match outcome {
+            Ok(()) => cleanup,
+            Err(error) => format!("{error}; {cleanup}"),
+        },
+        OrderErrorKind::CancellationFailed,
+    ))
 }
 
 fn required_env(name: &str) -> Result<String> {
@@ -149,7 +270,7 @@ fn required_env(name: &str) -> Result<String> {
             "Blocked: missing required env var {}",
             name
         ))),
-        Err(e) => Err(PolyfillError::config(format!("Invalid {}: {}", name, e))),
+        Err(env::VarError::NotUnicode(_)) => Err(PolyfillError::config(format!("Invalid {name}"))),
     }
 }
 
@@ -177,6 +298,155 @@ mod tests {
     use polyfill_rs::{ClobMarketDetails, OrderProtocol};
     use serde::Deserialize;
     use serde_json::json;
+
+    #[test]
+    fn only_the_exact_preprod_origin_is_allowed() {
+        for host in [
+            "https://clob-v2.polymarket.com",
+            "https://clob-v2.polymarket.com/",
+        ] {
+            assert_eq!(preprod_host(host).unwrap(), PREPROD_HOST);
+        }
+        for host in [
+            "https://clob.polymarket.com",
+            "http://clob-v2.polymarket.com",
+            "https://clob-v2.polymarket.com.example.org",
+            "https://clob-v2.polymarket.com@other.example",
+            "https://user@clob-v2.polymarket.com",
+            "https://clob-v2.polymarket.com:443",
+            "https://clob-v2.polymarket.com//",
+            "https://clob-v2.polymarket.com/order",
+            "https://clob-v2.polymarket.com?query",
+            "https://clob-v2.polymarket.com#fragment",
+        ] {
+            assert!(preprod_host(host).is_err(), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_posts_cancel_only_the_signed_id_and_still_fail() {
+        for post in [
+            Err(PolyfillError::parse("lost response", None)),
+            Ok(json!({})),
+            Ok(json!({"orderID": 42})),
+            Ok(json!({"orderID": "unrelated"})),
+            Ok(json!({"orderID": "signed", "success": false})),
+            Ok(json!({"orderID": "signed", "errorMsg": "rejected"})),
+        ] {
+            let mut canceled = None;
+            let result = finish_order(
+                "signed",
+                post,
+                |_| async { panic!("unconfirmed order should not be queried") },
+                |id| {
+                    canceled = Some(id);
+                    std::future::ready(Ok(CancelResponse {
+                        canceled: vec![id.to_owned()],
+                        not_canceled: Default::default(),
+                    }))
+                },
+            )
+            .await;
+            assert_eq!(canceled, Some("signed"));
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_and_cleanup_failures_are_both_reported() {
+        let result = finish_order(
+            "signed",
+            Ok(json!({"orderID": "signed", "success": true, "errorMsg": ""})),
+            |id| async move {
+                assert_eq!(id, "signed");
+                Err(PolyfillError::parse("lookup failed", None))
+            },
+            |id| async move {
+                assert_eq!(id, "signed");
+                Ok(CancelResponse {
+                    canceled: vec!["unrelated".into()],
+                    not_canceled: [(id.to_owned(), "already filled".into())].into(),
+                })
+            },
+        )
+        .await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("lookup failed"));
+        assert!(message.contains("already filled"));
+    }
+
+    #[tokio::test]
+    async fn successful_lookup_does_not_hide_a_cleanup_transport_failure() {
+        let result = finish_order(
+            "signed",
+            Ok(json!({"orderID": "signed"})),
+            |_| async {
+                Ok(OpenOrder {
+                    id: "signed".into(),
+                    status: "LIVE".into(),
+                    market: "market".into(),
+                    original_size: 5.into(),
+                    outcome: "YES".into(),
+                    maker_address: "maker".into(),
+                    owner: "owner".into(),
+                    price: rust_decimal_macros::dec!(0.5),
+                    side: Side::BUY,
+                    size_matched: 0.into(),
+                    asset_id: "asset".into(),
+                    expiration: 0,
+                    created_at: 1,
+                    associate_trades: Vec::new(),
+                    order_type: OrderType::GTC,
+                })
+            },
+            |_| async {
+                Err(PolyfillError::Network {
+                    message: "sensitive request".into(),
+                    source: None,
+                })
+            },
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Cancellation not confirmed for signed: network"));
+        assert!(!format!("{error:?}").contains("sensitive"));
+    }
+
+    #[test]
+    fn balance_and_allowance_metadata_do_not_imply_insufficiency() {
+        assert_eq!(
+            rejection_reason("already matched; balance updated"),
+            "already matched"
+        );
+        assert_eq!(
+            rejection_reason(r#"{"error":"invalid signature","balance":"100"}"#),
+            "invalid signature"
+        );
+        assert_eq!(
+            rejection_reason("allowance updated: sensitive"),
+            "exchange rejection (details withheld)"
+        );
+    }
+
+    #[tokio::test]
+    async fn funding_and_cleanup_failures_exclude_response_payloads() {
+        let result = finish_order(
+            "signed",
+            Ok(json!({
+                "success": false, "errorMsg": "not enough balance / allowance: sensitive"
+            })),
+            |_| async { panic!("rejected order should not be queried") },
+            |_| async { Err(PolyfillError::api(503, "sensitive response")) },
+        )
+        .await;
+        let error = result.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("balance / allowance"));
+        assert!(message.contains("Cancellation not confirmed for signed: HTTP 503"));
+        assert!(!format!("{error:?}").contains("sensitive"));
+    }
 
     #[test]
     fn signing_requires_exact_market_version() {

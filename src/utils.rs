@@ -6,16 +6,10 @@
 use crate::errors::{PolyfillError, Result};
 use ::url::Url;
 use alloy_primitives::{Address, U256};
-use base64::{engine::general_purpose::URL_SAFE, Engine};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
 use rust_decimal::Decimal;
-use serde::Serialize;
-use sha2::Sha256;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// High-precision timestamp utilities
 pub mod time {
@@ -70,41 +64,9 @@ pub mod time {
     }
 }
 
-/// Cryptographic utilities for signing and authentication
+/// Random values for order signing.
 pub mod crypto {
     use super::*;
-
-    /// Build HMAC-SHA256 signature for API authentication
-    pub fn build_hmac_signature<T>(
-        secret: &str,
-        timestamp: u64,
-        method: &str,
-        path: &str,
-        body: Option<&T>,
-    ) -> Result<String>
-    where
-        T: ?Sized + Serialize,
-    {
-        let decoded = URL_SAFE
-            .decode(secret)
-            .map_err(|e| PolyfillError::config(format!("Invalid secret format: {}", e)))?;
-
-        let message = match body {
-            None => format!("{timestamp}{method}{path}"),
-            Some(data) => {
-                let json = serde_json::to_string(data)?;
-                format!("{timestamp}{method}{path}{json}")
-            },
-        };
-
-        let mut mac = HmacSha256::new_from_slice(&decoded)
-            .map_err(|e| PolyfillError::internal("HMAC initialization failed", e))?;
-
-        mac.update(message.as_bytes());
-        let result = mac.finalize();
-
-        Ok(URL_SAFE.encode(result.into_bytes()))
-    }
 
     /// Generate a secure random nonce
     pub fn generate_nonce() -> U256 {
@@ -325,7 +287,7 @@ pub mod math {
 pub mod retry {
     use super::*;
     use std::future::Future;
-    use tokio::time::{sleep, Duration};
+    use tokio::time::{sleep_until, Duration, Instant};
 
     /// Exponential backoff configuration
     #[derive(Debug, Clone)]
@@ -349,53 +311,148 @@ pub mod retry {
         }
     }
 
-    /// Retry a future with exponential backoff
-    pub async fn with_retry<F, Fut, T>(config: &RetryConfig, mut operation: F) -> Result<T>
+    /// Whether replaying an operation after an ambiguous failure is safe.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OperationSafety {
+        /// A transient failure may be retried.
+        ReadOnly,
+        /// A failed response does not prove the write failed. Never replay it.
+        Write,
+    }
+
+    fn retry_wait(config: &RetryConfig, delay: Duration, hint: Duration) -> Option<Duration> {
+        if hint > config.max_delay {
+            return None;
+        }
+        let backoff = if config.jitter {
+            let jitter = 0.95 + rand::random::<f64>() * 0.1;
+            Duration::from_nanos((delay.as_nanos() as f64 * jitter) as u64)
+        } else {
+            delay
+        };
+        Some(backoff.min(config.max_delay).max(hint))
+    }
+
+    /// Run `operation` under `config`, allowing retries only for `ReadOnly` safety.
+    ///
+    /// Returns the first success or the last error if replay is unsafe, the error is
+    /// permanent, attempts are exhausted, or the suggested wait exceeds `max_delay`.
+    /// Zero attempts returns a configuration error without running the operation.
+    pub async fn with_retry<F, Fut, T>(
+        config: &RetryConfig,
+        safety: OperationSafety,
+        mut operation: F,
+    ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let mut delay = config.initial_delay;
-        let mut last_error = None;
+        if config.max_attempts == 0 {
+            return Err(PolyfillError::config("max_attempts must be positive"));
+        }
+        if safety == OperationSafety::Write {
+            return operation().await;
+        }
 
-        for attempt in 0..config.max_attempts {
-            match operation().await {
-                Ok(result) => return Ok(result),
-                Err(err) => {
-                    last_error = Some(err.clone());
+        let mut delay = config.initial_delay.min(config.max_delay);
+        for _ in 1..config.max_attempts {
+            let err = match operation().await {
+                Err(err) if err.is_retryable() => err,
+                result => return result,
+            };
+            let hint = match &err {
+                PolyfillError::Api { .. } => err.retry_delay(),
+                PolyfillError::RateLimit { retry_after, .. } => *retry_after,
+                _ => None,
+            };
+            let Some(wait) = retry_wait(config, delay, hint.unwrap_or_default()) else {
+                return Err(err);
+            };
+            let Some(deadline) = Instant::now().checked_add(wait) else {
+                return Err(err);
+            };
+            sleep_until(deadline).await;
+            delay = Duration::from_nanos((delay.as_nanos() as f64 * config.backoff_factor) as u64)
+                .min(config.max_delay);
+        }
+        operation().await
+    }
 
-                    if !err.is_retryable() || attempt == config.max_attempts - 1 {
-                        return Err(err);
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn server_delay_is_a_floor_not_a_replacement_for_backoff() {
+            let config = RetryConfig {
+                jitter: false,
+                ..RetryConfig::default()
+            };
+            let short = Duration::from_secs(1);
+            let long = Duration::from_secs(3);
+            assert_eq!(retry_wait(&config, short, long), Some(long));
+            assert_eq!(retry_wait(&config, long, short), Some(long));
+        }
+
+        #[tokio::test]
+        async fn transient_errors_only_replay_reads() {
+            let config = RetryConfig {
+                initial_delay: Duration::ZERO,
+                jitter: false,
+                ..RetryConfig::default()
+            };
+            for status in [425, 503] {
+                for safety in [OperationSafety::ReadOnly, OperationSafety::Write] {
+                    let mut calls = 0;
+                    let result = with_retry(&config, safety, || {
+                        calls += 1;
+                        std::future::ready(if calls == 1 {
+                            Err(PolyfillError::api(status, "transient"))
+                        } else {
+                            Ok(())
+                        })
+                    })
+                    .await;
+                    match safety {
+                        OperationSafety::ReadOnly => {
+                            result.unwrap();
+                            assert_eq!(calls, 2);
+                        },
+                        OperationSafety::Write => {
+                            assert!(
+                                matches!(result, Err(PolyfillError::Api { status: actual, .. }) if actual == status)
+                            );
+                            assert_eq!(calls, 1);
+                        },
                     }
-
-                    // Add jitter if enabled
-                    let actual_delay = if config.jitter {
-                        let jitter_factor = rand::random::<f64>() * 0.1; // ±10%
-                        let jitter = 1.0 + (jitter_factor - 0.05);
-                        Duration::from_nanos((delay.as_nanos() as f64 * jitter) as u64)
-                    } else {
-                        delay
-                    };
-
-                    sleep(actual_delay).await;
-
-                    // Exponential backoff
-                    delay = std::cmp::min(
-                        Duration::from_nanos(
-                            (delay.as_nanos() as f64 * config.backoff_factor) as u64,
-                        ),
-                        config.max_delay,
-                    );
-                },
+                }
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            PolyfillError::internal(
-                "Retry loop failed",
-                std::io::Error::other("No error captured"),
-            )
-        }))
+        #[tokio::test]
+        async fn excessive_hints_return_the_original_error_without_replay() {
+            let config = RetryConfig {
+                max_delay: Duration::ZERO,
+                ..RetryConfig::default()
+            };
+            for hint in ["1", "18446744073709551615", "18446744073709551616"] {
+                let mut calls = 0;
+                let result = with_retry(&config, OperationSafety::ReadOnly, || {
+                    calls += 1;
+                    std::future::ready(Err::<(), _>(PolyfillError::Api {
+                        status: 503,
+                        message: "unavailable".into(),
+                        error_code: None,
+                        retry_after: Some(hint.into()),
+                    }))
+                })
+                .await;
+                assert_eq!(calls, 1);
+                assert!(
+                    matches!(result, Err(PolyfillError::Api { retry_after: Some(value), .. }) if value == hint)
+                );
+            }
+        }
     }
 }
 
