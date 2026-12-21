@@ -1261,11 +1261,32 @@ impl ClobClient {
         Ok(books)
     }
 
-    /// Get single order by ID
+    /// Return the order identified by `order_id`, a single unreserved URL path segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for empty IDs, `.` or `..`, or characters outside
+    /// ASCII letters, digits and `-._~`. A mismatched response ID is a parse error.
+    /// Authentication, request and decoding errors propagate.
     pub async fn get_order(&self, order_id: &str) -> Result<crate::types::OpenOrder> {
+        // URL parsing normalizes dot segments before the request path is signed.
+        if matches!(order_id, "" | "." | "..")
+            || !order_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        {
+            return Err(PolyfillError::validation("Invalid order ID path segment"));
+        }
         let endpoint = format!("/data/order/{order_id}");
         let req = self.signed_request(self.l2_config()?, Method::GET, &endpoint, None)?;
-        let Object(order) = self.send_signed(req).await?.json().await?;
+        let Object(order): Object<crate::types::OpenOrder> =
+            self.send_signed(req).await?.json().await?;
+        if order.id != order_id {
+            return Err(PolyfillError::parse(
+                "Mismatched order ID in response",
+                None,
+            ));
+        }
         Ok(order)
     }
 
@@ -1922,6 +1943,93 @@ mod tests {
             ));
             mock.assert_async().await;
         }
+    }
+
+    #[tokio::test]
+    async fn get_order_rejects_unsafe_segments_before_authentication() {
+        let server = Server::new_async().await;
+        let client = create_test_client_with_auth(&server.url());
+        for id in [
+            "",
+            ".",
+            "..",
+            "../../balance-allowance/update?asset_type=COLLATERAL&signature_type=0",
+            "a/b",
+            "a\\b",
+            "a?b",
+            "a#b",
+            "%2e%2E",
+            "a%2Fb",
+            "%41",
+            "a\nb",
+            "a\0b",
+            "a b",
+            "a:b",
+            "é",
+        ] {
+            assert!(
+                matches!(
+                    client.get_order(id).await,
+                    Err(PolyfillError::Validation { .. })
+                ),
+                "expected validation error for {id:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_order_preserves_hash_and_unreserved_fixture_paths() {
+        let mut server = Server::new_async().await;
+        let client = reconciliation_client(&server.url());
+        for id in [
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "fixture-1_..~Az",
+        ] {
+            let path = format!("/data/order/{id}");
+            let order = json!({
+                "id": id, "status": "LIVE", "market": "m", "original_size": "5",
+                "outcome": "Yes", "maker_address": "maker", "owner": "owner", "price": "0.45",
+                "side": "BUY", "size_matched": "0", "asset_id": "t", "expiration": "0",
+                "created_at": "1"
+            });
+            let mock = server
+                .mock("GET", path.as_str())
+                .with_body(order.to_string())
+                .create_async()
+                .await;
+            assert_eq!(client.get_order(id).await.unwrap().id, id);
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn get_order_rejects_another_orders_response_without_echoing_it() {
+        let mut server = Server::new_async().await;
+        let client = reconciliation_client(&server.url());
+        let body = json!({
+            "id": "order-B", "status": "LIVE", "market": "m", "original_size": "5",
+            "outcome": "Yes", "maker_address": "maker", "owner": "private-owner", "price": "0.45",
+            "side": "BUY", "size_matched": "0", "asset_id": "t", "expiration": "0",
+            "created_at": "1"
+        })
+        .to_string();
+        let mock = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex("^/data/order/order-[AB]$".into()),
+            )
+            .with_body(body)
+            .expect(2)
+            .create_async()
+            .await;
+
+        let error = client.get_order("order-A").await.unwrap_err();
+        assert!(matches!(error, PolyfillError::Parse { .. }));
+        let message = format!("{error:?} {error}");
+        assert!(!message.contains("order-B"));
+        assert!(!message.contains("private-owner"));
+        assert_eq!(client.get_order("order-B").await.unwrap().id, "order-B");
+        mock.assert_async().await;
     }
 
     #[tokio::test]

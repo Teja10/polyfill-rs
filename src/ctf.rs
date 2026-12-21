@@ -12,7 +12,7 @@ use alloy_sol_types::{sol, SolCall};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::errors::{PolyfillError, Result};
+use crate::errors::{AuthErrorKind, PolyfillError, Result};
 use crate::orders::{COLLATERAL_PUSD, CONDITIONAL_TOKENS};
 
 sol! {
@@ -47,25 +47,25 @@ const BINARY_PARTITION: [u64; 2] = [1, 2];
 struct SafeNonce {
     highest: U256,
     pending: Option<Submission>,
-    // A connection failure can allow a different submission at the same nonce.
+    // A rejected or failed submission can be replaced at the same nonce.
     attempt: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Submission {
     // Set *before* dispatch. Cancellation or any uncertain outcome leaves it in place.
     Unconfirmed(U256),
-    Accepted(U256),
+    Accepted(U256, String),
 }
 
 impl SafeNonce {
     fn check_pending(&self, requested: Option<U256>) -> Result<()> {
         match self.pending {
             Some(Submission::Unconfirmed(nonce)) => return Err(indeterminate(nonce)),
-            Some(Submission::Accepted(nonce)) if requested.is_some_and(|n| n <= nonce) => {
+            Some(Submission::Accepted(nonce, _)) if requested.is_some_and(|n| n <= nonce) => {
                 return Err(PolyfillError::validation("Safe submission still pending"));
             },
-            Some(Submission::Accepted(_)) | None => {},
+            Some(Submission::Accepted(..)) | None => {},
         }
         if requested.is_some_and(|nonce| nonce < self.highest) {
             return Err(PolyfillError::validation("stale Safe nonce"));
@@ -75,7 +75,7 @@ impl SafeNonce {
 
     fn observe(&mut self, current: U256) {
         self.highest = self.highest.max(current);
-        if matches!(self.pending, Some(Submission::Accepted(n)) if current > n) {
+        if matches!(self.pending, Some(Submission::Accepted(n, _)) if current > n) {
             self.pending = None;
         }
     }
@@ -165,6 +165,7 @@ pub struct RelayerSubmitResponse {
 ///
 /// Nonce reservations are shared by all clients for a Safe in this process only.
 /// Coordinate other processes separately and reconcile outstanding writes after a restart.
+/// For an acknowledged transaction that later fails, see [`Self::reconcile_failed_submission`].
 pub struct CtfClient {
     http: Client,
     submit_url: Cow<'static, str>,
@@ -261,6 +262,7 @@ impl CtfClient {
     /// Returns the relayer acknowledgement, not a guarantee of execution. Invalid
     /// encodings, RPC errors and nonces other than the current available on-chain
     /// nonce fail before dispatch. A connection failure before dispatch can be retried.
+    /// HTTP 401/403 returns [`PolyfillError::Auth`] and releases this attempt's nonce.
     ///
     /// On [`PolyfillError::IndeterminateSubmission`] or cancellation during dispatch,
     /// do not replay the operation. See [`Self::reconcile_submission`].
@@ -358,8 +360,18 @@ impl CtfClient {
                 indeterminate(nonce)
             }
         })?;
-        if !response.status().is_success() {
-            return Err(indeterminate(nonce));
+        let status = response.status();
+        if !status.is_success() {
+            let kind = match status {
+                reqwest::StatusCode::UNAUTHORIZED => AuthErrorKind::InvalidCredentials,
+                reqwest::StatusCode::FORBIDDEN => AuthErrorKind::InsufficientPermissions,
+                _ => return Err(indeterminate(nonce)),
+            };
+            self.finish_submission(attempt, None);
+            return Err(PolyfillError::Auth {
+                message: format!("relayer authorization rejected (HTTP {})", status.as_u16()),
+                kind,
+            });
         }
         let receipt = response
             .json::<RelayerSubmitResponse>()
@@ -374,7 +386,8 @@ impl CtfClient {
             return Err(indeterminate(nonce));
         }
 
-        self.finish_submission(attempt, Some(Submission::Accepted(nonce)));
+        let accepted = Submission::Accepted(nonce, receipt.transaction_id.clone());
+        self.finish_submission(attempt, Some(accepted));
         Ok(receipt)
     }
 
@@ -434,6 +447,48 @@ impl CtfClient {
         if !self.finish_submission(attempt, None) {
             return Err(PolyfillError::validation("Safe reservation changed"));
         }
+        Ok(())
+    }
+
+    /// Release an acknowledged submission after independently verifying terminal failure.
+    ///
+    /// Only call this after confirming with the relayer that `transaction_id` cannot
+    /// execute and verifying nonexecution on-chain. An unchanged decimal Safe `nonce`
+    /// alone is not evidence of failure. This method never retries the operation.
+    ///
+    /// Returns `Ok(())` only when the exact accepted attempt was released. An invalid
+    /// nonce, mismatched ID, changed reservation, RPC error or changed nonce fails
+    /// without releasing it. For an uncertain write use [`Self::reconcile_submission`].
+    pub async fn reconcile_failed_submission(
+        &self,
+        nonce: &str,
+        transaction_id: &str,
+    ) -> Result<()> {
+        let nonce = parse_nonce(nonce)?;
+        let attempt = safe_nonces()
+            .get(&self.proxy_wallet)
+            .and_then(|state| match &state.pending {
+                Some(Submission::Accepted(n, id)) if *n == nonce && id == transaction_id => {
+                    Some(state.attempt)
+                },
+                _ => None,
+            })
+            .ok_or_else(|| PolyfillError::validation("no matching accepted submission"))?;
+
+        // Do not let a late RPC result reconcile a replacement, even if its ID is reused.
+        let current = self.read_nonce().await?;
+        let mut nonces = safe_nonces();
+        let state = nonces
+            .get_mut(&self.proxy_wallet)
+            .ok_or_else(|| PolyfillError::validation("Safe reservation changed"))?;
+        state.highest = state.highest.max(current);
+        if state.attempt != attempt || state.pending.is_none() {
+            return Err(PolyfillError::validation("Safe reservation changed"));
+        }
+        if current != nonce || state.highest != nonce {
+            return Err(PolyfillError::validation("Safe nonce changed"));
+        }
+        state.pending = None;
         Ok(())
     }
 
@@ -755,6 +810,7 @@ mod tests {
                 () = async {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     socket.read_exact(&mut [0; 1]).await.unwrap();
+                    assert!(b.reconcile_failed_submission("7", "tx").await.is_err());
                     assert_uncertain(submit(&b, "7").await.unwrap_err(), "7");
                 } => {}
             }
@@ -962,7 +1018,138 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_success_and_invalid_acknowledgements_stay_reserved() {
+    async fn authorization_rejection_releases_nonce_without_replaying_or_leaking_body() {
+        for (tag, status, expected) in [
+            (0xc5, 401, AuthErrorKind::InvalidCredentials),
+            (0xc6, 403, AuthErrorKind::InsufficientPermissions),
+        ] {
+            let mut server = Server::new_async().await;
+            let rpc = mock_nonce(&mut server, 5, 2).await;
+            let rejected = server
+                .mock("POST", "/submit")
+                .match_header("relayer_api_key", "old")
+                .with_status(status)
+                .with_body("private response")
+                .expect(1)
+                .create_async()
+                .await;
+            let accepted = server
+                .mock("POST", "/submit")
+                .match_header("relayer_api_key", "test")
+                .with_body(ACCEPTED)
+                .expect(1)
+                .create_async()
+                .await;
+            let mut a = client(&server.url(), &safe(tag));
+            a.relayer_api_key = "old".into();
+            let error = submit(&a, "5").await.unwrap_err();
+            assert!(!error.is_retryable());
+            assert!(!format!("{error:?}").contains("private response"));
+            assert!(matches!(error, PolyfillError::Auth { kind, .. } if kind == expected));
+            let b = client(&server.url(), &safe(tag));
+            submit(&b, "5").await.unwrap();
+            rejected.assert_async().await;
+            accepted.assert_async().await;
+            rpc.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_release_is_bound_to_the_exact_accepted_attempt() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 5, 4).await;
+        let post = server
+            .mock("POST", "/submit")
+            .with_body(ACCEPTED)
+            .expect(2)
+            .create_async()
+            .await;
+        let a = client(&server.url(), &safe(0xc7));
+        let b = client(&server.url(), &safe(0xc7));
+        let receipt = submit(&a, "5").await.unwrap();
+        assert!(b.reconcile_failed_submission("5", "other").await.is_err());
+        assert!(b.reconcile_failed_submission("6", "tx").await.is_err());
+        assert!(submit(&b, "5").await.is_err());
+
+        // Suspend one reconciliation at its RPC while a second releases and replaces it.
+        let late = a.reconcile_failed_submission("5", &receipt.transaction_id);
+        tokio::pin!(late);
+        assert!(futures::poll!(&mut late).is_pending());
+        b.reconcile_failed_submission("5", "tx").await.unwrap();
+        submit(&b, "5").await.unwrap();
+        assert!(late.await.is_err());
+        assert!(submit(&a, "5").await.is_err());
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn late_failure_reconciliation_records_progress_without_releasing_a_replacement() {
+        let mut lagging = Server::new_async().await;
+        let stale = mock_nonce(&mut lagging, 5, 7).await;
+        let post = lagging
+            .mock("POST", "/submit")
+            .with_body(ACCEPTED)
+            .expect(3)
+            .create_async()
+            .await;
+        let mut advanced = Server::new_async().await;
+        let newer = mock_nonce(&mut advanced, 6, 2).await;
+
+        for (tag, replace) in [(0xc9, false), (0xca, true)] {
+            let wallet = safe(tag);
+            let a = client(&lagging.url(), &wallet);
+            let b = client(&advanced.url(), &wallet);
+            submit(&a, "5").await.unwrap();
+            let late = b.reconcile_failed_submission("5", "tx");
+            tokio::pin!(late);
+            assert!(futures::poll!(&mut late).is_pending());
+            a.reconcile_failed_submission("5", "tx").await.unwrap();
+            if replace {
+                submit(&a, "5").await.unwrap();
+            }
+            assert!(late.await.is_err());
+
+            assert_eq!(a.get_nonce().await.unwrap(), "5");
+            assert!(a.reserve_nonce(U256::from(5)).is_err());
+            if replace {
+                assert!(matches!(
+                    &safe_nonces()[&a.proxy_wallet].pending,
+                    Some(Submission::Accepted(n, id)) if *n == U256::from(5) && id == "tx"
+                ));
+            }
+        }
+        stale.assert_async().await;
+        newer.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_requires_unchanged_chain_nonce() {
+        let mut server = Server::new_async().await;
+        let rpc = mock_nonce(&mut server, 5, 1).await;
+        let post = server
+            .mock("POST", "/submit")
+            .with_body(ACCEPTED)
+            .expect(1)
+            .create_async()
+            .await;
+        let a = client(&server.url(), &safe(0xc8));
+        submit(&a, "5").await.unwrap();
+        for nonce in [4, 6] {
+            let mut other = Server::new_async().await;
+            let changed = mock_nonce(&mut other, nonce, 1).await;
+            let b = client(&other.url(), &safe(0xc8));
+            assert!(b.reconcile_failed_submission("5", "tx").await.is_err());
+            assert!(submit(&a, "5").await.is_err());
+            changed.assert_async().await;
+        }
+        rpc.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn ambiguous_status_and_invalid_acknowledgements_stay_reserved() {
         for (tag, status, body) in [
             (0xaf, 503, "private response"),
             (0xba, 200, "malformed"),
@@ -986,6 +1173,7 @@ mod tests {
             let b = client(&server.url(), &safe(tag).to_ascii_lowercase());
             assert_uncertain(submit(&a, "5").await.unwrap_err(), "5");
             assert_uncertain(b.reconcile_submission("5").await.unwrap_err(), "5");
+            assert!(b.reconcile_failed_submission("5", "tx").await.is_err());
             assert_uncertain(submit(&b, "5").await.unwrap_err(), "5");
             assert_uncertain(
                 b.merge_positions(CONDITION, 1, false).await.unwrap_err(),

@@ -7,6 +7,7 @@
 //! - PRIVATE_KEY: Ethereum private key for signing orders
 //! - MINIMUM_MARKET_BUY_CASH: applicable USD minimum for the test market
 //! - MARKET_BUY_MAX_PRICE: explicit maximum USD per share, strictly between 0 and 1.
+//!   The maker test skips bids above this same ceiling.
 //!   The displayed ask is only a snapshot. Filling across levels and rounding shares
 //!   down can raise the signed cash per share. The SDK rejects orders above your cap.
 //! - POLYMARKET_FUNDER: account holding collateral and positions
@@ -17,6 +18,7 @@
 use std::borrow::Cow;
 use std::env::VarError;
 
+use alloy_primitives::U256;
 use polyfill_rs::errors::OrderErrorKind;
 use polyfill_rs::types::SignedOrderRequest;
 use polyfill_rs::{
@@ -210,7 +212,12 @@ fn estimate_buy_fee(
 }
 
 /// Join the highest usable bid, or rest at the minimum tick if there is room.
-fn passive_bid(bids: &[OrderSummary], ask: Decimal, tick: Decimal) -> Option<Decimal> {
+fn passive_bid(
+    bids: &[OrderSummary],
+    ask: Decimal,
+    tick: Decimal,
+    max_price: Decimal,
+) -> Option<Decimal> {
     let upper_bound = ask.min(Decimal::ONE);
     if tick <= Decimal::ZERO || tick >= upper_bound {
         return None;
@@ -221,6 +228,7 @@ fn passive_bid(bids: &[OrderSummary], ask: Decimal, tick: Decimal) -> Option<Dec
         .filter(|&price| price >= tick && price < upper_bound && price % tick == Decimal::ZERO)
         .max()
         .or(Some(tick))
+        .filter(|&price| price <= max_price)
 }
 
 // Exchange messages can echo signed requests. Report only known, static descriptions.
@@ -289,7 +297,29 @@ fn validate_post(
     Ok(response)
 }
 
-async fn post_and_cancel_maker(client: &ClobClient, maker: SignedOrderWithHash) -> Result<()> {
+async fn post_and_cancel_maker(
+    client: &ClobClient,
+    maker: SignedOrderWithHash,
+    max_price: Decimal,
+) -> Result<()> {
+    let cash = maker
+        .order
+        .maker_amount()
+        .parse::<u64>()
+        .map_err(|_| PolyfillError::validation("Invalid signed BUY cash quantity"))?;
+    let shares = maker
+        .order
+        .taker_amount()
+        .parse::<u64>()
+        .map_err(|_| PolyfillError::validation("Invalid signed BUY share quantity"))?;
+    // Compare signed millionths exactly, even with a 28-place ceiling.
+    if U256::from(cash) * U256::from(10_u128.pow(max_price.scale()))
+        > U256::from(shares) * U256::from(max_price.mantissa().unsigned_abs())
+    {
+        return Err(PolyfillError::validation(
+            "Signed maker BUY exceeds maximum price",
+        ));
+    }
     let id = maker.expected_order_id;
     info!("    Posting post-only maker order: {id}");
     // A failed POST can still leave a resting order. Never retry or trust a returned
@@ -379,12 +409,12 @@ async fn test_order_submission(client: &ClobClient, buy: &MarketOrderArgs) -> Re
     // Test 1: Maker order (passive, resting on book)
     info!("\n  [Test 1] Maker Order");
 
-    if let Some(price) = passive_bid(&order_book.bids, best_ask.price, tick_size) {
+    if let Some(price) = passive_bid(&order_book.bids, best_ask.price, tick_size, buy.max_price) {
         let args = OrderArgs::new(&buy.token_id, price, min_size, Side::BUY);
         let maker = client.create_order(&args, 0, &options).await?;
-        post_and_cancel_maker(client, maker).await?;
+        post_and_cancel_maker(client, maker, buy.max_price).await?;
     } else {
-        warn!("    No positive passive tick below the ask; skipping maker order");
+        warn!("    No passive bid within the price ceiling; skipping maker order");
     }
 
     // Test 2: Taker order (crossing, taking liquidity)
@@ -423,10 +453,24 @@ mod tests {
                 size: dec!(1),
             }
         });
-        assert_eq!(passive_bid(&bids, dec!(0.5), dec!(0.01)), Some(dec!(0.49)));
-        assert_eq!(passive_bid(&[], dec!(0.05), dec!(0.01)), Some(dec!(0.01)));
-        assert_eq!(passive_bid(&[], dec!(0.01), dec!(0.01)), None);
-        assert_eq!(passive_bid(&bids, dec!(0.5), dec!(0)), None);
+        let cap = dec!(0.49);
+        assert_eq!(passive_bid(&bids, dec!(0.5), dec!(0.01), cap), Some(cap));
+        assert_eq!(
+            passive_bid(&[], dec!(0.05), dec!(0.01), cap),
+            Some(dec!(0.01))
+        );
+        assert_eq!(passive_bid(&[], dec!(0.01), dec!(0.01), cap), None);
+        assert_eq!(passive_bid(&bids, dec!(0.5), dec!(0), cap), None);
+    }
+
+    #[test]
+    fn skips_over_cap_best_bid_instead_of_resting_lower() {
+        let bids = [dec!(0.25), dec!(0.60)].map(|price| OrderSummary {
+            price,
+            size: dec!(5),
+        });
+        assert_eq!(passive_bid(&bids, dec!(0.61), dec!(0.01), dec!(0.30)), None);
+        assert_eq!(passive_bid(&[], dec!(0.61), dec!(0.01), dec!(0.005)), None);
     }
 
     #[tokio::test]
@@ -484,6 +528,20 @@ mod tests {
             minimum_order_size: Some(dec!(5)),
             ..OrderOptions::new(OrderProtocol::V2)
         };
+        let expensive = OrderArgs::new(GREENLAND_YES_TOKEN, dec!(0.60), dec!(5), Side::BUY);
+        let maker = client.create_order(&expensive, 0, &options).await.unwrap();
+        let no_post = server
+            .mock("POST", "/order")
+            .match_body(Matcher::PartialJson(json!({"order": maker.order})))
+            .expect(0)
+            .create_async()
+            .await;
+        assert!(matches!(
+            post_and_cancel_maker(&client, maker, dec!(0.30)).await,
+            Err(PolyfillError::Validation { .. })
+        ));
+        no_post.assert_async().await;
+
         let args = OrderArgs::new(GREENLAND_YES_TOKEN, dec!(0.25), dec!(5), Side::BUY);
         for (status, body, canceled, succeeds) in [
             (503, "unavailable", true, false),
@@ -522,7 +580,7 @@ mod tests {
                 .create_async()
                 .await;
             let expected_id = id.clone();
-            let result = post_and_cancel_maker(&client, maker).await;
+            let result = post_and_cancel_maker(&client, maker, dec!(0.25)).await;
             post.assert_async().await;
             cancel.assert_async().await;
             assert_eq!(result.is_ok(), succeeds, "{body}: {result:?}");

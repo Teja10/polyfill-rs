@@ -129,13 +129,11 @@ impl CoinbaseStream {
 
     /// Return the stream with `config` applied, measuring the new heartbeat
     /// timeout from the last activity on an existing connection. A pending
-    /// reconnect restarts with the new settings without emitting another gap.
+    /// reconnect keeps its retry budget and Retry-After delay. New retry
+    /// settings apply to the next reconnect cycle.
     pub fn with_reconnect_config(mut self, config: ReconnectConfig) -> Self {
         self.transport = self.transport.with_reconnect_config(config);
         self.idle_timer = None;
-        if matches!(self.connection_state, ConnectionState::Reconnecting(_)) {
-            self.arm_reconnect();
-        }
         self
     }
 
@@ -184,7 +182,8 @@ impl CoinbaseStream {
     /// Subscribe to level2_batch orderbook updates (no authentication required)
     ///
     /// Delivers updates in 50ms batches. This is the recommended method for
-    /// unauthenticated access to orderbook data.
+    /// unauthenticated access to orderbook data. If the server rejects the
+    /// subscription, the stream yields `SubscriptionFailed` once and ends.
     pub async fn subscribe_batch(&mut self) -> Result<()> {
         self.subscribe_to(Subscribe::level2_batch).await
     }
@@ -267,17 +266,14 @@ impl CoinbaseStream {
         let result =
             parse_message(&mut bytes).and_then(|message| self.apply_message(message, observed_at));
         let subscription_rejected = match &result {
-            Ok(Some(Message::Error(error))) => {
-                self.subscription.channels.contains(&"level2")
-                    || error.message.eq_ignore_ascii_case("Failed to subscribe")
-            },
+            Ok(Some(Message::Error(_))) => true,
             Ok(_) => return result,
             Err(_) => false,
         };
         self.transport.stats_mut().errors += 1;
         if subscription_rejected {
-            // This client cannot authenticate level2. Replaying the same request
-            // on a fresh socket would bypass the handshake retry limit forever.
+            // Replaying a rejected channel or product on a fresh socket would
+            // bypass the handshake retry limit forever.
             self.invalidate();
             self.connection_state = ConnectionState::Failed;
             return Err(PolyfillError::stream(
@@ -379,10 +375,6 @@ impl CoinbaseStream {
     fn start_reconnect(&mut self) {
         self.invalidate();
         self.gap_pending = true;
-        self.arm_reconnect();
-    }
-
-    fn arm_reconnect(&mut self) {
         let mut transport = WsTransport::new(self.transport.url())
             .with_reconnect_config(self.transport.reconnect_config().clone());
         let subscription = self.subscription.clone();
@@ -434,7 +426,8 @@ impl Stream for CoinbaseStream {
                 ConnectionState::Reconnecting(future) => {
                     match std::task::ready!(future.as_mut().poll(cx)) {
                         Ok(result) => {
-                            self.transport = result.transport;
+                            let config = self.transport.reconnect_config().clone();
+                            self.transport = result.transport.with_reconnect_config(config);
                             self.connection_state = ConnectionState::Connected;
                         },
                         Err(e) => {
@@ -621,10 +614,23 @@ mod tests {
         assert!(stream.next().await.is_none());
     }
 
-    #[tokio::test]
-    async fn canceling_explicit_reconnect_during_retry_after_stops_polling() {
+    async fn throttle_until_client_disconnects(listener: &TcpListener) {
         use tokio::io::AsyncWriteExt;
 
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.readable().await.unwrap();
+        let response = b"HTTP/1.1 429 Too Many Requests\r\n\
+                         Retry-After: 60\r\nContent-Length: 0\r\n\r\n";
+        socket.write_all(response).await.unwrap();
+        // EOF means the client consumed the rejection and entered its retry sleep.
+        let bytes = tokio::io::copy(&mut socket, &mut tokio::io::sink())
+            .await
+            .unwrap();
+        assert!(bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn canceling_explicit_reconnect_during_retry_after_stops_polling() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
@@ -634,25 +640,56 @@ mod tests {
                 ..ReconnectConfig::default()
             },
         );
-        let server = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            socket.readable().await.unwrap();
-            let response = b"HTTP/1.1 429 Too Many Requests\r\n\
-                             Retry-After: 60\r\nContent-Length: 0\r\n\r\n";
-            socket.write_all(response).await.unwrap();
-            // Wait for the client to consume the rejection and drop its handshake
-            // socket before canceling the reconnect during the Retry-After sleep.
-            let bytes = tokio::io::copy(&mut socket, &mut tokio::io::sink())
-                .await
-                .unwrap();
-            assert!(bytes > 0);
-        };
+        let server = throttle_until_client_disconnects(&listener);
         tokio::select! {
             result = stream.reconnect() => panic!("reconnect finished early: {result:?}"),
             result = tokio::time::timeout(Duration::from_secs(3), server) => result.unwrap(),
         }
         assert!(!stream.is_connected());
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reconfiguration_preserves_automatic_retry_after() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
+            ReconnectConfig {
+                max_retries: 2,
+                base_delay: Duration::ZERO,
+                ..ReconnectConfig::default()
+            },
+        );
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(PolyfillError::Stream {
+                kind: StreamErrorKind::ConnectionLost,
+                ..
+            }))
+        ));
+        let server = throttle_until_client_disconnects(&listener);
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), server) => result.unwrap(),
+        }
+        stream = stream.with_reconnect_config(ReconnectConfig {
+            max_retries: 0,
+            ..ReconnectConfig::default()
+        });
+        tokio::time::pause();
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            _ = listener.accept() => panic!("retried before Retry-After"),
+            _ = tokio::time::sleep(Duration::from_secs(59)) => {},
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), listener.accept()) => {
+                result.unwrap().unwrap();
+            },
+        }
     }
 
     #[tokio::test]
@@ -686,6 +723,15 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_level2_ends_once_and_discards_both_books() {
+        assert_terminal_rejection("level2", "Authentication required").await;
+    }
+
+    #[tokio::test]
+    async fn rejected_batch_product_ends_once_and_discards_both_books() {
+        assert_terminal_rejection("level2_batch", "Invalid product ID").await;
+    }
+
+    async fn assert_terminal_rejection(channel: &str, message: &str) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
@@ -694,14 +740,19 @@ mod tests {
             let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
             let text = peer.next().await.unwrap().unwrap().into_text().unwrap();
             let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(request["channels"][0], "level2");
+            assert_eq!(request["channels"][0], channel);
             peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
-            let denial = r#"{"type":"error","message":"Authentication required",
-                "reason":"untrusted rejection"}"#;
-            peer.send(Frame::Text(denial.into())).await.unwrap();
+            let denial = serde_json::json!({
+                "type": "error", "message": message, "reason": "untrusted rejection"
+            });
+            peer.send(Frame::Text(denial.to_string())).await.unwrap();
         };
         let client = async {
-            stream.subscribe().await.unwrap();
+            if channel == "level2" {
+                stream.subscribe().await.unwrap();
+            } else {
+                stream.subscribe_batch().await.unwrap();
+            }
             assert!(matches!(
                 stream.next().await,
                 Some(Ok(Message::Snapshot(_)))
@@ -819,12 +870,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_uses_configuration_changed_after_gap() {
+    async fn reconnect_applies_configuration_changed_after_gap_to_next_cycle() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
             ReconnectConfig {
-                max_retries: 0,
+                max_retries: 1,
                 ..ReconnectConfig::default()
             },
         );
@@ -838,7 +889,7 @@ mod tests {
 
         let heartbeat_timeout = Duration::from_secs(5);
         stream = stream.with_reconnect_config(ReconnectConfig {
-            max_retries: 1,
+            max_retries: 0,
             heartbeat_timeout,
             ..ReconnectConfig::default()
         });
@@ -857,6 +908,21 @@ mod tests {
                 stream.transport.reconnect_config().heartbeat_timeout,
                 heartbeat_timeout
             );
+            assert!(matches!(
+                stream.next().await,
+                Some(Err(PolyfillError::Stream {
+                    kind: StreamErrorKind::ConnectionLost,
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                stream.next().await,
+                Some(Err(PolyfillError::Stream {
+                    kind: StreamErrorKind::ConnectionFailed,
+                    ..
+                }))
+            ));
+            assert!(stream.next().await.is_none());
         };
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(server, client)
