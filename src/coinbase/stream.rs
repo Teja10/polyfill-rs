@@ -243,9 +243,10 @@ impl CoinbaseStream {
                 ))
             },
             Ok(message) => Ok(message),
-            Err(error) => {
+            Err(_) => {
                 self.transport.stats_mut().errors += 1;
-                warn!("Invalid Coinbase frame: {error}");
+                // Never log the decode error: it can quote text chosen by the peer.
+                warn!("Invalid Coinbase frame");
                 Err(self.lose_connection())
             },
         }
