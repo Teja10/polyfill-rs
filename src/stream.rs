@@ -10,13 +10,12 @@ use futures::Future;
 use std::pin::Pin;
 
 /// Stream statistics
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StreamStats {
     pub messages_received: u64,
     pub messages_sent: u64,
     pub errors: u64,
     pub last_message_time: Option<chrono::DateTime<Utc>>,
-    pub connection_uptime: std::time::Duration,
     pub reconnect_count: u32,
 }
 
@@ -56,7 +55,7 @@ pub enum ConnectionState {
     Connected,
     /// Reconnection in progress
     Reconnecting(ReconnectFuture),
-    /// Permanently failed after max retries
+    /// Ended by a final error
     Failed,
 }
 

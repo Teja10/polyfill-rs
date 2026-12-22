@@ -19,7 +19,7 @@ use polyfill_rs::{
     fill::{FillEngine, FillProcessor},
 
     // Types and structures
-    types::{FillEvent, MarketOrderArgs, MarketOrderRequest, OrderDelta, OrderRequest},
+    types::{FillEvent, MarketOrderRequest, OrderDelta, OrderRequest},
 
     // Utility functions
     utils::{address, math, rate_limit, retry, time, url},
@@ -306,15 +306,6 @@ impl PolyfillDemo {
         let order_args = OrderArgs::new("12345", dec!(0.75), dec!(100.0), Side::BUY);
 
         info!("Created order args: {:?}", order_args);
-
-        // A market BUY specifies USD spend and a ceiling on signed USD per share.
-        let market_order = MarketOrderArgs {
-            token_id: order_args.token_id,
-            amount: dec!(100.0),
-            max_price: dec!(0.76),
-        };
-
-        info!("Created market BUY args: {:?}", market_order);
 
         // Create limit order request
         let limit_order = OrderRequest {
