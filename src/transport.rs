@@ -111,8 +111,8 @@ pub struct WsTransport {
     /// Wait before the next reconnect attempt. It outlives each connection, so a server that
     /// accepts and then closes is not retried in a tight loop.
     backoff: Duration,
-    /// Earliest time of the next reconnect attempt, once `reconnect` has started waiting for it.
-    /// It must survive cancellation, or the next call could ignore a Retry-After.
+    /// Earliest time of the next reconnect attempt, set by a failed `connect` or once `reconnect`
+    /// starts waiting. It outlives each call, or the next one could ignore a Retry-After.
     retry_at: Option<Instant>,
 }
 
@@ -156,14 +156,22 @@ impl WsTransport {
     /// * `ConnectionFailed` otherwise. It names the cause of an I/O or TLS failure.
     pub async fn connect_with_timeout(&mut self, timeout: Duration) -> Result<()> {
         info!(?timeout, "Connecting to WebSocket");
-        tokio::time::timeout(timeout, self.handshake())
+        let result = tokio::time::timeout(timeout, self.handshake())
             .await
-            .map_err(|_| {
-                PolyfillError::stream(
+            .unwrap_or_else(|_| {
+                Err(PolyfillError::stream(
                     format!("WebSocket connection timed out after {timeout:?}"),
                     StreamErrorKind::ConnectionFailed,
-                )
-            })?
+                ))
+            });
+        if let Err(error) = &result {
+            let retry_after = match error {
+                PolyfillError::Api { retry_after, .. } => retry_after.unwrap_or_default(),
+                _ => Duration::ZERO,
+            };
+            self.retry_at = Instant::now().checked_add(self.backoff.max(retry_after));
+        }
+        result
     }
 
     /// Connect under the caller's setup timeout, returning only sanitized upgrade errors.
@@ -318,10 +326,11 @@ impl WsTransport {
     /// Replace the socket, making up to `max_retries` attempts. Call this after any connection
     /// failure, then resubscribe.
     ///
-    /// Each attempt first waits for the longer of the backoff and the server's Retry-After. The
-    /// backoff starts at zero, then goes from `base_delay` up to `max_delay`. It carries over
-    /// between calls and resets only once a connection has outlived `heartbeat_timeout`.
-    /// Cancelling this call does not shorten a wait: the next call resumes it.
+    /// Each attempt first waits for the longer of the backoff and the server's Retry-After, even
+    /// if an earlier `connect` or `reconnect` received it. The backoff starts at zero, then goes
+    /// from `base_delay` up to `max_delay`. It carries over between calls and resets only once a
+    /// connection has outlived `heartbeat_timeout`. Cancelling this call does not shorten a wait:
+    /// the next call resumes it.
     ///
     /// # Errors
     /// * `Api` for HTTP 401/403, without further attempts.
@@ -342,16 +351,13 @@ impl WsTransport {
             StreamErrorKind::ConnectionFailed,
         );
         for attempt in 1..=self.reconnect_config.max_retries {
-            if self.retry_at.is_none() {
-                let retry_after = match failure {
-                    PolyfillError::Api { retry_after, .. } => retry_after.unwrap_or_default(),
-                    _ => Duration::ZERO,
-                };
-                self.retry_at = Instant::now().checked_add(self.backoff.max(retry_after));
-            }
-            let Some(retry_at) = self.retry_at else {
+            let Some(retry_at) = self
+                .retry_at
+                .or_else(|| Instant::now().checked_add(self.backoff))
+            else {
                 return Err(failure);
             };
+            self.retry_at = Some(retry_at);
             tokio::time::sleep_until(retry_at).await;
             self.retry_at = None;
             self.backoff = if self.backoff.is_zero() {
@@ -376,6 +382,10 @@ impl WsTransport {
                 ) => return Err(denial),
                 Err(error) => {
                     error!(attempt, "Reconnection attempt failed: {error}");
+                    // `connect` leaves no retry time if the wait is too long to schedule.
+                    if self.retry_at.is_none() {
+                        return Err(error);
+                    }
                     failure = error;
                 },
             }
@@ -710,29 +720,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_reconnects_still_wait_for_the_retry_after() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()));
-        // Cancel once the client has consumed the rejection and started its wait.
-        tokio::select! {
-            result = transport.reconnect() => panic!("retry finished early: {result:?}"),
-            () = reject_upgrade(&listener, 429, 60) => {},
-        }
-
-        tokio::time::pause();
-        for wait in [1, 58] {
-            tokio::select! {
-                result = transport.reconnect() => panic!("retry finished early: {result:?}"),
-                _ = listener.accept() => panic!("retried before the Retry-After"),
-                () = tokio::time::sleep(Duration::from_secs(wait)) => {},
+    async fn reconnect_waits_for_a_retry_after_from_any_earlier_call() {
+        for call in ["connect", "finished reconnect", "cancelled reconnect"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let mut transport = WsTransport::new(&url);
+            let server = reject_upgrade(&listener, 429, 60);
+            match call {
+                "connect" => assert!(run(server, transport.connect()).await.is_err()),
+                "finished reconnect" => {
+                    transport.reconnect_config.max_retries = 1;
+                    assert!(run(server, transport.reconnect()).await.is_err());
+                },
+                // Cancel once the client has consumed the rejection and started its wait.
+                _ => tokio::select! {
+                    result = transport.reconnect() => panic!("{call} ended early: {result:?}"),
+                    () = server => {},
+                },
             }
+
+            tokio::time::pause();
+            for wait in [1, 58] {
+                tokio::select! {
+                    result = transport.reconnect() => panic!("{call}, then ended: {result:?}"),
+                    _ = listener.accept() => panic!("{call}, then retried too early"),
+                    () = tokio::time::sleep(Duration::from_secs(wait)) => {},
+                }
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::resume();
+            let accepted = async {
+                accept(&listener).await;
+            };
+            run(accepted, transport.reconnect()).await.unwrap();
         }
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::time::resume();
-        let accepted = async {
-            accept(&listener).await;
-        };
-        run(accepted, transport.reconnect()).await.unwrap();
     }
 
     #[tokio::test]
