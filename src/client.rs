@@ -8,15 +8,16 @@ use crate::errors::{PolyfillError, Result};
 use crate::http_config::{
     create_colocated_client, create_internet_client, create_optimized_client,
 };
-use crate::orders::OrderBuilder;
+use crate::orders::{OrderBuilder, COLLATERAL_PUSD, CONDITIONAL_TOKENS, EXCHANGE_V2};
 use crate::types::{
-    CancelResponse, CancelScope, OrderOptions, PostOrder, PostOrderArgs, SignedOrderRequest,
-    SignedOrderWithHash, WssAuth,
+    order_body, CancelResponse, CancelScope, OrderRules, PlacementStatus, Route, SignedOrder,
+    Submission, TimeInForce, WssAuth,
 };
+use crate::utils::time::now_secs;
 use crate::{BalanceAsset, TradingApproval, Wallet};
 use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
-use reqwest::header::HeaderName;
+use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::Client;
 use reqwest::{Method, RequestBuilder};
 use rust_decimal::prelude::FromPrimitive;
@@ -88,7 +89,7 @@ async fn send(request: RequestBuilder) -> Result<reqwest::Response> {
 
 async fn checked_response(
     response: reqwest::Response,
-    auth: Option<(&ApiCreds, &reqwest::header::HeaderValue)>,
+    auth: Option<(&ApiCreds, &HeaderValue)>,
 ) -> Result<reqwest::Response> {
     let status = response.status();
     if status.is_success() {
@@ -101,9 +102,6 @@ async fn checked_response(
         .await
         .unwrap_or_else(|error| error.to_string());
     if let Some((creds, signature)) = auth {
-        let signature = signature
-            .to_str()
-            .expect("L2 signatures are URL-safe Base64");
         redact_error(&mut message, creds, signature);
     }
     Err(PolyfillError::Api {
@@ -114,7 +112,52 @@ async fn checked_response(
     })
 }
 
-fn redact_error(message: &mut String, creds: &ApiCreds, signature: &str) {
+/// Decide what the reply to `POST /order` proves about the order signed as `id`.
+///
+/// The `success`, `orderID` and `errorMsg` fields and the three placement statuses follow
+/// <https://docs.polymarket.com/api-reference/trade/post-a-new-order>. Refusals carry `error`
+/// instead: <https://docs.polymarket.com/resources/error-codes>.
+fn classify_submission(id: &str, status: u16, body: &[u8]) -> Submission {
+    #[derive(Deserialize)]
+    struct Reply {
+        success: Option<bool>,
+        #[serde(rename = "orderID")]
+        order_id: Option<String>,
+        status: Option<String>,
+        #[serde(rename = "errorMsg")]
+        error_msg: Option<String>,
+        error: Option<String>,
+    }
+
+    let unknown = |reason| Submission::Unknown(PolyfillError::parse(reason, None));
+    let raw = || String::from_utf8_lossy(body).into_owned();
+    let reply = serde_json::from_slice::<Reply>(body);
+    match (status, reply) {
+        (200..=299, Ok(reply)) if reply.success == Some(false) => {
+            Submission::Rejected(reply.error_msg.unwrap_or_else(raw))
+        },
+        (200..=299, Ok(reply)) if reply.order_id.as_deref() == Some(id) => {
+            match reply.status.as_deref() {
+                Some("live") => Submission::Accepted(PlacementStatus::Live),
+                Some("matched") => Submission::Accepted(PlacementStatus::Matched),
+                Some("delayed") => Submission::Accepted(PlacementStatus::Delayed),
+                _ => unknown("Order response has no documented placement status"),
+            }
+        },
+        (200..=299, _) => unknown("Order response does not name the signed order"),
+        (400..=407 | 409..=499, reply) => {
+            let reason = reply.ok().and_then(|reply| reply.error).unwrap_or_else(raw);
+            Submission::Rejected(format!("HTTP {status}: {reason}"))
+        },
+        // Timeouts, server errors and redirects do not say whether the order was placed.
+        _ => Submission::Unknown(PolyfillError::api(status, raw())),
+    }
+}
+
+fn redact_error(message: &mut String, creds: &ApiCreds, signature: &HeaderValue) {
+    let signature = signature
+        .to_str()
+        .expect("L2 signatures are URL-safe Base64");
     // A diagnostic can contain another quoted JSON document, including escaped field
     // names or credentials. Never try to recover a safe fragment of such a payload.
     // Bare order signatures are 65 bytes of hex or a longer deposit-wallet envelope.
@@ -193,15 +236,9 @@ impl Default for OrderArgs {
 pub struct ClobClient {
     http_client: Client,
     pub base_url: String,
-    chain_id: u64,
     credential_nonce: U256,
     api_creds: Option<ApiCreds>,
     order_builder: Option<OrderBuilder>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MarketByTokenResponse {
-    condition_id: String,
 }
 
 impl ClobClient {
@@ -214,7 +251,6 @@ impl ClobClient {
         Self {
             http_client,
             base_url: host.to_string(),
-            chain_id: 137,
             credential_nonce: U256::ZERO,
             api_creds: None,
             order_builder: None,
@@ -252,18 +288,8 @@ impl ClobClient {
     }
 
     /// Bind `private_key` and `wallet` to a Polygon client at `host`.
-    /// Fails before signing on an invalid key, account pairing, unsupported chain or HTTP setup.
-    pub fn with_l1_headers(
-        host: &str,
-        private_key: &str,
-        chain_id: u64,
-        wallet: Wallet,
-    ) -> Result<Self> {
-        if chain_id != 137 {
-            return Err(PolyfillError::config(
-                "Only Polygon authentication is supported",
-            ));
-        }
+    /// Fails before signing on an invalid key, account pairing or HTTP setup.
+    pub fn with_l1_headers(host: &str, private_key: &str, wallet: Wallet) -> Result<Self> {
         let signer = private_key
             .parse::<PrivateKeySigner>()
             .map_err(|_| PolyfillError::config("Invalid private key"))?;
@@ -278,11 +304,10 @@ impl ClobClient {
     pub fn with_l2_headers(
         host: &str,
         private_key: &str,
-        chain_id: u64,
         wallet: Wallet,
         api_creds: ApiCreds,
     ) -> Result<Self> {
-        let mut client = Self::with_l1_headers(host, private_key, chain_id, wallet)?;
+        let mut client = Self::with_l1_headers(host, private_key, wallet)?;
         client.set_api_creds(api_creds);
         Ok(client)
     }
@@ -291,11 +316,14 @@ impl ClobClient {
         self.order_builder.as_ref().map(OrderBuilder::signer)
     }
 
-    fn l2_auth(&self) -> Result<(&OrderBuilder, &ApiCreds)> {
-        let builder = self
-            .order_builder
+    fn order_builder(&self) -> Result<&OrderBuilder> {
+        self.order_builder
             .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
+            .ok_or_else(|| PolyfillError::auth("Signer not set"))
+    }
+
+    fn l2_auth(&self) -> Result<(&OrderBuilder, &ApiCreds)> {
+        let builder = self.order_builder()?;
         let creds = self
             .api_creds
             .as_ref()
@@ -334,12 +362,10 @@ impl ClobClient {
         }
     }
 
-    /// Resolve the funding account's required approvals; fails without a wallet or CTF risk.
-    pub fn trading_approval(&self, side: Side, options: &OrderOptions) -> Result<TradingApproval> {
-        self.order_builder
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Wallet not set"))?
-            .trading_approval(side, options)
+    /// Return the approvals the funding account needs to trade `side` on `route`.
+    /// Fails without a wallet.
+    pub fn trading_approval(&self, side: Side, route: Route) -> Result<TradingApproval> {
+        Ok(self.order_builder()?.trading_approval(side, route))
     }
 
     /// Get the wallet address
@@ -397,22 +423,19 @@ impl ClobClient {
         Some(proxy_address.to_checksum(None))
     }
 
-    /// Get the collateral token address for the current chain
-    pub fn get_collateral_address(&self) -> Option<String> {
-        let config = crate::orders::get_contract_config(self.chain_id, false)?;
-        Some(config.collateral)
+    /// Return the pUSD collateral token address on Polygon.
+    pub fn get_collateral_address(&self) -> &'static str {
+        COLLATERAL_PUSD
     }
 
-    /// Get the conditional tokens contract address for the current chain
-    pub fn get_conditional_address(&self) -> Option<String> {
-        let config = crate::orders::get_contract_config(self.chain_id, false)?;
-        Some(config.conditional_tokens)
+    /// Return the conditional tokens contract address on Polygon.
+    pub fn get_conditional_address(&self) -> &'static str {
+        CONDITIONAL_TOKENS
     }
 
-    /// Get the exchange contract address for the current chain
-    pub fn get_exchange_address(&self) -> Option<String> {
-        let config = crate::orders::get_contract_config(self.chain_id, false)?;
-        Some(config.exchange)
+    /// Return the standard CTF exchange contract address on Polygon.
+    pub fn get_exchange_address(&self) -> &'static str {
+        EXCHANGE_V2
     }
 
     /// Test basic connectivity
@@ -654,19 +677,24 @@ impl ClobClient {
         headers.fold(req, |r, (k, v)| r.header(HeaderName::from_static(k), v))
     }
 
-    async fn send_signed(&self, request: RequestBuilder) -> Result<reqwest::Response> {
+    /// Send a signed `request` and return the reply with the signature its body could echo.
+    async fn execute_signed(
+        &self,
+        request: RequestBuilder,
+    ) -> reqwest::Result<(reqwest::Response, HeaderValue)> {
         let request = request.build()?;
-        // HeaderValue shares its bytes; retain the per-request signature without copying the body.
+        // HeaderValue shares its bytes, so this clone copies no data.
         let signature = request
             .headers()
             .get("poly_signature")
             .expect("Signed requests include a signature")
             .clone();
-        let response = self.http_client.execute(request).await?;
-        let creds = self
-            .api_creds
-            .as_ref()
-            .expect("Signed requests require API credentials");
+        Ok((self.http_client.execute(request).await?, signature))
+    }
+
+    async fn send_signed(&self, request: RequestBuilder) -> Result<reqwest::Response> {
+        let (_, creds) = self.l2_auth()?;
+        let (response, signature) = self.execute_signed(request).await?;
         checked_response(response, Some((creds, &signature))).await
     }
 
@@ -687,182 +715,128 @@ impl ClobClient {
         Ok(neg_risk)
     }
 
-    /// Get filled order options
-    async fn get_filled_order_options(
-        &self,
-        token_id: &str,
-        options: &OrderOptions,
-    ) -> Result<OrderOptions> {
-        if options.tick_size.is_some() && options.minimum_order_size.is_some() {
-            let neg_risk = match (options.protocol, options.neg_risk) {
-                (crate::types::OrderProtocol::Ctf, None) => {
-                    Some(self.get_neg_risk(token_id).await?)
-                },
-                (_, value) => value,
-            };
-            return Ok(OrderOptions {
-                neg_risk,
-                ..*options
-            });
-        }
-        let response = send(
-            self.http_client
-                .get(format!("{}/markets-by-token/{}", self.base_url, token_id)),
-        )
-        .await?;
-        let token_market: MarketByTokenResponse = response.json().await?;
-        let market = self
-            .get_clob_market_info(&token_market.condition_id)
-            .await?;
-        let mut resolved = market.order_options(&token_market.condition_id, token_id)?;
-        if options.protocol != resolved.protocol
-            || options
-                .tick_size
-                .is_some_and(|tick| tick != market.minimum_tick_size)
-            || options
-                .minimum_order_size
-                .is_some_and(|min| min != market.minimum_order_size)
-            || (options.protocol == crate::types::OrderProtocol::Ctf
-                && options.neg_risk.is_some()
-                && options.neg_risk != resolved.neg_risk)
-        {
-            return Err(PolyfillError::validation(
-                "Order options conflict with market metadata",
-            ));
-        }
-        resolved.builder = options.builder;
-        resolved.minimum_market_buy_cash = options.minimum_market_buy_cash;
-        Ok(resolved)
-    }
-
-    /// Sign `order_args` with Unix `expiration` (zero for GTC) and `options`.
-    /// Fetches missing tick or size limits and rejects conflicting metadata before signing.
-    pub async fn create_order(
+    /// Sign a limit order under `rules`, timestamped `now_ms` (Unix milliseconds). Sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails without a signer, or on arguments that break the rules.
+    pub fn create_order(
         &self,
         order_args: &OrderArgs,
-        expiration: u64,
-        options: &OrderOptions,
-    ) -> Result<SignedOrderWithHash> {
-        let order_builder = self
-            .order_builder
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))?;
-
-        let create_order_options = self
-            .get_filled_order_options(&order_args.token_id, options)
-            .await?;
-
-        order_builder.create_order(self.chain_id, order_args, expiration, &create_order_options)
+        rules: &OrderRules,
+        now_ms: u64,
+    ) -> Result<SignedOrder> {
+        self.order_builder()?
+            .create_order(order_args, rules, now_ms)
     }
 
-    /// Sign a market BUY for the USD amount in `order_args`.
-    /// Requires `options.minimum_market_buy_cash` and sufficient ask liquidity.
-    pub async fn create_market_order(
+    /// Sign a market BUY that fills from `book`, timestamped `now_ms` (Unix milliseconds).
+    /// Sends nothing; pass a fresh [`Self::get_order_book`] snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Fails without a signer, if `book` is for another token or conflicts with `rules`, if its
+    /// asks cannot cover the spend, or if the price would exceed `order_args.max_price`.
+    pub fn create_market_order(
         &self,
-        order_args: &crate::types::MarketOrderArgs,
-        options: &OrderOptions,
-    ) -> Result<SignedOrderWithHash> {
-        let order_builder = self
-            .order_builder
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))?;
-
-        if options.minimum_market_buy_cash.is_none() {
-            return Err(PolyfillError::validation("Missing minimum market buy cash"));
-        }
-        let mut book = self.get_order_book(&order_args.token_id).await?;
+        order_args: &MarketOrderArgs,
+        mut book: OrderBookSummary,
+        rules: &OrderRules,
+        now_ms: u64,
+    ) -> Result<SignedOrder> {
+        let order_builder = self.order_builder()?;
         if book.asset_id != order_args.token_id
-            || options.tick_size.is_some_and(|tick| tick != book.tick_size)
-            || book.protocol != options.protocol
-            || options.neg_risk.is_some_and(|risk| risk != book.neg_risk)
+            || book.tick_size != rules.tick_size
+            || book.route()? != rules.route
         {
             return Err(PolyfillError::validation(
-                "Order book conflicts with market options",
+                "Order book conflicts with the order rules",
             ));
         }
-        let create_order_options = OrderOptions {
-            tick_size: Some(book.tick_size),
-            neg_risk: Some(book.neg_risk),
-            ..*options
-        };
         book.asks.sort_unstable_by_key(|ask| ask.price);
         let price = order_builder.calculate_market_price(&book.asks, order_args.amount)?;
-        order_builder.create_market_order(self.chain_id, order_args, price, &create_order_options)
+        order_builder.create_market_order(order_args, price, rules, now_ms)
     }
 
-    /// Post an order to the exchange
-    pub async fn post_order(
-        &self,
-        order: SignedOrderRequest,
-        order_type: OrderType,
-    ) -> Result<Value> {
-        self.post_order_with_options(order, order_type, false).await
-    }
-
-    /// Post a signed order with post_only option
-    /// If post_only is true, the order will only rest on the book and reject if it would cross the spread
-    pub async fn post_order_with_options(
-        &self,
-        order: SignedOrderRequest,
-        order_type: OrderType,
-        post_only: bool,
-    ) -> Result<Value> {
-        let auth @ (_, creds) = self.l2_auth()?;
-        let body = PostOrder::new(order, creds.api_key.clone(), order_type, post_only)?;
-        self.post_order_body(auth, "/order", &body).await
-    }
-
-    /// Post multiple signed orders in one request.
+    /// Submit `order` once and report what the exchange's reply proves. Never replayed.
     ///
-    /// This uses the CLOB batch endpoint (`POST /orders`) and returns
-    /// the raw JSON payload so callers can inspect per-order outcomes.
-    pub async fn post_orders(&self, args: &[PostOrderArgs]) -> Result<Value> {
-        if args.is_empty() {
+    /// # Errors
+    ///
+    /// An error means nothing was sent: missing credentials, an incompatible or too-near
+    /// `time_in_force`, or a failed connection. A failure after sending is
+    /// [`Submission::Unknown`] instead.
+    pub async fn submit(
+        &self,
+        order: &SignedOrder,
+        time_in_force: TimeInForce,
+    ) -> Result<Submission> {
+        let (_, creds) = self.l2_auth()?;
+        let body = order_body(order, &creds.api_key, time_in_force, now_secs())?;
+        let request = self.order_request("/order", &body)?;
+        let (response, signature) = match self.execute_signed(request).await {
+            Ok(reply) => reply,
+            // Building the request and connecting both precede the first byte sent.
+            Err(error) if error.is_builder() || error.is_connect() => return Err(error.into()),
+            Err(error) => return Ok(Submission::Unknown(error.into())),
+        };
+
+        let status = response.status().as_u16();
+        let hint = retry_after(&response);
+        let mut submission = match response.bytes().await {
+            Ok(body) => classify_submission(&order.id, status, &body),
+            // A refusal status is conclusive even if its explanation never arrives.
+            Err(error) => match classify_submission(&order.id, status, &[]) {
+                Submission::Unknown(_) => Submission::Unknown(error.into()),
+                conclusive => conclusive,
+            },
+        };
+        match &mut submission {
+            Submission::Rejected(reason) => redact_error(reason, creds, &signature),
+            Submission::Unknown(PolyfillError::Api {
+                message,
+                retry_after,
+                ..
+            }) => {
+                redact_error(message, creds, &signature);
+                *retry_after = hint;
+            },
+            Submission::Accepted(_) | Submission::Unknown(_) => {},
+        }
+        Ok(submission)
+    }
+
+    /// Post several signed orders in one request and return the raw per-order results.
+    ///
+    /// # Errors
+    ///
+    /// A validation, authentication or connection error means nothing was sent. After any other
+    /// error the orders may be live: reconcile each by [`SignedOrder::id`] before replacing it.
+    pub async fn post_orders(&self, orders: &[(&SignedOrder, TimeInForce)]) -> Result<Value> {
+        if orders.is_empty() {
             return Ok(Value::Array(Vec::new()));
         }
 
-        let auth @ (_, creds) = self.l2_auth()?;
-        let now = crate::types::unix_seconds()?;
-        let body = args
+        let (_, creds) = self.l2_auth()?;
+        let now = now_secs();
+        let body = orders
             .iter()
-            .map(|a| {
-                PostOrder::at(
-                    a.order.clone(),
-                    creds.api_key.clone(),
-                    a.order_type,
-                    a.post_only,
-                    now,
-                )
-            })
+            .map(|&(order, time_in_force)| order_body(order, &creds.api_key, time_in_force, now))
             .collect::<Result<Vec<_>>>()?;
-
-        self.post_order_body(auth, "/orders", &body).await
+        let request = self.order_request("/orders", &body)?;
+        Ok(self.send_signed(request).await?.json().await?)
     }
 
-    async fn post_order_body(
+    fn order_request(
         &self,
-        auth: (&OrderBuilder, &ApiCreds),
         endpoint: &str,
         body: &impl serde::Serialize,
-    ) -> Result<Value> {
+    ) -> Result<RequestBuilder> {
         let bytes = serde_json::to_vec(body)?;
-        let req = self
-            .signed_request(auth, Method::POST, endpoint, Some(bytes))?
+        Ok(self
+            .signed_request(self.l2_auth()?, Method::POST, endpoint, Some(bytes))?
             .header("Accept", "application/json")
             .header("Origin", "https://polymarket.com")
-            .header("Referer", "https://polymarket.com/");
-
-        Ok(self.send_signed(req).await?.json().await?)
-    }
-
-    /// Create and post an order in one call
-    pub async fn create_and_post_order(
-        &self,
-        order_args: &OrderArgs,
-        options: &OrderOptions,
-    ) -> Result<Value> {
-        let order = self.create_order(order_args, 0, options).await?;
-        self.post_order(order.order, OrderType::GTC).await
+            .header("Referer", "https://polymarket.com/"))
     }
 
     /// Cancel exactly one scope, returning confirmed IDs and per-ID failure reasons.
@@ -1346,15 +1320,29 @@ fn is_existing_api_key(body: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClobClient, OrderArgs as ClientOrderArgs};
-    use crate::types::{ClobMarketDetails, OrderOptions, Side};
+    use super::{classify_submission, ClobClient, OrderArgs as ClientOrderArgs};
+    use crate::types::{
+        ClobMarketDetails, OrderRules, PlacementStatus, Route, Side, Submission, TimeInForce,
+    };
     use crate::{ApiCredentials, CancelResponse, CancelScope, PolyfillError};
+    use alloy_primitives::B256;
     use mockito::{Matcher, Server};
     use rust_decimal::Decimal;
     use serde::Deserialize;
     use serde_json::json;
     use std::str::FromStr;
     use tokio;
+
+    const NOW_MS: u64 = 1_777_000_000_123;
+
+    fn rules(route: Route) -> OrderRules {
+        OrderRules {
+            route,
+            tick_size: Decimal::new(1, 2),
+            minimum_order_size: Decimal::from(5),
+            builder: B256::ZERO,
+        }
+    }
 
     fn reconciliation_client(url: &str) -> ClobClient {
         let mut client = create_test_client_with_auth(url);
@@ -2062,24 +2050,9 @@ mod tests {
         ClobClient::with_l1_headers(
             base_url,
             "0x1234567890123456789012345678901234567890123456789012345678901234",
-            137,
             crate::Wallet::Eoa,
         )
         .unwrap()
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn current_thread_client_can_request_server_time() {
-        let mut server = Server::new_async().await;
-        let time = server
-            .mock("GET", "/time")
-            .with_body("1700000000")
-            .create_async()
-            .await;
-
-        let client = ClobClient::new(&server.url());
-        assert_eq!(client.get_server_time().await.unwrap(), 1_700_000_000);
-        time.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2095,7 +2068,6 @@ mod tests {
         let client = create_test_client_with_auth("https://test.example.com");
         assert_eq!(client.base_url, "https://test.example.com");
         assert!(client.signer().is_some());
-        assert_eq!(client.chain_id, 137);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2109,7 +2081,6 @@ mod tests {
         let client = ClobClient::with_l2_headers(
             "https://test.example.com",
             "0x1234567890123456789012345678901234567890123456789012345678901234",
-            137,
             crate::Wallet::Eoa,
             api_creds,
         )
@@ -2118,7 +2089,6 @@ mod tests {
         assert_eq!(client.base_url, "https://test.example.com");
         assert!(client.signer().is_some());
         assert!(client.api_creds.is_some());
-        assert_eq!(client.chain_id, 137);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2538,33 +2508,36 @@ mod tests {
             token_id: "123".into(),
             amount: Decimal::new(101, 2),
             max_price: Decimal::new(52001, 5),
+            minimum_market_buy_cash: Decimal::ONE,
         };
-        let mut options = OrderOptions::new(crate::OrderProtocol::V2);
-        assert!(client.create_market_order(&args, &options).await.is_err());
-        options.minimum_market_buy_cash = Some(Decimal::ONE);
-        let signed = client.create_market_order(&args, &options).await.unwrap();
-        assert_eq!(signed.order.maker_amount(), "1010000");
-        assert_eq!(signed.order.taker_amount(), "1942300");
+        let snapshot = client.get_order_book("123").await.unwrap();
+        let signed = client
+            .create_market_order(&args, snapshot, &rules(Route::V2), NOW_MS)
+            .unwrap();
+        assert_eq!(signed.maker_amount(), "1010000");
+        assert_eq!(signed.taker_amount(), "1942300");
         book.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn market_buy_requires_matching_book_and_fresh_price_within_cap() {
-        use crate::OrderProtocol::{Ctf, V2};
+        use Route::V2;
 
+        const CTF: Route = Route::Ctf { neg_risk: false };
         let args = crate::MarketOrderArgs {
             token_id: "123".into(),
             amount: Decimal::ONE,
             max_price: Decimal::new(50, 2),
+            minimum_market_buy_cash: Decimal::ONE,
         };
-        for (version, protocol, asset, risk, ask, accepted) in [
-            (None, Ctf, "123", false, "0.50", true),
+        for (version, route, asset, risk, ask, accepted) in [
+            (None, CTF, "123", false, "0.50", true),
             (None, V2, "123", false, "0.50", false),
-            (Some(json!("v2")), Ctf, "123", false, "0.50", false),
+            (Some(json!("v2")), CTF, "123", false, "0.50", false),
             (Some(json!("v3")), V2, "123", false, "0.50", false),
-            (Some(json!(null)), Ctf, "123", false, "0.50", false),
+            (Some(json!(null)), CTF, "123", false, "0.50", false),
             (Some(json!("v2")), V2, "456", false, "0.50", false),
-            (Some(json!("v2")), V2, "123", true, "0.50", false),
+            (None, CTF, "123", true, "0.50", false),
             (Some(json!("v2")), V2, "123", false, "0.51", false),
         ] {
             let mut body = json!({
@@ -2583,38 +2556,92 @@ mod tests {
                 .with_body(body.to_string())
                 .create_async()
                 .await;
-            let mut options = OrderOptions::new(protocol);
-            options.minimum_market_buy_cash = Some(Decimal::ONE);
-            options.neg_risk = Some(false);
-            let result = client.create_market_order(&args, &options).await;
+            let result = client
+                .get_order_book("123")
+                .await
+                .and_then(|book| client.create_market_order(&args, book, &rules(route), NOW_MS));
             assert_eq!(result.is_ok(), accepted, "{body}: {result:?}");
             book.assert_async().await;
         }
     }
 
+    #[test]
+    fn submission_outcome_follows_status_then_id() {
+        use PlacementStatus::{Delayed, Live, Matched};
+
+        // None marks an unknown outcome and Err a refusal with its reason.
+        for (status, body, expected) in [
+            (
+                200,
+                r#"{"success":true,"orderID":"id","status":"live","errorMsg":""}"#,
+                Some(Ok(Live)),
+            ),
+            (
+                201,
+                r#"{"orderID":"id","status":"matched"}"#,
+                Some(Ok(Matched)),
+            ),
+            (
+                200,
+                r#"{"orderID":"id","status":"delayed"}"#,
+                Some(Ok(Delayed)),
+            ),
+            (200, r#"{"orderID":"id","status":"unmatched"}"#, None),
+            (200, r#"{"orderID":"id"}"#, None),
+            (200, r#"{"orderID":"other","status":"live"}"#, None),
+            (
+                200,
+                r#"{"success":true,"orderID":"","status":"","errorMsg":"no"}"#,
+                None,
+            ),
+            (
+                200,
+                r#"{"success":false,"orderID":"","status":"","errorMsg":"no"}"#,
+                Some(Err("no")),
+            ),
+            (
+                200,
+                r#"{"success":"false","orderID":"id","status":"live"}"#,
+                None,
+            ),
+            (200, "", None),
+            (302, "", None),
+            (400, r#"{"error":"no"}"#, Some(Err("HTTP 400: no"))),
+            (401, "plain text", Some(Err("HTTP 401: plain text"))),
+            (408, r#"{"error":"no"}"#, None),
+            (425, "", Some(Err("HTTP 425: "))),
+            (429, r#"{"error":"no"}"#, Some(Err("HTTP 429: no"))),
+            (500, r#"{"error":"no"}"#, None),
+            (503, r#"{"orderID":"id","status":"live"}"#, None),
+        ] {
+            let actual = classify_submission("id", status, body.as_bytes());
+            let actual = match &actual {
+                Submission::Accepted(status) => Some(Ok(*status)),
+                Submission::Rejected(reason) => Some(Err(reason.as_str())),
+                Submission::Unknown(_) => None,
+            };
+            assert_eq!(actual, expected, "{status} {body}");
+        }
+    }
+
     #[tokio::test]
     async fn single_and_batch_posts_preserve_validated_order_fields() {
-        use crate::types::{OrderProtocol, OrderType, PostOrderArgs};
-
         let mut server = Server::new_async().await;
         let client = reconciliation_client(&server.url());
-        let options = OrderOptions {
-            tick_size: Some(Decimal::new(1, 2)),
-            minimum_order_size: Some(Decimal::from(5)),
-            ..OrderOptions::new(OrderProtocol::V2)
-        };
         let args = ClientOrderArgs::new("123", Decimal::new(5, 1), Decimal::from(5), Side::SELL);
-        let mut order = client.create_order(&args, 0, &options).await.unwrap().order;
+        let order = client
+            .create_order(&args, &rules(Route::V2), NOW_MS)
+            .unwrap();
+        let mut signed = serde_json::to_value(&order).unwrap();
+        signed["expiration"] = json!("0");
         let expected = json!({
-            "order": order, "owner": "fixture", "orderType": "GTC",
+            "order": signed, "owner": "fixture", "orderType": "GTC",
             "postOnly": true, "deferExec": false
         });
-        // GTC must clear a stale GTD deadline before serializing either request.
-        order.expiration = "123".into();
         let single = server
             .mock("POST", "/order")
             .match_body(Matcher::Json(expected.clone()))
-            .with_body(r#"{"orderID":"a"}"#)
+            .with_body(json!({"orderID": order.id(), "status": "live"}).to_string())
             .create_async()
             .await;
         let batch = server
@@ -2623,24 +2650,19 @@ mod tests {
             .with_body(r#"[{"orderID":"b"}]"#)
             .create_async()
             .await;
-        let response = client
-            .post_order_with_options(order.clone(), OrderType::GTC, true)
-            .await
-            .unwrap();
-        assert_eq!(response["orderID"], "a");
-        let entries = [PostOrderArgs::new(order, OrderType::GTC, true)];
-        assert_eq!(
-            client.post_orders(&entries).await.unwrap()[0]["orderID"],
-            "b"
-        );
+        let post_only = TimeInForce::Gtc { post_only: true };
+        assert!(matches!(
+            client.submit(&order, post_only).await.unwrap(),
+            Submission::Accepted(PlacementStatus::Live)
+        ));
+        let batched = client.post_orders(&[(&order, post_only)]).await.unwrap();
+        assert_eq!(batched[0]["orderID"], "b");
         single.assert_async().await;
         batch.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn invalid_single_and_mixed_batch_never_post() {
-        use crate::types::{OrderProtocol, OrderType, PostOrderArgs};
-
         let mut server = Server::new_async().await;
         let single = server.mock("POST", "/order").expect(0).create_async().await;
         let batch = server
@@ -2650,124 +2672,37 @@ mod tests {
             .await;
         let mut client = create_test_client_with_auth(&server.url());
         client.set_api_creds(ApiCredentials::default());
-        let options = OrderOptions {
-            tick_size: Some(Decimal::new(1, 2)),
-            minimum_order_size: Some(Decimal::from(5)),
-            ..OrderOptions::new(OrderProtocol::V2)
+        let mut args = ClientOrderArgs::new("123", Decimal::new(5, 1), Decimal::from(5), Side::BUY);
+        let buy = client
+            .create_order(&args, &rules(Route::V2), NOW_MS)
+            .unwrap();
+        args.side = Side::SELL;
+        let sell = client
+            .create_order(&args, &rules(Route::V2), NOW_MS)
+            .unwrap();
+        let post_only = TimeInForce::Gtc { post_only: true };
+        let expired = TimeInForce::Gtd {
+            expires_at: NOW_MS / 1000,
+            post_only: false,
         };
-        let args = ClientOrderArgs::new("123", Decimal::new(5, 1), Decimal::from(5), Side::SELL);
-        let order = client.create_order(&args, 0, &options).await.unwrap().order;
-        for (kind, post_only) in [
-            (OrderType::GTD, false),
-            (OrderType::FAK, true),
-            (OrderType::FOK, true),
+        for (order, time_in_force) in [
+            (&sell, expired),
+            (&buy, TimeInForce::Fak),
+            (&buy, TimeInForce::Fok),
         ] {
             assert!(matches!(
+                client.submit(order, time_in_force).await,
+                Err(PolyfillError::Validation { .. })
+            ));
+            assert!(matches!(
                 client
-                    .post_order_with_options(order.clone(), kind, post_only)
+                    .post_orders(&[(&sell, post_only), (order, time_in_force)])
                     .await,
                 Err(PolyfillError::Validation { .. })
             ));
-            let entries = [
-                PostOrderArgs::new(order.clone(), OrderType::GTC, true),
-                PostOrderArgs::new(order.clone(), kind, post_only),
-            ];
-            assert!(matches!(
-                client.post_orders(&entries).await,
-                Err(PolyfillError::Validation { .. })
-            ));
         }
-        assert!(matches!(
-            client.post_order(order, OrderType::GTD).await,
-            Err(PolyfillError::Validation { .. })
-        ));
         single.assert_async().await;
         batch.assert_async().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_create_order_missing_tick_uses_clob_market_info() {
-        let mut server = Server::new_async().await;
-        let markets_by_token_mock = server
-            .mock("GET", "/markets-by-token/123")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"condition_id": "0xcondition"}"#)
-            .create_async()
-            .await;
-        let mut metadata: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/clob_market_info_fee_enabled.json"
-        ))
-        .unwrap();
-        metadata["v"] = "v1".into();
-        metadata["nr"] = false.into();
-        metadata["t"][0]["t"] = "123".into();
-        let clob_market_mock = server
-            .mock("GET", "/clob-markets/0xcondition")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(metadata.to_string())
-            .create_async()
-            .await;
-        let tick_size_mock = server
-            .mock("GET", "/tick-size")
-            .expect(0)
-            .create_async()
-            .await;
-
-        let client = create_test_client_with_auth(&server.url());
-        let order_args = ClientOrderArgs::new(
-            "123",
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("10").unwrap(),
-            Side::BUY,
-        );
-        let options = OrderOptions::new(crate::types::OrderProtocol::Ctf);
-        let result = client.create_order(&order_args, 0, &options).await;
-
-        markets_by_token_mock.assert_async().await;
-        clob_market_mock.assert_async().await;
-        tick_size_mock.assert_async().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn supplied_tick_still_resolves_minimum_and_validates_protocol() {
-        let args = ClientOrderArgs::new("123", Decimal::new(5, 1), Decimal::from(5), Side::BUY);
-        let options = OrderOptions {
-            tick_size: Some(Decimal::new(1, 3)),
-            ..OrderOptions::new(crate::OrderProtocol::V2)
-        };
-        for version in ["v2", "v1"] {
-            let mut server = Server::new_async().await;
-            let client = create_test_client_with_auth(&server.url());
-            let by_token = server
-                .mock("GET", "/markets-by-token/123")
-                .with_body(r#"{"condition_id":"0xcondition"}"#)
-                .create_async()
-                .await;
-            // Includes a fractional fd.r and omits gst. Both versions are otherwise signable.
-            let mut market: serde_json::Value = serde_json::from_str(include_str!(
-                "../tests/fixtures/clob_market_info_fee_enabled.json"
-            ))
-            .unwrap();
-            market["t"][0]["t"] = json!("123");
-            market["v"] = json!(version);
-            market["nr"] = json!(false);
-            let details = server
-                .mock("GET", "/clob-markets/0xcondition")
-                .with_body(market.to_string())
-                .create_async()
-                .await;
-            let result = client.create_order(&args, 0, &options).await;
-            if version == "v2" {
-                assert_eq!(result.unwrap().order.taker_amount(), "5000000");
-            } else {
-                assert!(matches!(result, Err(PolyfillError::Validation { .. })));
-            }
-            by_token.assert_async().await;
-            details.assert_async().await;
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2891,7 +2826,6 @@ mod tests {
         // Test with auth
         let auth_client = create_test_client_with_auth("https://test.example.com");
         assert!(auth_client.signer().is_some());
-        assert_eq!(auth_client.chain_id, 137);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2999,7 +2933,6 @@ mod tests {
             let client = ClobClient::with_l2_headers(
                 &server.url(),
                 &key,
-                137,
                 wallet,
                 ApiCredentials {
                     api_key: "fixture".into(),

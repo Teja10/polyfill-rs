@@ -87,6 +87,11 @@ required-features = ["stream"]
 name = "comprehensive_demo"
 required-features = ["stream"]
 
+# Run its order-safety tests with `cargo test`.
+[[example]]
+name = "clob_v2_preprod_lifecycle"
+test = true
+
 [[bench]]
 name = "book_updates"
 harness = false

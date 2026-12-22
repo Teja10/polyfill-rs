@@ -4,8 +4,8 @@
 //! for secure communication with the Polymarket CLOB API.
 
 use crate::errors::{PolyfillError, Result};
-use crate::orders::Wallet;
-use crate::types::{ApiCredentials, OrderOptions};
+use crate::orders::{order_eip712_domain, Wallet, POLYGON_CHAIN_ID};
+use crate::types::{ApiCredentials, Route};
 use alloy_primitives::{hex::encode_prefixed, B256, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
@@ -77,7 +77,6 @@ pub fn sign_clob_auth_message(
     nonce: U256,
 ) -> Result<String> {
     let message = "This message attests that I control the given wallet".to_string();
-    let polygon = 137;
 
     let auth_struct = ClobAuth {
         address: signer.address(),
@@ -89,7 +88,7 @@ pub fn sign_clob_auth_message(
     let domain = eip712_domain!(
         name: "ClobAuthDomain",
         version: "1",
-        chain_id: polygon,
+        chain_id: POLYGON_CHAIN_ID,
     );
 
     let signature = signer
@@ -99,13 +98,13 @@ pub fn sign_clob_auth_message(
     Ok(encode_prefixed(signature.as_bytes()))
 }
 
-/// Sign `order` with `signer` and return (order ID, signature) as prefixed hex.
-/// Fails on an unsupported chain, missing CTF risk selection, or signing error.
+/// Sign `order` for the exchange on `route` and return (order ID, signature) as prefixed hex.
+/// Fails if the order's maker, signer and signature type do not fit `signer`, or on a signing
+/// error.
 pub fn sign_order_message(
     signer: &PrivateKeySigner,
     order: &Order,
-    chain_id: u64,
-    options: &OrderOptions,
+    route: Route,
 ) -> Result<(String, String)> {
     let owner = signer.address();
     let wallet = Wallet::from_parts(order.signatureType, order.maker, owner)?;
@@ -114,14 +113,14 @@ pub fn sign_order_message(
             "Order signer does not match wallet",
         ));
     }
-    let domain = crate::orders::order_eip712_domain(chain_id, options)?;
+    let domain = order_eip712_domain(route);
     let digest = order.eip712_signing_hash(&domain);
     let signature = if let Wallet::Deposit(address) = wallet {
         let nested = TypedDataSign {
             contents: order.clone(),
             name: "DepositWallet".into(),
             version: "1".into(),
-            chainId: U256::from(chain_id),
+            chainId: U256::from(POLYGON_CHAIN_ID),
             verifyingContract: address,
             salt: B256::ZERO,
         };
@@ -146,11 +145,9 @@ pub fn sign_order_message(
     Ok((encode_prefixed(digest), signature))
 }
 
-/// Compute the EIP-712 order ID for `order` on `chain_id` using `options`.
-/// Returns an error for unsupported chains or missing CTF risk selection.
-pub fn hash_order_message(order: &Order, chain_id: u64, options: &OrderOptions) -> Result<B256> {
-    let domain = crate::orders::order_eip712_domain(chain_id, options)?;
-    Ok(order.eip712_signing_hash(&domain))
+/// Compute the EIP-712 order ID for `order` on `route`.
+pub fn hash_order_message(order: &Order, route: Route) -> B256 {
+    order.eip712_signing_hash(&order_eip712_domain(route))
 }
 
 /// Return the URL-safe L2 signature for `timestamp`, `method`, path and exact transmitted body.
@@ -423,13 +420,12 @@ mod tests {
             metadata: B256::ZERO,
             builder: B256::ZERO,
         };
-        let options = OrderOptions::new(crate::types::OrderProtocol::V2);
-        assert!(sign_order_message(&signer, &order, 137, &options).is_err());
+        assert!(sign_order_message(&signer, &order, Route::V2).is_err());
         order.signatureType = 4;
-        assert!(sign_order_message(&signer, &order, 137, &options).is_err());
+        assert!(sign_order_message(&signer, &order, Route::V2).is_err());
         order.signatureType = 1;
         order.signer = order.maker;
-        assert!(sign_order_message(&signer, &order, 137, &options).is_err());
+        assert!(sign_order_message(&signer, &order, Route::V2).is_err());
     }
 
     #[test]

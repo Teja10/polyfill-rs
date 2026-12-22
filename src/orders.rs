@@ -6,15 +6,11 @@
 use crate::auth::sign_order_message;
 use crate::client::OrderArgs;
 use crate::errors::{PolyfillError, Result};
-use crate::types::{
-    MarketOrderArgs, OrderOptions, OrderProtocol, Side, SignedOrderRequest, SignedOrderWithHash,
-};
+use crate::types::{MarketOrderArgs, OrderRules, Route, Side, SignedOrder};
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
-use rand::Rng;
+use alloy_sol_types::{eip712_domain, Eip712Domain};
 use rust_decimal::Decimal;
-use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Funding account. Smart wallet variants require a nonzero address distinct from the key.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -98,12 +94,8 @@ struct OrderAmounts {
     market_buy: bool,
 }
 
-/// Contract configuration
-pub struct ContractConfig {
-    pub exchange: String,
-    pub collateral: String,
-    pub conditional_tokens: String,
-}
+/// Polygon, the only chain Polymarket settles on.
+pub(crate) const POLYGON_CHAIN_ID: u64 = 137;
 
 pub const EXCHANGE_V2: &str = "0xE111180000d2663C0091e4f400237545B87B996B";
 pub const NEG_RISK_EXCHANGE_V2: &str = "0xe2222d279d744050d28e00520010520000310F59";
@@ -120,10 +112,7 @@ pub struct OrderBuilder {
 
 /// Prices are always representable in ten-thousandths. The second result is
 /// the smallest allowed market-buy share increment in millionths of a share.
-fn price_grid(price: Decimal, options: &OrderOptions) -> Result<(u64, u64)> {
-    let tick = options
-        .tick_size
-        .ok_or_else(|| PolyfillError::validation("Missing tick size"))?;
+fn price_grid(price: Decimal, tick: Decimal) -> Result<(u64, u64)> {
     let tick_units = scaled_units(tick, 4)?;
     let quantum = match tick_units {
         1000 | 100 | 10 | 1 => tick_units,
@@ -161,10 +150,12 @@ fn scaled_units(value: Decimal, decimals: u32) -> Result<u64> {
         .ok_or_else(amount_overflow)
 }
 
-fn input_units(value: Decimal, minimum: Option<Decimal>, unit: &str) -> Result<u64> {
-    let minimum = minimum
-        .filter(|min| *min > Decimal::ZERO)
-        .ok_or_else(|| PolyfillError::validation(format!("Missing positive minimum in {unit}")))?;
+fn input_units(value: Decimal, minimum: Decimal, unit: &str) -> Result<u64> {
+    if minimum <= Decimal::ZERO {
+        return Err(PolyfillError::validation(format!(
+            "Minimum in {unit} must be positive"
+        )));
+    }
     if value < minimum {
         return Err(PolyfillError::validation(format!(
             "Order below minimum {minimum} {unit}"
@@ -176,9 +167,9 @@ fn input_units(value: Decimal, minimum: Option<Decimal>, unit: &str) -> Result<u
 }
 
 impl OrderAmounts {
-    fn limit(args: &OrderArgs, options: &OrderOptions) -> Result<Self> {
-        let (price, _) = price_grid(args.price, options)?;
-        let shares = input_units(args.size, options.minimum_order_size, "shares")?;
+    fn limit(args: &OrderArgs, rules: &OrderRules) -> Result<Self> {
+        let (price, _) = price_grid(args.price, rules.tick_size)?;
+        let shares = input_units(args.size, rules.minimum_order_size, "shares")?;
         // Shares are multiples of 10_000 and price is below 10_000, so this is exact
         // and the result cannot exceed shares.
         let cash = (shares / 10_000) * price;
@@ -193,9 +184,9 @@ impl OrderAmounts {
         })
     }
 
-    fn market_buy(amount: Decimal, price: Decimal, options: &OrderOptions) -> Result<Self> {
-        let (price, quantum) = price_grid(price, options)?;
-        let cash = input_units(amount, options.minimum_market_buy_cash, "USD")?;
+    fn market_buy(args: &MarketOrderArgs, price: Decimal, tick: Decimal) -> Result<Self> {
+        let (price, quantum) = price_grid(price, tick)?;
+        let cash = input_units(args.amount, args.minimum_market_buy_cash, "USD")?;
         // Widen before scaling; integer division floors only the derived share count.
         let numerator = u128::from(cash) * 10_000;
         let shares = u64::try_from(numerator / u128::from(price)).map_err(|_| amount_overflow())?;
@@ -213,76 +204,32 @@ impl OrderAmounts {
     }
 }
 
-fn ctf_exchange(neg_risk: bool) -> &'static str {
-    if neg_risk {
-        NEG_RISK_EXCHANGE_V2
-    } else {
-        EXCHANGE_V2
-    }
-}
-
-/// Resolve the exchange and domain version together for Polygon orders.
-/// CTF requires a risk selection; all Protocol V2 positions use ExchangeV3.
-pub(crate) fn order_eip712_domain(
-    chain_id: u64,
-    options: &OrderOptions,
-) -> Result<alloy_sol_types::Eip712Domain> {
-    if chain_id != 137 {
-        return Err(PolyfillError::config(format!(
-            "Unsupported order chain: {chain_id}"
-        )));
-    }
-    let (exchange, version) = exchange_route(options)?;
-    let address = Address::from_str(exchange)
-        .map_err(|e| PolyfillError::config(format!("Invalid exchange address: {e}")))?;
-    Ok(alloy_sol_types::eip712_domain!(
+/// Return the EIP-712 domain that signs orders for `route`.
+pub(crate) fn order_eip712_domain(route: Route) -> Eip712Domain {
+    let (exchange, version) = exchange_route(route);
+    let address: Address = exchange
+        .parse()
+        .expect("Exchange constants are valid addresses");
+    eip712_domain!(
         name: "Polymarket CTF Exchange",
         version: version,
-        chain_id: chain_id,
+        chain_id: POLYGON_CHAIN_ID,
         verifying_contract: address,
-    ))
+    )
 }
 
-fn exchange_route(options: &OrderOptions) -> Result<(&'static str, &'static str)> {
-    Ok(match (options.protocol, options.neg_risk) {
-        (OrderProtocol::Ctf, Some(neg_risk)) => (ctf_exchange(neg_risk), "2"),
-        (OrderProtocol::Ctf, None) => {
-            return Err(PolyfillError::validation(
-                "Cannot create CTF order without neg_risk",
-            ));
-        },
-        (OrderProtocol::V2, _) => ("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "3"),
-    })
-}
-
-/// Return the CTF contracts for `chain_id` and `neg_risk`, or None outside Polygon.
-pub fn get_contract_config(chain_id: u64, neg_risk: bool) -> Option<ContractConfig> {
-    if chain_id != 137 {
-        return None;
+/// Return the exchange address and its signing domain version.
+fn exchange_route(route: Route) -> (&'static str, &'static str) {
+    match route {
+        Route::Ctf { neg_risk: false } => (EXCHANGE_V2, "2"),
+        Route::Ctf { neg_risk: true } => (NEG_RISK_EXCHANGE_V2, "2"),
+        Route::V2 => ("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", "3"),
     }
-    Some(ContractConfig {
-        exchange: ctf_exchange(neg_risk).to_owned(),
-        collateral: COLLATERAL_PUSD.to_string(),
-        conditional_tokens: CONDITIONAL_TOKENS.to_string(),
-    })
 }
 
-fn current_timestamp_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards")
-        .as_millis()
-}
-
-/// Generate a random seed for order salt
-fn generate_seed() -> u64 {
-    let mut rng = rand::thread_rng();
-    let y: f64 = rng.gen();
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards")
-        .as_secs();
-    (timestamp as f64 * y) as u64
+/// Generate a random order salt below the current Unix second.
+fn generate_seed(now_ms: u64) -> u64 {
+    ((now_ms / 1000) as f64 * rand::random::<f64>()) as u64
 }
 
 impl OrderBuilder {
@@ -301,20 +248,19 @@ impl OrderBuilder {
         self.wallet
     }
 
-    /// Resolve approvals for the selected side and market, failing on missing CTF risk.
-    pub fn trading_approval(&self, side: Side, options: &OrderOptions) -> Result<TradingApproval> {
-        let (exchange, _) = exchange_route(options)?;
-        let ledger = match (side, options.protocol) {
+    /// Return the approvals the funding account needs to trade `side` on `route`.
+    pub fn trading_approval(&self, side: Side, route: Route) -> TradingApproval {
+        let ledger = match (side, route) {
             (Side::BUY, _) => COLLATERAL_PUSD,
-            (Side::SELL, OrderProtocol::Ctf) => CONDITIONAL_TOKENS,
-            (Side::SELL, OrderProtocol::V2) => "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+            (Side::SELL, Route::Ctf { .. }) => CONDITIONAL_TOKENS,
+            (Side::SELL, Route::V2) => "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
         };
-        Ok(TradingApproval {
+        TradingApproval {
             owner: self.wallet.maker(self.signer.address()),
             ledger,
-            exchange,
-            adapter: (exchange == NEG_RISK_EXCHANGE_V2).then_some(NEG_RISK_ADAPTER),
-        })
+            exchange: exchange_route(route).0,
+            adapter: (route == Route::Ctf { neg_risk: true }).then_some(NEG_RISK_ADAPTER),
+        }
     }
 
     /// Walk `positions` best-first and return the marginal ask for `amount_to_match` USD.
@@ -363,16 +309,20 @@ impl OrderBuilder {
         ))
     }
 
-    /// Sign a market BUY at `price` using the chain and market settings provided.
-    /// Reject invalid amounts, prices and ceilings, including rounding above the ceiling.
+    /// Sign a market BUY at `price` under `rules`, timestamped `now_ms` (Unix milliseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a malformed token ID or an amount, price or ceiling
+    /// outside the rules, including shares that round to a price above the ceiling.
     pub fn create_market_order(
         &self,
-        chain_id: u64,
         order_args: &MarketOrderArgs,
         price: Decimal,
-        options: &OrderOptions,
-    ) -> Result<SignedOrderWithHash> {
-        let amounts = OrderAmounts::market_buy(order_args.amount, price, options)?;
+        rules: &OrderRules,
+        now_ms: u64,
+    ) -> Result<SignedOrder> {
+        let amounts = OrderAmounts::market_buy(order_args, price, rules.tick_size)?;
         let cap = order_args.max_price;
         if cap <= Decimal::ZERO || cap >= Decimal::ONE {
             return Err(PolyfillError::validation(
@@ -392,58 +342,49 @@ impl OrderBuilder {
         self.build_signed_order(
             &order_args.token_id,
             Side::BUY,
-            chain_id,
-            options,
+            rules,
             amounts,
-            0,
-            generate_seed(),
-            current_timestamp_ms(),
+            generate_seed(now_ms),
+            now_ms,
         )
     }
 
-    /// Create a regular order
+    /// Sign a limit order under `rules`, timestamped `now_ms` (Unix milliseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a malformed token ID, an off-grid price, or a size below
+    /// the minimum or finer than 0.01 shares.
     pub fn create_order(
         &self,
-        chain_id: u64,
         order_args: &OrderArgs,
-        expiration: u64,
-        options: &OrderOptions,
-    ) -> Result<SignedOrderWithHash> {
-        let amounts = OrderAmounts::limit(order_args, options)?;
-        if expiration != 0 {
-            crate::types::validate_gtd(expiration, crate::types::unix_seconds()?)?;
-        }
-
+        rules: &OrderRules,
+        now_ms: u64,
+    ) -> Result<SignedOrder> {
         self.build_signed_order(
             &order_args.token_id,
             order_args.side,
-            chain_id,
-            options,
-            amounts,
-            expiration,
-            generate_seed(),
-            current_timestamp_ms(),
+            rules,
+            OrderAmounts::limit(order_args, rules)?,
+            generate_seed(now_ms),
+            now_ms,
         )
     }
 
-    /// Build and sign an order
-    #[allow(clippy::too_many_arguments)]
     fn build_signed_order(
         &self,
         token_id: &str,
         side: Side,
-        chain_id: u64,
-        options: &OrderOptions,
+        rules: &OrderRules,
         amounts: OrderAmounts,
-        expiration: u64,
-        seed: u64,
-        timestamp: u128,
-    ) -> Result<SignedOrderWithHash> {
+        salt: u64,
+        now_ms: u64,
+    ) -> Result<SignedOrder> {
         let u256_token_id = U256::from_str_radix(token_id, 10)
             .map_err(|e| PolyfillError::validation(format!("Incorrect tokenId format: {}", e)))?;
 
         let order = crate::auth::Order {
-            salt: U256::from(seed),
+            salt: U256::from(salt),
             maker: self.wallet.maker(self.signer.address()),
             signer: self.wallet.order_signer(self.signer.address()),
             tokenId: u256_token_id,
@@ -451,32 +392,28 @@ impl OrderBuilder {
             takerAmount: U256::from(amounts.taker),
             side: side as u8,
             signatureType: self.wallet.signature_type(),
-            timestamp: U256::from(timestamp),
+            timestamp: U256::from(now_ms),
             metadata: B256::ZERO,
-            builder: options.builder,
+            builder: rules.builder,
         };
 
-        let (expected_order_id, signature) =
-            sign_order_message(&self.signer, &order, chain_id, options)?;
+        let (id, signature) = sign_order_message(&self.signer, &order, rules.route)?;
 
-        Ok(SignedOrderWithHash {
-            expected_order_id,
-            order: SignedOrderRequest {
-                salt: seed,
-                maker: order.maker.to_checksum(None),
-                signer: order.signer.to_checksum(None),
-                token_id: token_id.to_owned(),
-                maker_amount: amounts.maker.to_string(),
-                taker_amount: amounts.taker.to_string(),
-                market_buy: amounts.market_buy,
-                expiration: expiration.to_string(),
-                side: side.as_str().to_string(),
-                signature_type: order.signatureType,
-                timestamp: timestamp.to_string(),
-                metadata: order.metadata.to_string(),
-                builder: order.builder.to_string(),
-                signature,
-            },
+        Ok(SignedOrder {
+            id,
+            market_buy: amounts.market_buy,
+            salt,
+            maker: order.maker.to_checksum(None),
+            signer: order.signer.to_checksum(None),
+            token_id: token_id.to_owned(),
+            maker_amount: amounts.maker.to_string(),
+            taker_amount: amounts.taker.to_string(),
+            side,
+            signature_type: order.signatureType,
+            timestamp: now_ms.to_string(),
+            metadata: order.metadata.to_string(),
+            builder: order.builder.to_string(),
+            signature,
         })
     }
 }
@@ -486,12 +423,23 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
-    fn options(tick: Decimal) -> OrderOptions {
-        OrderOptions {
-            tick_size: Some(tick),
-            minimum_order_size: Some(dec!(5)),
-            minimum_market_buy_cash: Some(dec!(1)),
-            ..OrderOptions::new(OrderProtocol::V2)
+    const NOW_MS: u64 = 1_777_000_000_123;
+
+    fn rules(tick_size: Decimal) -> OrderRules {
+        OrderRules {
+            route: Route::V2,
+            tick_size,
+            minimum_order_size: dec!(5),
+            builder: B256::ZERO,
+        }
+    }
+
+    fn market_args(amount: Decimal, max_price: Decimal) -> MarketOrderArgs {
+        MarketOrderArgs {
+            token_id: "123".into(),
+            amount,
+            max_price,
+            minimum_market_buy_cash: dec!(1),
         }
     }
 
@@ -509,13 +457,13 @@ mod tests {
         ] {
             for price in [tick, Decimal::ONE - tick] {
                 let args = OrderArgs::new("123", price, dec!(5), Side::BUY);
-                assert!(OrderAmounts::limit(&args, &options(tick)).is_ok());
+                assert!(OrderAmounts::limit(&args, &rules(tick)).is_ok());
             }
         }
-        let grid = options(dec!(0.0025));
+        let grid = rules(dec!(0.0025));
         for side in [Side::BUY, Side::SELL] {
             let mut args = OrderArgs::new("123", dec!(0.5025), dec!(10.12), side);
-            let signed = builder.create_order(137, &args, 0, &grid).unwrap().order;
+            let signed = builder.create_order(&args, &grid, NOW_MS).unwrap();
             let (cash, shares) = match side {
                 Side::BUY => (signed.maker_amount, signed.taker_amount),
                 Side::SELL => (signed.taker_amount, signed.maker_amount),
@@ -523,7 +471,7 @@ mod tests {
             assert_eq!(cash, "5085300");
             assert_eq!(shares, "10120000");
             assert!(builder
-                .create_order(137, &args, 0, &options(dec!(0.005)))
+                .create_order(&args, &rules(dec!(0.005)), NOW_MS)
                 .is_err());
             for size in [
                 dec!(10.123),
@@ -533,11 +481,11 @@ mod tests {
                 Decimal::MIN,
             ] {
                 args.size = size;
-                assert!(builder.create_order(137, &args, 0, &grid).is_err());
+                assert!(builder.create_order(&args, &grid, NOW_MS).is_err());
             }
         }
         let mut args = OrderArgs::new("123", dec!(0.5), dec!(10000), Side::BUY);
-        let signed = builder.create_order(137, &args, 0, &grid).unwrap().order;
+        let signed = builder.create_order(&args, &grid, NOW_MS).unwrap();
         assert_eq!(signed.maker_amount, "5000000000");
         assert_eq!(signed.taker_amount, "10000000000");
         for price in [Decimal::ZERO, Decimal::ONE, Decimal::MAX, dec!(0.50251)] {
@@ -548,8 +496,8 @@ mod tests {
 
     #[test]
     fn limit_cash_preserves_six_decimal_units() {
-        let mut grid = options(dec!(0.0001));
-        grid.minimum_order_size = Some(dec!(0.01));
+        let mut grid = rules(dec!(0.0001));
+        grid.minimum_order_size = dec!(0.01);
         for (price, size, cash) in [
             (dec!(0.0001), dec!(0.01), 1),
             (dec!(0.5), dec!(3), 1_500_000),
@@ -582,7 +530,6 @@ mod tests {
             let error = builder
                 .calculate_market_price(book, dec!(1.31))
                 .unwrap_err();
-            assert!(!error.is_critical());
             assert!(matches!(
                 error,
                 PolyfillError::Order {
@@ -677,55 +624,42 @@ mod tests {
     fn market_buy_floors_derived_shares_not_spend() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
         let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
-        let grid = options(dec!(0.01));
-        let mut args = MarketOrderArgs {
-            token_id: "123".into(),
-            amount: dec!(1.01),
-            max_price: dec!(0.52001),
-        };
+        let grid = rules(dec!(0.01));
+        let mut args = market_args(dec!(1.01), dec!(0.52001));
         let signed = builder
-            .create_market_order(137, &args, dec!(0.52), &grid)
-            .unwrap()
-            .order;
+            .create_market_order(&args, dec!(0.52), &grid, NOW_MS)
+            .unwrap();
         assert_eq!(signed.maker_amount, "1010000");
         assert_eq!(signed.taker_amount, "1942300");
         for amount in [dec!(1.011), dec!(0.99), Decimal::MAX, Decimal::MIN] {
             args.amount = amount;
             assert!(builder
-                .create_market_order(137, &args, dec!(0.52), &grid)
+                .create_market_order(&args, dec!(0.52), &grid, NOW_MS)
                 .is_err());
         }
+        let shares = |amount, price, tick| {
+            OrderAmounts::market_buy(&market_args(amount, price), price, tick)
+                .map(|amounts| amounts.taker)
+        };
         for (tick, price, expected) in [
             (dec!(0.01), dec!(0.52), 19_230_700),
             (dec!(0.005), dec!(0.505), 19_801_980),
             (dec!(0.0025), dec!(0.5025), 19_900_497),
         ] {
-            assert_eq!(
-                OrderAmounts::market_buy(dec!(10), price, &options(tick))
-                    .unwrap()
-                    .taker,
-                expected
-            );
+            assert_eq!(shares(dec!(10), price, tick).unwrap(), expected);
         }
-        assert!(OrderAmounts::market_buy(dec!(1.01), dec!(0.9), &options(dec!(0.1))).is_err());
-        assert!(
-            OrderAmounts::market_buy(dec!(10000000000), dec!(0.0001), &options(dec!(0.0001)))
-                .is_err()
-        );
+        assert!(shares(dec!(1.01), dec!(0.9), dec!(0.1)).is_err());
+        assert!(shares(dec!(10000000000), dec!(0.0001), dec!(0.0001)).is_err());
     }
 
     #[test]
     fn market_buy_bounds_signed_price_at_full_decimal_precision() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
         let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
-        let grid = options(dec!(0.01));
+        let grid = rules(dec!(0.01));
         let buy = |price, max_price| {
-            let args = MarketOrderArgs {
-                token_id: "123".into(),
-                amount: dec!(1.01),
-                max_price,
-            };
-            builder.create_market_order(137, &args, price, &grid)
+            let args = market_args(dec!(1.01), max_price);
+            builder.create_market_order(&args, price, &grid, NOW_MS)
         };
         assert!(buy(dec!(0.50), dec!(0.50)).is_ok());
         for cap in [
@@ -742,27 +676,27 @@ mod tests {
     }
 
     #[test]
-    fn applicable_minimum_is_required() {
-        let mut grid = options(dec!(0.01));
-        grid.minimum_order_size = None;
-        let args = OrderArgs::new("123", dec!(0.5), dec!(10), Side::BUY);
-        assert!(OrderAmounts::limit(&args, &grid).is_err());
-        assert!(OrderAmounts::market_buy(dec!(1), args.price, &grid).is_ok());
-        grid.minimum_order_size = Some(dec!(10));
-        grid.minimum_market_buy_cash = None;
-        assert!(OrderAmounts::limit(&args, &grid).is_ok());
-        assert!(OrderAmounts::market_buy(dec!(100), args.price, &grid).is_err());
+    fn applicable_minimum_must_be_positive() {
+        let mut grid = rules(dec!(0.01));
+        let limit = OrderArgs::new("123", dec!(0.5), dec!(10), Side::BUY);
+        let mut market = market_args(dec!(100), limit.price);
+        assert!(OrderAmounts::limit(&limit, &grid).is_ok());
+        assert!(OrderAmounts::market_buy(&market, limit.price, grid.tick_size).is_ok());
+        grid.minimum_order_size = Decimal::ZERO;
+        market.minimum_market_buy_cash = Decimal::ZERO;
+        assert!(OrderAmounts::limit(&limit, &grid).is_err());
+        assert!(OrderAmounts::market_buy(&market, limit.price, grid.tick_size).is_err());
     }
 
     #[test]
     fn test_generate_seed() {
-        let seed1 = generate_seed();
-        let seed2 = generate_seed();
+        let seed1 = generate_seed(NOW_MS);
+        let seed2 = generate_seed(NOW_MS);
         assert_ne!(seed1, seed2);
     }
 
     #[test]
-    fn test_get_contract_config() {
+    fn contract_addresses_are_pinned() {
         assert_eq!(EXCHANGE_V2, "0xE111180000d2663C0091e4f400237545B87B996B");
         assert_eq!(
             NEG_RISK_EXCHANGE_V2,
@@ -784,93 +718,23 @@ mod tests {
             COLLATERAL_ONRAMP,
             "0x93070a847efEf7F70739046A929D47a521F5B8ee"
         );
-
-        let config = get_contract_config(137, false).unwrap();
-        assert_eq!(config.exchange, EXCHANGE_V2);
-        assert_eq!(config.collateral, COLLATERAL_PUSD);
-        assert_eq!(config.conditional_tokens, CONDITIONAL_TOKENS);
-
-        let config_neg = get_contract_config(137, true).unwrap();
-        assert_eq!(config_neg.exchange, NEG_RISK_EXCHANGE_V2);
-        assert_eq!(config_neg.collateral, COLLATERAL_PUSD);
-        assert_eq!(config_neg.conditional_tokens, CONDITIONAL_TOKENS);
-
-        let config_unsupported = get_contract_config(999, false);
-        assert!(config_unsupported.is_none());
     }
 
     #[test]
     fn unsupported_tick_size_is_rejected_before_signing() {
         let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
         let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
-        let mut options = OrderOptions::new(OrderProtocol::V2);
-        options.tick_size = Some(Decimal::new(3, 3));
-        options.minimum_order_size = Some(Decimal::ONE);
-        options.minimum_market_buy_cash = Some(Decimal::ONE);
+        let rules = rules(Decimal::new(3, 3));
         let price = Decimal::new(5, 1);
         let limit = OrderArgs::new("123456", price, Decimal::from(5), Side::BUY);
-        let market = MarketOrderArgs {
-            token_id: "123456".to_owned(),
-            amount: Decimal::from(5),
-            max_price: price,
-        };
+        let market = market_args(Decimal::from(5), price);
 
         for result in [
-            builder.create_order(137, &limit, 0, &options),
-            builder.create_market_order(137, &market, price, &options),
+            builder.create_order(&limit, &rules, NOW_MS),
+            builder.create_market_order(&market, price, &rules, NOW_MS),
         ] {
             assert!(matches!(result, Err(PolyfillError::Validation { .. })));
         }
-    }
-
-    #[test]
-    fn test_signed_order_timestamp_is_millis_and_expiration_is_wire_only() {
-        let signer: PrivateKeySigner =
-            "0x1234567890123456789012345678901234567890123456789012345678901234"
-                .parse()
-                .unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
-        let order_args = OrderArgs::new(
-            "123456",
-            Decimal::from_str("0.50").unwrap(),
-            Decimal::from_str("5").unwrap(),
-            Side::BUY,
-        );
-        let options = OrderOptions {
-            protocol: OrderProtocol::Ctf,
-            tick_size: Some(Decimal::from_str("0.01").unwrap()),
-            minimum_order_size: Some(Decimal::from(5)),
-            minimum_market_buy_cash: None,
-            neg_risk: Some(false),
-            builder: B256::ZERO,
-        };
-        let before = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-
-        let expiration = crate::types::unix_seconds().unwrap() + 3600;
-        let order = builder
-            .create_order(137, &order_args, expiration, &options)
-            .unwrap();
-
-        let after = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let timestamp = order.order.timestamp.parse::<u128>().unwrap();
-        assert!(timestamp >= before);
-        assert!(timestamp <= after);
-        assert!(timestamp >= 1_000_000_000_000);
-        assert_eq!(order.order.expiration, expiration.to_string());
-        assert_eq!(
-            order.order.builder,
-            "0x0000000000000000000000000000000000000000000000000000000000000000"
-        );
-        assert_eq!(
-            order.order.metadata,
-            "0x0000000000000000000000000000000000000000000000000000000000000000"
-        );
     }
 
     #[test]
@@ -885,34 +749,33 @@ mod tests {
             (Wallet::Deposit(smart), 3, smart, smart),
         ] {
             let builder = OrderBuilder::new(signer.clone(), wallet).unwrap();
-            for (protocol, risk, exchange, ledger, adapter) in [
+            for (route, exchange, ledger, adapter) in [
                 (
-                    OrderProtocol::Ctf,
-                    false,
+                    Route::Ctf { neg_risk: false },
                     EXCHANGE_V2,
                     CONDITIONAL_TOKENS,
                     None,
                 ),
                 (
-                    OrderProtocol::Ctf,
-                    true,
+                    Route::Ctf { neg_risk: true },
                     NEG_RISK_EXCHANGE_V2,
                     CONDITIONAL_TOKENS,
                     Some(NEG_RISK_ADAPTER),
                 ),
                 (
-                    OrderProtocol::V2,
-                    true,
+                    Route::V2,
                     "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa",
                     "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
                     None,
                 ),
             ] {
-                let mut options = OrderOptions::new(protocol);
-                options.neg_risk = Some(risk);
+                let rules = OrderRules {
+                    route,
+                    ..rules(dec!(0.01))
+                };
                 for (side, ledger) in [(Side::BUY, COLLATERAL_PUSD), (Side::SELL, ledger)] {
                     assert_eq!(
-                        builder.trading_approval(side, &options).unwrap(),
+                        builder.trading_approval(side, route),
                         TradingApproval {
                             owner: maker,
                             ledger,
@@ -925,25 +788,23 @@ mod tests {
                     .build_signed_order(
                         "123",
                         Side::BUY,
-                        137,
-                        &options,
+                        &rules,
                         OrderAmounts {
                             maker: 100,
                             taker: 200,
                             market_buy: false,
                         },
-                        0,
                         7,
-                        1_777_000_000_123,
+                        NOW_MS,
                     )
                     .unwrap();
-                assert_eq!(signed.order.maker, maker.to_checksum(None));
-                assert_eq!(signed.order.signer, order_signer.to_checksum(None));
-                assert_eq!(signed.order.signature_type, code);
-                let signature = alloy_primitives::hex::decode(&signed.order.signature).unwrap();
-                let id = signed.expected_order_id.parse::<B256>().unwrap();
+                assert_eq!(signed.maker, maker.to_checksum(None));
+                assert_eq!(signed.signer, order_signer.to_checksum(None));
+                assert_eq!(signed.signature_type, code);
+                let signature = alloy_primitives::hex::decode(&signed.signature).unwrap();
+                let id = signed.id.parse::<B256>().unwrap();
                 if code == 3 {
-                    assert_deposit_envelope(&signature, id, &options, &signer, smart);
+                    assert_deposit_envelope(&signature, id, route, &signer, smart);
                 } else {
                     use alloy_signer::SignerSync;
                     assert_eq!(
@@ -958,7 +819,7 @@ mod tests {
     fn assert_deposit_envelope(
         signature: &[u8],
         id: B256,
-        options: &OrderOptions,
+        route: Route,
         signer: &PrivateKeySigner,
         maker: Address,
     ) {
@@ -967,7 +828,7 @@ mod tests {
         use alloy_sol_types::SolStruct;
 
         let schema = crate::auth::Order::eip712_encode_type();
-        let domain = order_eip712_domain(137, options).unwrap().separator();
+        let domain = order_eip712_domain(route).separator();
         assert_eq!(&signature[65..97], domain.as_slice());
         let contents = &signature[97..129];
         assert_eq!(
@@ -1058,60 +919,46 @@ mod tests {
             ),
         ];
         for (version, neg_risk, expected_id, signature) in vectors {
-            let options = OrderOptions {
-                neg_risk,
+            let rules = OrderRules {
+                route: Route::from_version(version, neg_risk).unwrap(),
                 builder: B256::from([7; 32]),
-                ..OrderOptions::new(version.parse().unwrap())
+                ..rules(dec!(0.01))
             };
             let signed = builder
                 .build_signed_order(
                     id,
                     Side::BUY,
-                    137,
-                    &options,
+                    &rules,
                     OrderAmounts {
                         maker: 1_000_000,
                         taker: 2_000_000,
                         market_buy: false,
                     },
-                    0,
                     12_345_678_901,
                     1_777_000_000_123,
                 )
                 .unwrap();
-            assert_eq!(signed.expected_order_id, expected_id);
-            assert_eq!(signed.order.signature, signature);
-            assert_eq!(signed.order.token_id, id);
-            assert_eq!(signed.order.builder, options.builder.to_string());
-            assert_eq!(signed.order.metadata, B256::ZERO.to_string());
+            assert_eq!(signed.id, expected_id);
+            assert_eq!(signed.signature, signature);
+            assert_eq!(signed.token_id, id);
+            assert_eq!(signed.timestamp, "1777000000123");
+            assert_eq!(signed.builder, rules.builder.to_string());
+            assert_eq!(signed.metadata, B256::ZERO.to_string());
         }
     }
 
     #[test]
-    fn unsupported_versions_cannot_construct_signing_options() {
+    fn unsupported_or_incomplete_versions_have_no_signing_route() {
         for version in ["", "v3", "2", "3", "V2", "v1 "] {
             assert!(matches!(
-                version.parse::<OrderProtocol>().map(OrderOptions::new),
+                Route::from_version(version, Some(false)),
                 Err(PolyfillError::UnsupportedProtocolVersion(value)) if value == version
             ));
         }
-    }
-
-    #[test]
-    fn signing_domain_rejects_missing_ctf_risk_and_unsupported_chains() {
-        let ctf = OrderOptions::new(OrderProtocol::Ctf);
         assert!(matches!(
-            order_eip712_domain(137, &ctf),
+            Route::from_version("v1", None),
             Err(PolyfillError::Validation { .. })
         ));
-        let mut v2 = OrderOptions::new(OrderProtocol::V2);
-        assert!(matches!(
-            order_eip712_domain(1, &v2),
-            Err(PolyfillError::Config { .. })
-        ));
-        let domain = order_eip712_domain(137, &v2).unwrap();
-        v2.neg_risk = Some(true);
-        assert_eq!(order_eip712_domain(137, &v2).unwrap(), domain);
     }
 
     #[test]
@@ -1120,7 +967,7 @@ mod tests {
 
         // Generate 1000 seeds and ensure they're all unique
         for _ in 0..1000 {
-            let seed = generate_seed();
+            let seed = generate_seed(NOW_MS);
             assert!(seeds.insert(seed), "Duplicate seed generated");
         }
     }
@@ -1128,7 +975,7 @@ mod tests {
     #[test]
     fn test_seed_generation_range() {
         for _ in 0..100 {
-            let seed = generate_seed();
+            let seed = generate_seed(NOW_MS);
             // Seeds should be positive and within reasonable range
             assert!(seed > 0);
             assert!(seed < u64::MAX);

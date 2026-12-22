@@ -13,34 +13,33 @@
 //! # Quick Start
 //!
 //! ```rust,no_run
-//! use polyfill_rs::{ClobClient, OrderArgs, OrderOptions, OrderProtocol, Side};
-//! use rust_decimal::Decimal;
-//! use std::str::FromStr;
+//! use polyfill_rs::{
+//!     time::now_millis, ClobClient, OrderArgs, Side, Submission, TimeInForce, Wallet,
+//! };
+//! use rust_decimal_macros::dec;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut client = ClobClient::with_l1_headers(
 //!         "https://clob.polymarket.com",
 //!         &std::env::var("PRIVATE_KEY")?,
-//!         137,
-//!         polyfill_rs::Wallet::Eoa,
+//!         Wallet::Eoa,
 //!     )?;
-//!
 //!     let api_creds = client.create_or_derive_api_key().await?;
 //!     client.set_api_creds(api_creds);
 //!
-//!     // Create and post order
-//!     let order_args = OrderArgs::new(
-//!         "token_id",
-//!         Decimal::from_str("0.75").unwrap(),
-//!         Decimal::from_str("100.0").unwrap(),
-//!         Side::BUY,
-//!     );
+//!     // Every order in a market follows the same rules, so fetch them once.
+//!     let market = client.get_clob_market_info("condition_id").await?;
+//!     let rules = market.order_rules("condition_id", "token_id")?;
 //!
-//!     let options = OrderOptions::new(OrderProtocol::Ctf);
-//!     let result = client.create_and_post_order(&order_args, &options).await?;
-//!     println!("Order posted: {:?}", result);
-//!
+//!     let args = OrderArgs::new("token_id", dec!(0.75), dec!(100), Side::BUY);
+//!     let order = client.create_order(&args, &rules, now_millis())?;
+//!     match client.submit(&order, TimeInForce::Gtc { post_only: true }).await? {
+//!         Submission::Accepted(status) => println!("{} is {status:?}", order.id()),
+//!         Submission::Rejected(reason) => println!("Rejected: {reason}"),
+//!         // The order may be live: look it up or cancel it before replacing it.
+//!         Submission::Unknown(error) => println!("Reconcile {}: {error}", order.id()),
+//!     }
 //!     Ok(())
 //! }
 //! ```
@@ -86,7 +85,6 @@ pub fn init() {
 // Re-export main types
 pub use crate::orders::{TradingApproval, Wallet};
 pub use crate::types::{
-    gtd_expiration,
     ApiCredentials,
     // Additional compatibility types
     ApiKeysResponse,
@@ -124,23 +122,25 @@ pub use crate::types::{
     OrderBook,
     OrderBookSummary,
     OrderDelta,
-    OrderOptions,
-    OrderProtocol,
     OrderRequest,
+    OrderRules,
     OrderStatus,
     OrderSummary,
     OrderType,
-    PostOrderArgs,
+    PlacementStatus,
     PriceResponse,
     Rewards,
+    Route,
     Side,
-    SignedOrderWithHash,
+    SignedOrder,
     SimplifiedMarket,
     SimplifiedMarketsResponse,
     SocketClose,
     SpreadResponse,
     StreamMessage,
+    Submission,
     TickSizeResponse,
+    TimeInForce,
     Token,
     TokenPrice,
     TradeParams,
