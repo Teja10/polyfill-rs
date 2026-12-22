@@ -25,7 +25,8 @@ reqwest = { version = "0.12.24", features = ["json", "stream", "gzip"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["raw_value", "arbitrary_precision"] }
+# RawValue keeps the digits of JSON numbers used for signing.
+serde_json = { version = "1.0", features = ["raw_value"] }
 simd-json = "0.13"
 dotenv = "0.15"
 
@@ -36,7 +37,7 @@ alloy-signer = { version = "0.7", features = ["eip712"] }
 alloy-signer-local = { version = "0.7", features = ["eip712"] }
 
 # Numeric types
-rust_decimal = { version = "1.36", features = ["serde-with-float", "serde-with-arbitrary-precision"] }
+rust_decimal = { version = "1.36", features = ["serde-with-float"] }
 rust_decimal_macros = "1.36"
 
 # Error handling

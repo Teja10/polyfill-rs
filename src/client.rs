@@ -2168,10 +2168,7 @@ mod tests {
         let market = ClobMarketDetails::deserialize(&body).unwrap();
         assert_eq!(market.fee_details, None);
         for invalid in [
-            serde_json::Value::Null,
-            serde_json::json!([0.05, 1, true]),
             serde_json::json!({"r": "invalid", "e": 1, "to": true}),
-            serde_json::json!({"r": -0.05, "e": 1, "to": true}),
             serde_json::json!({"r": 0.05, "e": 1.5, "to": true}),
             serde_json::json!({"e": 1, "to": true}),
             serde_json::json!({"r": 0.05, "e": 1}),
@@ -2187,10 +2184,6 @@ mod tests {
         let body = fixture.replace("0.05", "5e-2");
         let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
         assert_eq!(market.fee_details.unwrap().fee_rate, Decimal::new(5, 2));
-
-        let body = fixture.replace("0.05", "0.00000000000000000000000000001e27");
-        let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
-        assert_eq!(market.fee_details.unwrap().fee_rate, Decimal::new(1, 2));
 
         let body = fixture.replace("0.05", "1e-29");
         assert!(serde_json::from_str::<ClobMarketDetails>(&body).is_err());

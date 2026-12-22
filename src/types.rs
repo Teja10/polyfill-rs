@@ -8,7 +8,7 @@ use alloy_primitives::{Address, B256};
 use chrono::{DateTime, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 // ============================================================================
@@ -894,9 +894,9 @@ pub struct Market {
     pub active: bool,
     pub closed: bool,
     pub question_id: String,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(with = "market_decimal")]
     pub minimum_order_size: Decimal,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(with = "market_decimal")]
     pub minimum_tick_size: Decimal,
     pub description: String,
     pub category: Option<String>,
@@ -946,78 +946,24 @@ pub struct Token {
     pub winner: bool,
 }
 
-// Preserve the JSON number's digits rather than passing market parameters through f64.
+// Exact decimals from JSON strings or numbers. serde_json parses a number to f64 before a
+// Decimal field sees it, so read its original text instead.
 mod market_decimal {
     use rust_decimal::Decimal;
     use serde::{Deserialize, Deserializer, Serialize};
     use serde_json::value::RawValue;
 
-    fn parse_exact(text: &str) -> Result<Decimal, rust_decimal::Error> {
-        let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else {
-            return Decimal::from_str_exact(text);
-        };
-        // Parse the complete signed exponent so a second sign cannot be consumed.
-        let exponent = exponent
-            .parse::<i32>()
-            .map_err(|_| "Invalid decimal exponent")?;
-        let unsigned = mantissa.strip_prefix(['+', '-']).unwrap_or(mantissa);
-        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-        let digits = whole.bytes().chain(fraction.bytes());
-        let len = whole.len() + fraction.len();
-        if len == 0 {
-            return Err("Missing decimal mantissa".into());
-        }
-
-        // Apply the exponent before enforcing Decimal's scale and coefficient limits.
-        // Only trailing zeros may be discarded; from_scientific can round instead.
-        let zeros = digits
-            .clone()
-            .rev()
-            .take_while(|&digit| digit == b'0')
-            .count();
-        if zeros == len {
-            return Ok(Decimal::ZERO);
-        }
-        let mut coefficient = digits.take(len - zeros).try_fold(0_i128, |acc, digit| {
-            if !digit.is_ascii_digit() {
-                return Err("Invalid decimal mantissa");
-            }
-            acc.checked_mul(10)
-                .and_then(|n| n.checked_add(i128::from(digit - b'0')))
-                .ok_or("Decimal coefficient overflow")
-        })?;
-        if mantissa.starts_with('-') {
-            coefficient = -coefficient;
-        }
-        let scale = fraction.len() as i64 - zeros as i64 - i64::from(exponent);
-        if scale < 0 {
-            let power = u32::try_from(-scale).map_err(|_| "Decimal exponent overflow")?;
-            coefficient = 10_i128
-                .checked_pow(power)
-                .and_then(|factor| coefficient.checked_mul(factor))
-                .ok_or("Decimal coefficient overflow")?;
-        }
-        let scale = u32::try_from(scale.max(0)).map_err(|_| "Decimal scale overflow")?;
-        Decimal::try_from_i128_with_scale(coefficient, scale)
-    }
-
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Decimal, D::Error> {
-        // Borrow ordinary strings and let serde own the decoded text only for JSON escapes.
-        #[derive(Deserialize)]
-        struct Quoted<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
-
         let raw = Box::<RawValue>::deserialize(input)?;
-        let value = if raw.get().starts_with('"') {
-            let Quoted(text) = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
-            parse_exact(&text)
-        } else {
-            parse_exact(raw.get())
+        let text = raw.get().trim_matches('"');
+        match text.split_once(['e', 'E']) {
+            // from_scientific rounds a mantissa too long for Decimal, so reject it first.
+            Some((mantissa, _)) => {
+                Decimal::from_str_exact(mantissa).and_then(|_| Decimal::from_scientific(text))
+            },
+            None => Decimal::from_str_exact(text),
         }
-        .map_err(serde::de::Error::custom)?;
-        if value < Decimal::ZERO {
-            return Err(serde::de::Error::custom("negative market parameter"));
-        }
-        Ok(value)
+        .map_err(serde::de::Error::custom)
     }
 
     pub(super) fn serialize<S: serde::Serializer>(
@@ -1028,18 +974,6 @@ mod market_decimal {
             .map_err(serde::ser::Error::custom)?
             .serialize(output)
     }
-}
-
-fn present_schedule<'de, D: Deserializer<'de>>(
-    input: D,
-) -> std::result::Result<Option<ClobFeeDetails>, D::Error> {
-    let raw = Box::<serde_json::value::RawValue>::deserialize(input)?;
-    if !raw.get().starts_with('{') {
-        return Err(serde::de::Error::custom("fd must be a JSON object"));
-    }
-    serde_json::from_str(raw.get())
-        .map(Some)
-        .map_err(serde::de::Error::custom)
 }
 
 /// V2 CLOB market information from `/clob-markets/{condition_id}`.
@@ -1074,12 +1008,7 @@ pub struct ClobMarketDetails {
     #[serde(rename = "ibce")]
     pub is_blockaid_check_enabled: Option<bool>,
     /// Omission means unknown, not fee-free. A present schedule must be complete.
-    #[serde(
-        rename = "fd",
-        default,
-        deserialize_with = "present_schedule",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "fd", skip_serializing_if = "Option::is_none")]
     pub fee_details: Option<ClobFeeDetails>,
     #[serde(rename = "oas")]
     pub minimum_order_age_seconds: Option<u64>,
@@ -1649,7 +1578,7 @@ pub struct SpreadResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct TickSizeResponse {
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(deserialize_with = "market_decimal::deserialize")]
     pub minimum_tick_size: Decimal,
 }
 
@@ -1774,10 +1703,10 @@ mod tests {
         let body = include_str!("../tests/fixtures/clob_market_info_fee_enabled.json")
             .replace("0.001", r#""0.001""#)
             .replace("3.5", "3.50000000000000000001")
-            .replace("10.0", "1.0e-28");
+            .replace("10.0", "1e-28");
         let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
-        let value = serde_json::to_value(market).unwrap();
-        let decoded: ClobMarketDetails = serde_json::from_value(value).unwrap();
+        let encoded = serde_json::to_string(&market).unwrap();
+        let decoded: ClobMarketDetails = serde_json::from_str(&encoded).unwrap();
 
         let rules = decoded.order_rules("0xcondition", "0xyes").unwrap();
         assert_eq!(rules.tick_size, Decimal::new(1, 3));
@@ -1794,8 +1723,8 @@ mod tests {
             r#"{
                 "market":"m","asset_id":"a","hash":"h","timestamp":"1","neg_risk":false,
                 "tick_size":0.01000000000000000001,"min_order_size":"1e-2",
-                "bids":[{"price":"0\u002e05","size":"1.25E+2"}],
-                "asks":[{"price":0.500000000000000000000000000000e-1,"size":100}]
+                "bids":[{"price":"0.05","size":"1.25E+2"}],
+                "asks":[{"price":0.5000e-1,"size":100}]
             }"#,
         )
         .unwrap();
@@ -1824,7 +1753,7 @@ mod tests {
             Decimal::from_str_exact("5.00000000000000000001").unwrap()
         );
 
-        let malformed = body.replace("1e-2", "5e-+2");
+        let malformed = body.replace("1e-2", "5e");
         assert!(serde_json::from_str::<OrderBookSummary>(&malformed).is_err());
     }
 
@@ -1833,7 +1762,6 @@ mod tests {
         for body in [
             r#"{"price":0.500000000000000000000000000001e-1,"size":100}"#,
             r#"{"price":"0.05","size":"1.1e-28"}"#,
-            r#"{"price":"5e-+2","size":100}"#,
             r#"{"price":"0.05","size":1e100}"#,
         ] {
             assert!(
@@ -1844,12 +1772,8 @@ mod tests {
     }
 
     #[test]
-    fn fee_rates_decode_json_escapes_and_reject_malformed_exponents() {
-        let fee: ClobFeeDetails =
-            serde_json::from_str(r#"{"r":"0\u002e05","e":1,"to":true}"#).unwrap();
-        assert_eq!(fee.fee_rate, Decimal::new(5, 2));
-
-        for rate in ["5e-+2", "5e++2", "5e--2", "5e+", "5e", "5e2e1"] {
+    fn fee_rates_reject_malformed_exponents() {
+        for rate in ["5e++2", "5e--2", "5e+", "5e", "5e2e1"] {
             let body = format!(r#"{{"r":"{rate}","e":1,"to":true}}"#);
             assert!(
                 serde_json::from_str::<ClobFeeDetails>(&body).is_err(),

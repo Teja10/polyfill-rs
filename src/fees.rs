@@ -149,9 +149,9 @@ mod tests {
         let body = include_str!("../tests/fixtures/clob_market_info_fee_enabled.json")
             .replace("0.05", "0.04999999999999999999");
         let market: crate::ClobMarketDetails = serde_json::from_str(&body).unwrap();
-        let value = serde_json::to_value(market).unwrap();
-        assert!(value["fd"]["r"].is_number());
-        let decoded: crate::ClobMarketDetails = serde_json::from_value(value).unwrap();
+        let encoded = serde_json::to_string(&market).unwrap();
+        assert!(encoded.contains(r#""r":0.04999999999999999999"#));
+        let decoded: crate::ClobMarketDetails = serde_json::from_str(&encoded).unwrap();
         let schedule = decoded.fee_details.unwrap();
 
         assert_eq!(schedule.fee_rate, dec!(0.04999999999999999999));
