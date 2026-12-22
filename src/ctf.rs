@@ -96,30 +96,6 @@ fn parse_nonce(nonce: &str) -> Result<U256> {
         .map_err(|_| PolyfillError::validation("Safe nonce exceeds uint256"))
 }
 
-fn validate_safe_call(to: &str, data: &str, signature: &str) -> Result<()> {
-    if !to.starts_with("0x") || Address::from_str(to).is_err() {
-        return Err(PolyfillError::validation("invalid Safe destination"));
-    }
-    if !data
-        .strip_prefix("0x")
-        .is_some_and(|hex| hex.len() % 2 == 0 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return Err(PolyfillError::validation("invalid Safe calldata"));
-    }
-
-    // A single owner's packed r || s || v, with either EIP-712 or eth_sign recovery ID.
-    let mut bytes = [0u8; 65];
-    if !signature
-        .strip_prefix("0x")
-        .is_some_and(|hex| hex.len() == 130 && hex::decode_to_slice(hex, &mut bytes).is_ok())
-        || !matches!(bytes[64], 27 | 28 | 31 | 32)
-        || alloy_signer::k256::ecdsa::Signature::from_slice(&bytes[..64]).is_err()
-    {
-        return Err(PolyfillError::validation("invalid Safe signature"));
-    }
-    Ok(())
-}
-
 fn indeterminate(nonce: U256) -> PolyfillError {
     PolyfillError::IndeterminateSubmission {
         nonce: nonce.to_string(),
@@ -183,6 +159,9 @@ pub struct RelayerSubmitResponse {
 ///
 /// Nonce reservations are shared by all clients for a Safe in this process only.
 /// Coordinate other processes separately and reconcile outstanding writes after a restart.
+/// A failed connection or a definite HTTP 4xx rejection releases the nonce. After any other
+/// failure, including HTTP 408, 429 and 5xx, or cancellation during dispatch, do not replay the
+/// operation: see [`Self::reconcile_submission`].
 /// A `STATE_FAILED` receipt returns [`PolyfillError::Api`] with the Safe nonce only.
 /// Obtain the transaction ID independently from the relayer for reconciliation.
 /// For this or a later failure, see [`Self::reconcile_failed_submission`] before resubmitting.
@@ -273,38 +252,11 @@ impl CtfClient {
         Ok(format!("0x{}", hex::encode(call.abi_encode())))
     }
 
-    /// Submit `data` to `to` using a Safe `signature` over the decimal `nonce`.
-    ///
-    /// Use a `0x`-prefixed address, hex calldata and 65-byte owner signature.
-    /// Returns the relayer acknowledgement, not a guarantee of execution. Invalid
-    /// encodings, RPC errors and nonces other than the current available on-chain
-    /// nonce fail before dispatch. A connection failure before dispatch can be retried.
-    /// HTTP 401/403 returns [`PolyfillError::Auth`] and releases this attempt's nonce.
-    ///
-    /// On [`PolyfillError::IndeterminateSubmission`] or cancellation during dispatch,
-    /// do not replay the operation. See [`Self::reconcile_submission`].
-    pub async fn submit_to_relayer(
-        &self,
-        to: &str,
-        data: &str,
-        nonce: &str,
-        signature: &str,
-    ) -> Result<RelayerSubmitResponse> {
-        let nonce = parse_nonce(nonce)?;
-        validate_safe_call(to, data, signature)?;
-        self.submission_nonce(Some(nonce)).await?;
-        self.submit_signed(to, data, nonce, signature).await
-    }
-
-    async fn submission_nonce(&self, requested: Option<U256>) -> Result<U256> {
+    async fn submission_nonce(&self) -> Result<U256> {
         if let Some(state) = safe_nonces().get(&self.proxy_wallet) {
-            state.check_pending(requested)?;
+            state.check_pending(None)?;
         }
-        let current = self.observe_nonce().await?;
-        if requested.is_some_and(|nonce| nonce != current) {
-            return Err(PolyfillError::validation("Safe nonce does not match chain"));
-        }
-        Ok(current)
+        self.observe_nonce().await
     }
 
     fn reserve_nonce(&self, nonce: U256) -> Result<u64> {
@@ -379,16 +331,21 @@ impl CtfClient {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let kind = match status {
-                reqwest::StatusCode::UNAUTHORIZED => AuthErrorKind::InvalidCredentials,
-                reqwest::StatusCode::FORBIDDEN => AuthErrorKind::InsufficientPermissions,
+            let unauthorized = |kind| PolyfillError::Auth {
+                message: format!("relayer authorization rejected (HTTP {})", status.as_u16()),
+                kind,
+            };
+            let rejection = match status.as_u16() {
+                401 => unauthorized(AuthErrorKind::InvalidCredentials),
+                403 => unauthorized(AuthErrorKind::InsufficientPermissions),
+                // Timeouts (408) and throttling (429) do not prove the relayer dropped the write.
+                code @ (400..=407 | 409..=428 | 430..=499) => {
+                    PolyfillError::api(code, "relayer rejected the submission")
+                },
                 _ => return Err(indeterminate(nonce)),
             };
             self.finish_submission(attempt, None);
-            return Err(PolyfillError::Auth {
-                message: format!("relayer authorization rejected (HTTP {})", status.as_u16()),
-                kind,
-            });
+            return Err(rejection);
         }
         let receipt: RelayerSubmitResponse =
             response.json().await.map_err(|_| indeterminate(nonce))?;
@@ -650,7 +607,7 @@ impl CtfClient {
     }
 
     async fn sign_and_submit(&self, to: &str, data: &str) -> Result<RelayerSubmitResponse> {
-        let nonce = self.submission_nonce(None).await?;
+        let nonce = self.submission_nonce().await?;
         let signature = self.sign_safe_tx(to, data, nonce).await?;
         self.submit_signed(to, data, nonce, &signature).await
     }
@@ -740,13 +697,12 @@ mod tests {
             .await
     }
 
+    // Follows sign_and_submit, but with a chosen nonce.
     async fn submit(client: &CtfClient, nonce: &str) -> Result<RelayerSubmitResponse> {
-        let signature = client
-            .sign_safe_tx(CTF_COLLATERAL_ADAPTER, "0x00", parse_nonce(nonce)?)
-            .await?;
-        client
-            .submit_to_relayer(CTF_COLLATERAL_ADAPTER, "0x00", nonce, &signature)
-            .await
+        let (to, data, nonce) = (CTF_COLLATERAL_ADAPTER, "0x00", parse_nonce(nonce)?);
+        client.submission_nonce().await?;
+        let signature = client.sign_safe_tx(to, data, nonce).await?;
+        client.submit_signed(to, data, nonce, &signature).await
     }
 
     fn assert_uncertain(error: PolyfillError, expected: &str) {
@@ -784,7 +740,7 @@ mod tests {
     #[tokio::test]
     async fn acknowledged_nonce_requires_chain_progress_and_never_rewinds() {
         let mut server = Server::new_async().await;
-        let rpc = mock_nonce(&mut server, 10, 2).await;
+        let rpc = mock_nonce(&mut server, 10, 4).await;
         let post = server
             .mock("POST", "/submit")
             .with_body(ACCEPTED)
@@ -801,7 +757,7 @@ mod tests {
         rpc.assert_async().await;
         let mut next_block = Server::new_async().await;
         b.rpc_url = format!("{}/rpc", next_block.url()).into();
-        let advanced = mock_nonce(&mut next_block, 11, 2).await;
+        let advanced = mock_nonce(&mut next_block, 11, 3).await;
         assert_eq!(b.get_nonce().await.unwrap(), "11");
         assert!(submit(&b, "10").await.is_err());
         b.merge_positions(CONDITION, 2, false).await.unwrap();
@@ -819,7 +775,7 @@ mod tests {
         a.submit_url = format!("{url}/submit").into();
         let mut server = Server::new_async().await;
         let b = client(&server.url(), &safe(0xad).to_ascii_lowercase());
-        let rpc = mock_nonce(&mut server, 8, 3).await;
+        let rpc = mock_nonce(&mut server, 8, 4).await;
         let post = server
             .mock("POST", "/submit")
             .match_body(Matcher::PartialJson(serde_json::json!({"nonce":"8"})))
@@ -915,26 +871,6 @@ mod tests {
             .await;
         let mut a = client(&server.url(), &safe(0xbd));
         let b = client(&server.url(), &safe(0xbe));
-        let to = CTF_COLLATERAL_ADAPTER;
-        let signature = a.sign_safe_tx(to, "0x00", U256::ZERO).await.unwrap();
-        let invalid_v = format!("{}00", &signature[..130]);
-        let zero_s = format!("{}{}1f", &signature[..66], "00".repeat(32));
-        let out_of_range = format!("0x{}1b", "ff".repeat(64));
-        for (target, data, nonce, sig) in [
-            (to, "0x00", "", signature.as_str()),
-            (to, "0x00", "-1", &signature),
-            ("0x01", "0x00", "0", &signature),
-            (to, "0xgg", "0", &signature),
-            (to, "0x0", "0", &signature),
-            (to, "00", "0", &signature),
-            (to, "0x00", "0", ""),
-            (to, "0x00", "0", "0x01"),
-            (to, "0x00", "0", &invalid_v),
-            (to, "0x00", "0", &zero_s),
-            (to, "0x00", "0", &out_of_range),
-        ] {
-            assert!(a.submit_to_relayer(target, data, nonce, sig).await.is_err());
-        }
         a.relayer_api_key = "bad\nheader".into();
         assert!(submit(&a, "0").await.is_err());
         a.relayer_api_key = "test".into();
@@ -947,7 +883,7 @@ mod tests {
     #[tokio::test]
     async fn raw_nonce_must_match_current_chain_on_cold_and_warm_clients() {
         let mut server = Server::new_async().await;
-        let rpc = mock_nonce(&mut server, 7, 3).await;
+        let rpc = mock_nonce(&mut server, 7, 4).await;
         let post = server
             .mock("POST", "/submit")
             .match_body(Matcher::PartialJson(serde_json::json!({"nonce":"7"})))
@@ -992,7 +928,7 @@ mod tests {
         assert_uncertain(submit(&b, "9").await.unwrap_err(), "5");
 
         let mut lagging = Server::new_async().await;
-        let stale = mock_nonce(&mut lagging, 6, 2).await;
+        let stale = mock_nonce(&mut lagging, 6, 3).await;
         let c = client(&lagging.url(), &wallet);
         c.reconcile_submission("5").await.unwrap();
         assert!(submit(&c, "6").await.is_err());
@@ -1083,10 +1019,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorization_rejection_releases_nonce_without_replaying_or_leaking_body() {
+    async fn definite_rejection_releases_nonce_without_replaying_or_leaking_body() {
         for (tag, status, expected) in [
-            (0xc5, 401, AuthErrorKind::InvalidCredentials),
-            (0xc6, 403, AuthErrorKind::InsufficientPermissions),
+            (0xc5, 401, Some(AuthErrorKind::InvalidCredentials)),
+            (0xc6, 403, Some(AuthErrorKind::InsufficientPermissions)),
+            (0xd0, 400, None),
         ] {
             let mut server = Server::new_async().await;
             let rpc = mock_nonce(&mut server, 5, 2).await;
@@ -1110,7 +1047,12 @@ mod tests {
             let error = submit(&a, "5").await.unwrap_err();
             assert!(!error.is_retryable());
             assert!(!format!("{error:?}").contains("private response"));
-            assert!(matches!(error, PolyfillError::Auth { kind, .. } if kind == expected));
+            let kind = match error {
+                PolyfillError::Auth { kind, .. } => Some(kind),
+                PolyfillError::Api { status: 400, .. } => None,
+                other => panic!("unexpected rejection: {other:?}"),
+            };
+            assert_eq!(kind, expected);
             let b = client(&server.url(), &safe(tag));
             submit(&b, "5").await.unwrap();
             rejected.assert_async().await;
@@ -1122,7 +1064,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_failure_release_is_bound_to_the_exact_accepted_attempt() {
         let mut server = Server::new_async().await;
-        let rpc = mock_nonce(&mut server, 5, 4).await;
+        let rpc = mock_nonce(&mut server, 5, 6).await;
         let failed = server
             .mock("POST", "/submit")
             .match_header("relayer_api_key", "tx")
@@ -1206,7 +1148,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_failure_requires_unchanged_chain_nonce() {
         let mut server = Server::new_async().await;
-        let rpc = mock_nonce(&mut server, 5, 1).await;
+        let rpc = mock_nonce(&mut server, 5, 3).await;
         let post = server
             .mock("POST", "/submit")
             .with_body(ACCEPTED)
@@ -1250,6 +1192,8 @@ mod tests {
     async fn ambiguous_status_and_invalid_acknowledgements_stay_reserved() {
         for (tag, status, body) in [
             (0xaf, 503, "private response"),
+            (0xcc, 408, "private response"),
+            (0xce, 429, "private response"),
             (0xba, 200, "malformed"),
             (0xbb, 200, r#"{"transactionID":" ","state":"STATE_NEW"}"#),
             (0xbc, 200, r#"{"transactionID":" ","state":"STATE_FAILED"}"#),
