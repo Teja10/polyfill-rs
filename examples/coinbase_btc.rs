@@ -15,7 +15,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Connecting to Coinbase WebSocket...");
 
-    let mut stream = CoinbaseStream::new(vec!["BTC-USD".to_string()]).with_max_depth(50); // Keep top 50 levels
+    // Reads return the best 50 levels per side.
+    let mut stream = CoinbaseStream::new(vec!["BTC-USD".to_string()]).with_max_depth(50);
 
     stream.connect().await?;
     stream.subscribe_batch().await?;

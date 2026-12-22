@@ -114,8 +114,9 @@ impl ClobClient {
     ///
     /// This retrieves all open orders for the authenticated user. You can filter by:
     /// - Order ID (exact match)
-    /// - Asset/Token ID (all orders for a specific token)
     /// - Market ID (all orders for a specific market)
+    /// - Asset/Token ID (all orders for a specific token). The exchange answers HTTP 400 unless
+    ///   the market ID is set too.
     ///
     /// The response includes order status, fill information, and timestamps.
     pub async fn get_orders(

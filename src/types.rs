@@ -15,12 +15,12 @@ use std::collections::{HashMap, HashSet};
 // FIXED-POINT OPTIMIZATION FOR HOT PATH PERFORMANCE
 // ============================================================================
 //
-// Instead of using rust_decimal::Decimal everywhere (which allocates),
+// Instead of using rust_decimal::Decimal everywhere (which is slower),
 // I've used fixed-point integers for the performance-critical order book operations.
 //
 // Why this matters:
 // - Decimal operations can be 10-100x slower than integer operations
-// - Decimal allocates memory for each calculation
+// - A Decimal takes 16 bytes, a price in ticks takes 4
 // - In an order book like this we process thousands of price updates per second
 // - Most prices can be represented as integer ticks (e.g., $0.6543 = 6543 ticks)
 //
@@ -263,8 +263,8 @@ pub struct BookLevel {
 /// All order book operations use this to avoid Decimal overhead.
 ///
 /// The performance difference is huge:
-/// - BookLevel: ~50ns per operation (Decimal math + allocation)
-/// - FastBookLevel: ~2ns per operation (integer math, no allocation)
+/// - BookLevel: ~50ns per operation (Decimal math)
+/// - FastBookLevel: ~2ns per operation (integer math)
 ///
 /// That's a 25x speedup on the critical path
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,8 +300,8 @@ impl FastBookLevel {
     /// Returns the result scaled appropriately to avoid overflow
     ///
     /// This is much faster than the Decimal equivalent:
-    /// - Decimal: price.mul(size) -> ~20ns + allocation
-    /// - Fixed-point: (price as i64 * size) / SCALE_FACTOR -> ~1ns, no allocation
+    /// - Decimal: price.mul(size) -> ~20ns
+    /// - Fixed-point: (price as i64 * size) / SCALE_FACTOR -> ~1ns
     pub fn notional(self) -> i64 {
         // Convert price to i64 to avoid overflow in multiplication
         let price_i64 = self.price as i64;

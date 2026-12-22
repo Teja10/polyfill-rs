@@ -115,12 +115,11 @@ pub mod math {
     // ========================================================================
     //
     // These functions operate on our internal Price/Qty types and are
-    // optimized for maximum performance. They avoid all Decimal operations
-    // and memory allocations.
+    // optimized for maximum performance. They avoid all Decimal operations.
     //
     // Performance comparison (approximate):
-    // - Decimal operations: 20-100ns + allocation overhead
-    // - Fixed-point operations: 1-5ns, no allocations
+    // - Decimal operations: 20-100ns
+    // - Fixed-point operations: 1-5ns
     //
     // That's a 10-50x speedup on the critical path!
 

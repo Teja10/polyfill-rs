@@ -18,8 +18,8 @@ use tracing::{debug, trace, warn}; // Logging for debugging and monitoring
 /// PERFORMANCE OPTIMIZATION: This struct now uses fixed-point integers internally
 /// instead of Decimal for maximum speed. The performance difference is dramatic:
 ///
-/// Before (Decimal):  ~100ns per operation + memory allocation
-/// After (fixed-point): ~5ns per operation, zero allocations
+/// Before (Decimal):  ~100ns per operation
+/// After (fixed-point): ~5ns per operation
 
 #[derive(Debug, Clone)]
 pub struct OrderBook {
@@ -42,7 +42,6 @@ pub struct OrderBook {
     ///
     /// Why this is faster:
     /// - Integer comparisons are ~10x faster than Decimal comparisons
-    /// - No memory allocation for each price level
     /// - Better CPU cache utilization (smaller data structures)
     bids: BTreeMap<Price, Qty>,
 
@@ -101,10 +100,10 @@ impl OrderBook {
     ///
     /// PERFORMANCE: Now returns data in external format but internally uses fast lookups
     pub fn best_bid(&self) -> Option<BookLevel> {
-        // BEFORE (slow, ~50ns + allocation):
+        // BEFORE (slow, ~50ns):
         // self.bids.iter().next_back().map(|(&price, &size)| BookLevel { price, size })
 
-        // AFTER (fast, ~5ns, no allocation for the lookup):
+        // AFTER (fast, ~5ns):
         self.bids
             .iter()
             .next_back()
@@ -123,10 +122,10 @@ impl OrderBook {
     ///
     /// PERFORMANCE: Now returns data in external format but internally uses fast lookups
     pub fn best_ask(&self) -> Option<BookLevel> {
-        // BEFORE (slow, ~50ns + allocation):
+        // BEFORE (slow, ~50ns):
         // self.asks.iter().next().map(|(&price, &size)| BookLevel { price, size })
 
-        // AFTER (fast, ~5ns, no allocation for the lookup):
+        // AFTER (fast, ~5ns):
         self.asks.iter().next().map(|(&price_ticks, &size_units)| {
             // Convert from internal fixed-point to external Decimal format
             // This conversion only happens at the API boundary
@@ -160,13 +159,13 @@ impl OrderBook {
     ///
     /// PERFORMANCE: Now uses fast internal calculations, only converts to Decimal at the end
     pub fn spread(&self) -> Option<Decimal> {
-        // BEFORE (slow, ~100ns + multiple allocations):
+        // BEFORE (slow, ~100ns):
         // match (self.best_bid(), self.best_ask()) {
         //     (Some(bid), Some(ask)) => Some(ask.price - bid.price),
         //     _ => None,
         // }
 
-        // AFTER (fast, ~5ns, no allocations):
+        // AFTER (fast, ~5ns):
         let (best_bid_ticks, best_ask_ticks) = self.best_prices_fast()?;
         let spread_ticks = math::spread_fast(best_bid_ticks, best_ask_ticks)?;
         Some(price_to_decimal(spread_ticks))
@@ -177,13 +176,13 @@ impl OrderBook {
     ///
     /// PERFORMANCE: Now uses fast internal calculations, only converts to Decimal at the end
     pub fn mid_price(&self) -> Option<Decimal> {
-        // BEFORE (slow, ~80ns + allocations):
+        // BEFORE (slow, ~80ns):
         // math::mid_price(
         //     self.best_bid()?.price,
         //     self.best_ask()?.price,
         // )
 
-        // AFTER (fast, ~3ns, no allocations):
+        // AFTER (fast, ~3ns):
         let (best_bid_ticks, best_ask_ticks) = self.best_prices_fast()?;
         let mid_ticks = math::mid_price_fast(best_bid_ticks, best_ask_ticks)?;
         Some(price_to_decimal(mid_ticks))
@@ -434,7 +433,10 @@ impl OrderBook {
         }
     }
 
-    /// Calculate the market impact for a given order size
+    /// Calculate the market impact of filling `size` from the best `max_depth` levels.
+    /// Returns `None` if they cannot fill it, even when deeper levels could, or if `size` is
+    /// not positive.
+    ///
     /// This is exactly why we don't need deep levels - if your order would require
     /// hitting prices way off the current market (like $0.95 when best ask is $0.67),
     /// you'd never actually place that order. You'd either:
@@ -442,6 +444,9 @@ impl OrderBook {
     /// 2. Use a different trading strategy
     /// 3. Accept that there's not enough liquidity right now
     pub fn calculate_market_impact(&self, side: Side, size: Decimal) -> Option<MarketImpact> {
+        if size <= Decimal::ZERO {
+            return None; // An empty order has no average price
+        }
         // PERFORMANCE NOTE: This method still uses Decimal for external compatibility,
         // but the internal order book lookups now use our fast fixed-point data structures.
         //
@@ -585,7 +590,7 @@ impl OrderBook {
 #[derive(Debug, Clone)]
 pub struct MarketImpact {
     pub average_price: Decimal, // The average price you'd get across all fills
-    pub impact_pct: Decimal,    // How much worse than the best price (as percentage)
+    pub impact_pct: Decimal,    // How much worse than the best price (a fraction: 0.01 is 1%)
     pub total_cost: Decimal,    // Total amount you'd pay/receive
     pub size_filled: Decimal,   // How much of your order got filled
 }
@@ -868,6 +873,10 @@ mod tests {
         let impact = book.calculate_market_impact(Side::BUY, dec!(150)).unwrap();
         assert!(impact.average_price > dec!(0.50)); // Should be worse than best price
         assert!(impact.average_price < dec!(0.51)); // But not as bad as second level
+
+        for size in [dec!(0), dec!(-1)] {
+            assert!(book.calculate_market_impact(Side::BUY, size).is_none());
+        }
     }
 
     fn apply_levels(book: &mut OrderBook, levels: &[(Side, Decimal, Decimal)]) {

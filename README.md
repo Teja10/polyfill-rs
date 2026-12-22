@@ -134,8 +134,8 @@ The library has four main pieces that work together:
 ### Order Book Engine
 Critical path optimization through fixed-point arithmetic and memory layout design:
 
-- **Before**: `BTreeMap<Decimal, Decimal>` (heap allocations, decimal arithmetic overhead)
-- **After**: `BTreeMap<u32, i64>` (stack-allocated keys, branchless integer operations)
+- **Before**: `BTreeMap<Decimal, Decimal>` (16-byte keys, decimal arithmetic overhead)
+- **After**: `BTreeMap<u32, i64>` (4-byte keys, integer operations)
 
 Order book updates achieve ~10x throughput improvement by eliminating decimal parsing in the critical path. Price quantization happens at ingress boundaries, maintaining IEEE 754 compatibility at API surfaces while using fixed-point internally for cache efficiency.
 
@@ -146,10 +146,11 @@ Estimates what an order would cost against the visible book:
 
 ```rust
 let impact = book.calculate_market_impact(Side::BUY, Decimal::from(1000));
-// Returns: VWAP, total cost, basis point impact, liquidity consumption
+// Returns: average price, total cost, size filled, and impact as a fraction of the best price
 ```
 
-It walks the book's own levels and returns `None` if they cannot fill the requested size.
+It walks the best `max_depth` levels and returns `None` if they cannot fill the requested size,
+even when deeper levels could.
 
 ### Market Data Infrastructure
 Public CLOB streams expose market events and peer close details. Your application controls retries and rebuilds its book from fresh snapshots after a disconnect.
@@ -227,7 +228,7 @@ Here's where it gets interesting. You can track live order books for multiple to
 use polyfill_rs::{Exchange, OrderBookManager, OrderDelta, Side};
 use rust_decimal_macros::dec;
 
-let book_manager = OrderBookManager::new(50); // Keep top 50 price levels
+let book_manager = OrderBookManager::new(50); // Reads return the best 50 levels per side
 let exchange = Exchange::Polymarket;
 book_manager.get_or_create_book(exchange, "market_token").await;
 
@@ -281,7 +282,7 @@ println!("- Average price: ${}", result.average_price);
 println!("- Total tokens: {}", result.total_size);
 println!("- Fees: ${}", result.fees);
 if let Some(impact) = book.calculate_market_impact(order.side, result.total_size) {
-    println!("- Market impact: {}%", impact.impact_pct);
+    println!("- Market impact: {}%", impact.impact_pct * dec!(100));
 }
 ```
 

@@ -205,7 +205,7 @@ impl PolyfillDemo {
                 if let Some(impact) = local_book.calculate_market_impact(Side::BUY, dec!(100.0)) {
                     info!("Market impact for 100 size buy:");
                     info!("  Average price: {}", impact.average_price);
-                    info!("  Impact: {:.2}%", impact.impact_pct);
+                    info!("  Impact: {:.2}%", impact.impact_pct * dec!(100));
                     info!("  Total cost: {}", impact.total_cost);
                 }
 

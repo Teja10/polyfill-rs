@@ -1,4 +1,4 @@
-//! CTF (Conditional Token Framework) operations: split, merge, redeem.
+//! CTF (Conditional Token Framework) operations: split and merge.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -198,7 +198,9 @@ pub struct RelayerSubmitResponse {
 /// Coordinate other processes separately and reconcile outstanding writes after a restart.
 /// A failed connection or a definite HTTP 4xx rejection releases the nonce. After any other
 /// failure, including HTTP 408, 429 and 5xx, or cancellation during dispatch, do not replay the
-/// operation: see [`Self::reconcile_submission`].
+/// operation: see [`Self::reconcile_submission`]. If the write never reached the chain, no method
+/// here can release its nonce: every split and merge for the Safe fails until the process
+/// restarts.
 /// A `STATE_FAILED` receipt returns [`PolyfillError::Api`] with the Safe nonce only.
 /// Obtain the transaction ID independently from the relayer for reconciliation.
 /// For this or a later failure, see [`Self::reconcile_failed_submission`] before resubmitting.
@@ -426,7 +428,8 @@ impl CtfClient {
     ///
     /// Returns `Ok(())` only if this Safe still has that uncertain reservation and the
     /// chain has consumed its nonce. A mismatch, RPC error or unchanged nonce leaves
-    /// the reservation intact. This method never submits a transaction.
+    /// the reservation intact; if the write never landed, only a restart clears it.
+    /// This method never submits a transaction.
     pub async fn reconcile_submission(&self, nonce: &str) -> Result<()> {
         let nonce = parse_nonce(nonce)?;
         let expected = Some(Submission::Unconfirmed(nonce));

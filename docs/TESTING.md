@@ -17,8 +17,14 @@ cargo test --lib orders::
 cargo test --lib submission_outcome_follows_status_then_id
 ```
 
-CI also runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`
-and `cargo doc --no-deps --all-features`.
+CI also runs:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo check --no-default-features --all-targets
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+```
 
 ### Adding Tests
 
