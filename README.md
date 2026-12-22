@@ -73,7 +73,8 @@ The order API changed, so code written for 0.2 or for `polymarket-rs-client` nee
 | `PolyfillClient`, `ApiCreds`, `polyfill_rs::client::Market` and other types there | `ClobClient`, `ApiCredentials`, `polyfill_rs::Market` |
 | `start_keepalive`, `prewarm_connections`, `prewarm_order_submission` | Removed; reuse one client |
 | `math::{mid_price, notional, round_to_tick, spread_pct}` | The `_fast` version of each, which takes integer ticks. `spread_pct_fast` returns basis points, not percent |
-| `ClobMarketDetails::{rewards, maker_base_fee, taker_base_fee}`, `ClobRewards` | Removed: the exchange omits or varies them. `neg_risk` is now a `bool` |
+| `ClobMarketDetails::{rewards, maker_base_fee, taker_base_fee}`, `ClobRewards` | Removed: the exchange omits or varies them |
+| `ClobMarketDetails` fields | `rfq_enabled`, `is_blockaid_check_enabled`, `minimum_order_age_seconds` and `fee_details` are `Option`; `fee_rate` is a `Decimal` |
 | `utils::{address, crypto, rate_limit, url}`, `BookAnalytics::volatility` | Removed |
 
 ## Usage Examples

@@ -35,7 +35,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 ## Live Checks
 
-These examples call live services. None of them runs in CI.
+These examples call live services. None of them runs in CI. Set `RUST_LOG=info` to see their output.
 
 | Command | Needs | Places orders |
 |---------|-------|---------------|
