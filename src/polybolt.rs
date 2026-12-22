@@ -359,6 +359,12 @@ impl Series {
     }
 }
 
+/// Log why an open connection failed, because the public error only says that it did.
+fn connection_lost(cause: impl std::fmt::Display) -> Error {
+    warn!("PolyBolt connection lost: {cause}");
+    Error::Disconnected(None)
+}
+
 struct Feed {
     socket: WsTransport,
     auth: Auth,
@@ -398,16 +404,14 @@ impl Feed {
             Some(Ok(RawMessage::Text(text))) => Ok(text),
             Some(Ok(RawMessage::Close(close))) => Err(Error::Disconnected(close.code)),
             Some(Ok(RawMessage::Binary(_))) => Err(Error::Protocol(None)),
-            Some(Err(_)) | None => Err(Error::Disconnected(None)),
+            Some(Err(error)) => Err(connection_lost(error)),
+            None => Err(connection_lost("the server sent no close frame")),
         }
     }
 
     async fn open(&mut self) -> Result<(), Error> {
         if let Err(error) = self.socket.handshake().await {
             let retry_after = match &error {
-                PolyfillError::Api {
-                    status: 401 | 403, ..
-                } => return Err(Error::Authentication(Rejection::AuthInvalid)),
                 PolyfillError::Api {
                     status: 429 | 503,
                     retry_after,
@@ -417,6 +421,12 @@ impl Feed {
             };
             // The transport already removed the URL, headers and response body.
             warn!(?retry_after, "PolyBolt connection failed: {error}");
+            if let PolyfillError::Api {
+                status: 401 | 403, ..
+            } = error
+            {
+                return Err(Error::Authentication(Rejection::AuthInvalid));
+            }
             self.retry = retry_after.unwrap_or_default();
             return Err(Error::Disconnected(None));
         }
@@ -425,7 +435,7 @@ impl Feed {
             .await
             .map_err(|error| match error {
                 PolyfillError::Config { .. } => Error::WireTraceEnabled,
-                _ => Error::Disconnected(None),
+                error => connection_lost(error),
             })?;
         let text = self.receive().await?;
         let ack: Message<'_> = serde_json::from_str(&text).map_err(|_| Error::Protocol(None))?;
@@ -444,7 +454,7 @@ impl Feed {
             self.socket
                 .send(&series.channel.subscription())
                 .await
-                .map_err(|_| Error::Disconnected(None))?;
+                .map_err(connection_lost)?;
         }
         self.connection += 1;
         self.subscribed_at = Instant::now();
@@ -517,6 +527,8 @@ impl Feed {
             if Instant::now() >= deadline {
                 if waiting {
                     warn!("PolyBolt sent no snapshot within {SETUP:?} of the subscription");
+                } else {
+                    warn!("PolyBolt sent nothing for {IDLE_TIMEOUT:?}");
                 }
                 return Err(self.timeout_error().await);
             }
@@ -1077,11 +1089,21 @@ mod tests {
 
     #[tokio::test]
     async fn refused_connections_log_their_status_and_wait() {
-        for (status, wait) in [(429, Some(60)), (503, Some(60)), (404, None)] {
+        for (status, wait) in [
+            (429, Some(60)),
+            (503, Some(60)),
+            (404, None),
+            (401, None),
+            (403, None),
+        ] {
             let (listener, mut feed) = local(Channels::Spot(Provider::Pyth), None).await;
             let client = async {
                 let logs = Logs::capture();
-                assert_eq!(feed.open().await, Err(Error::Disconnected(None)));
+                let expected = match status {
+                    401 | 403 => Error::Authentication(Rejection::AuthInvalid),
+                    _ => Error::Disconnected(None),
+                };
+                assert_eq!(feed.open().await, Err(expected));
                 let wait = wait.map(Duration::from_secs);
                 assert_eq!(feed.retry, wait.unwrap_or_default());
                 let text = logs.text();
@@ -1094,7 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_timeouts_are_logged() {
+    async fn timeouts_are_logged() {
         let logs = Logs::capture();
         // The listener never answers the upgrade, so the paused clock jumps to the timeout.
         let (_listener, mut feed) = local(Channels::Spot(Provider::Pyth), None).await;
@@ -1103,11 +1125,28 @@ mod tests {
         assert!(logs.text().contains("not set up within 10s"));
         tokio::time::resume();
 
-        let (mut feed, _peer) = live_spot().await;
-        feed.series[0].phase = Phase::AwaitSnapshot;
-        tokio::time::pause();
+        for (phase, cause) in [
+            (Phase::AwaitSnapshot, "no snapshot within 10s"),
+            (Phase::Live(1), "sent nothing for 60s"),
+        ] {
+            let (mut feed, _peer) = live_spot().await;
+            feed.series[0].phase = phase;
+            tokio::time::pause();
+            assert_eq!(feed.next_frame().await, Err(Error::Disconnected(None)));
+            assert!(logs.text().contains(cause));
+            tokio::time::resume();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_connections_log_their_cause() {
+        let logs = Logs::capture();
+        let (mut feed, peer) = live_spot().await;
+        drop(peer);
         assert_eq!(feed.next_frame().await, Err(Error::Disconnected(None)));
-        assert!(logs.text().contains("no snapshot within 10s"));
+        let text = logs.text();
+        assert!(text.contains("PolyBolt connection lost: "), "{text}");
+        assert!(text.contains("without closing handshake"), "{text}");
     }
 
     #[tokio::test]
