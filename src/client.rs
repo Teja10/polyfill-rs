@@ -4,7 +4,7 @@
 //! Polymarket, optimized for high-frequency trading environments.
 
 use crate::auth::{create_l1_headers, create_l2_headers};
-use crate::errors::{PolyfillError, Result};
+use crate::errors::{parse_retry_after, PolyfillError, Result};
 use crate::http_config::{
     create_colocated_client, create_internet_client, create_optimized_client,
 };
@@ -17,7 +17,7 @@ use crate::utils::time::now_secs;
 use crate::{BalanceAsset, TradingApproval, Wallet};
 use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::header::{HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::Client;
 use reqwest::{Method, RequestBuilder};
 use rust_decimal::Decimal;
@@ -25,11 +25,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime};
 
 const BATCH_LIMIT: usize = 500;
 const FIRST_PAGE: &str = "MA==";
 const LAST_PAGE: &str = "LTE=";
-const SIGNED_REJECTION: &str = "Authenticated request rejected";
 
 #[derive(Deserialize)]
 struct Page<T> {
@@ -42,18 +42,9 @@ struct TokenRequest<'a> {
     token_id: &'a str,
 }
 
-fn retry_after(response: &reqwest::Response) -> Option<String> {
-    response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        // Validate the entire field before retaining it. Oversized delays still matter.
-        .filter(|hint| {
-            (!hint.is_empty() && hint.bytes().all(|byte| byte.is_ascii_digit()))
-                || crate::errors::parse_retry_date(hint).is_some()
-        })
-        .map(str::to_owned)
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(value, SystemTime::now())
 }
 
 async fn checked_response(
@@ -76,7 +67,6 @@ async fn checked_response(
     Err(PolyfillError::Api {
         status: status.as_u16(),
         message,
-        error_code: None,
         retry_after,
     })
 }
@@ -123,31 +113,35 @@ fn classify_submission(id: &str, status: u16, body: &[u8]) -> Submission {
     }
 }
 
+/// Hide credentials, the request `signature` and order signatures echoed in `message`.
 fn redact_error(message: &mut String, creds: &ApiCreds, signature: &HeaderValue) {
+    const REDACTED: &str = "[redacted]";
+
     let signature = signature
         .to_str()
         .expect("L2 signatures are URL-safe Base64");
-    // A diagnostic can contain another quoted JSON document, including escaped field
-    // names or credentials. Never try to recover a safe fragment of such a payload.
-    // Bare order signatures are 65 bytes of hex or a longer deposit-wallet envelope.
-    if message.contains('\\')
-        || message.contains(signature)
-        || message
-            .as_bytes()
-            .windows(b"signature".len())
-            .any(|word| word.eq_ignore_ascii_case(b"signature"))
-        || message
-            .split(|ch: char| !ch.is_ascii_hexdigit())
-            .any(|hex| hex.len() >= 2 * 65)
-    {
-        *message = SIGNED_REJECTION.into();
-        return;
+    for secret in [signature, &creds.api_key, &creds.passphrase, &creds.secret] {
+        if !secret.is_empty() && message.contains(secret) {
+            *message = message.replace(secret, REDACTED);
+        }
     }
 
-    for secret in [&creds.api_key, &creds.passphrase, &creds.secret] {
-        if !secret.is_empty() && message.contains(secret) {
-            *message = message.replace(secret, "[redacted]");
-        }
+    // An order signature is 65 bytes of hex or longer. IDs are shorter: 32 bytes of hex, or at
+    // most 78 decimal digits for a token.
+    let not_hex = |ch: char| !ch.is_ascii_hexdigit();
+    let is_proof = |run: &str| run.len() >= 2 * 65;
+    if message.split(not_hex).any(is_proof) {
+        *message = message
+            .split_inclusive(not_hex)
+            .map(|run| {
+                let hex = run.trim_end_matches(not_hex);
+                if is_proof(hex) {
+                    format!("{REDACTED}{}", &run[hex.len()..])
+                } else {
+                    run.to_owned()
+                }
+            })
+            .collect();
     }
 }
 
@@ -162,7 +156,6 @@ fn credential_response(
     Err(PolyfillError::Api {
         status: response.status().as_u16(),
         message: failure.into(),
-        error_code: None,
         retry_after: retry_after(&response),
     })
 }
@@ -508,7 +501,6 @@ impl ClobClient {
         Err(PolyfillError::Api {
             status,
             message: "Failed to create API key".into(),
-            error_code: None,
             retry_after,
         })
     }
@@ -695,7 +687,7 @@ impl ClobClient {
             Submission::Unknown(PolyfillError::Api {
                 message,
                 retry_after,
-                ..
+                status: _,
             }) => {
                 redact_error(message, creds, &signature);
                 *retry_after = hint;
@@ -1140,6 +1132,7 @@ mod tests {
     use serde::Deserialize;
     use serde_json::json;
     use std::str::FromStr;
+    use std::time::Duration;
     use tokio;
 
     const NOW_MS: u64 = 1_777_000_000_123;
@@ -1436,8 +1429,11 @@ mod tests {
             .create_async()
             .await;
         let error = client.send_signed(request).await.unwrap_err();
-        assert!(!format!("{error:?} {error}").contains(&signature));
-        assert!(matches!(error, PolyfillError::Api { status: 403, .. }));
+        assert!(matches!(
+            error,
+            PolyfillError::Api { status: 403, message, .. }
+                if message == "invalid signature: [redacted]"
+        ));
         mock.assert_async().await;
     }
 
@@ -1464,29 +1460,39 @@ mod tests {
             .cancel(CancelScope::Order("order"))
             .await
             .unwrap_err();
-        assert_eq!(error.retry_delay(), Some(std::time::Duration::from_secs(7)));
         let rendered = format!("{error:?} {error}");
         for secret in ["fixture", "dGVzdA=="] {
             assert!(!rendered.contains(secret));
         }
         assert!(matches!(
             error,
-            PolyfillError::Api { status: 503, message, .. } if message.contains("cancel-only")
+            PolyfillError::Api { status: 503, message, retry_after: Some(delay) }
+                if message.contains("cancel-only") && delay == Duration::from_secs(7)
         ));
         mock.assert_async().await;
     }
 
     #[tokio::test]
-    async fn signed_rejections_discard_embedded_proofs_and_escaped_credentials() {
+    async fn signed_rejections_hide_order_proofs_but_keep_the_reason_and_ids() {
         let mut server = Server::new_async().await;
         let client = reconciliation_client(&server.url());
-        let proof = format!("0x{}", "ab".repeat(65));
-        for body in [
-            r#"{"order":{"signature":"order-proof-sentinel"}}"#,
-            r#"{"error":"invalid order: {\"signature\":\"order-proof-sentinel\"}"}"#,
-            r#"{"error":"invalid order: {\"sign\\u0061ture\":\"order-proof-sentinel\"}"}"#,
-            r#"{"headers":{"poly_passphrase":"fixt\u0075re"}}"#,
-            &proof,
+        let proof = "ab".repeat(65);
+        let envelope = "cd".repeat(300);
+        let id = "ef".repeat(32);
+        let token = "9".repeat(78);
+        for (body, expected) in [
+            (
+                format!(r#"{{"error":"invalid order: {{\"signature\":\"0x{proof}\"}}"}}"#),
+                r#"{"error":"invalid order: {\"signature\":\"0x[redacted]\"}"}"#.to_owned(),
+            ),
+            (
+                format!("invalid signature 0x{envelope} and {proof}"),
+                "invalid signature 0x[redacted] and [redacted]".to_owned(),
+            ),
+            (
+                format!("order 0x{id} for {token}: invalid signature"),
+                format!("order 0x{id} for {token}: invalid signature"),
+            ),
         ] {
             let mock = server
                 .mock("DELETE", "/order")
@@ -1499,15 +1505,10 @@ mod tests {
                 .cancel(CancelScope::Order("order"))
                 .await
                 .unwrap_err();
-            assert_eq!(error.retry_delay(), Some(std::time::Duration::MAX));
-            let rendered = format!("{error:?} {error}");
-            for secret in ["order-proof-sentinel", "fixture", "fixt", &proof] {
-                assert!(!rendered.contains(secret));
-            }
             assert!(matches!(
                 error,
-                PolyfillError::Api { status: 429, message, .. }
-                    if message == super::SIGNED_REJECTION
+                PolyfillError::Api { status: 429, message, retry_after: Some(Duration::MAX) }
+                    if message == expected
             ));
             mock.assert_async().await;
         }
@@ -1635,13 +1636,13 @@ mod tests {
             }
             let mock = mock.create_async().await;
             let err = client.cancel(CancelScope::Order("a")).await.unwrap_err();
-            assert_eq!(
-                err.retry_delay(),
-                seconds.map(std::time::Duration::from_secs)
-            );
-            assert!(
-                matches!(err, PolyfillError::Api { status: actual, message, .. } if actual == status as u16 && message == reason)
-            );
+            assert!(matches!(
+                err,
+                PolyfillError::Api { status: actual, message, retry_after }
+                    if usize::from(actual) == status
+                        && message == reason
+                        && retry_after == seconds.map(Duration::from_secs)
+            ));
             mock.assert_async().await;
         }
     }
@@ -2732,13 +2733,11 @@ mod tests {
                         .unwrap_err()
                 };
                 assert_eq!(error.is_retryable(), status == 503);
-                assert_eq!(
-                    error.retry_delay(),
-                    (status == 503).then_some(std::time::Duration::from_secs(7))
-                );
                 assert!(matches!(
                     error,
-                    PolyfillError::Api { status: actual, .. } if usize::from(actual) == status
+                    PolyfillError::Api { status: actual, retry_after, .. }
+                        if usize::from(actual) == status
+                            && retry_after == (status == 503).then_some(Duration::from_secs(7))
                 ));
                 mock.assert_async().await;
             }
@@ -2831,10 +2830,10 @@ mod tests {
             } else {
                 client.delete_api_key().await.unwrap_err()
             };
-            assert_eq!(error.retry_delay(), Some(std::time::Duration::from_secs(5)));
             assert!(matches!(
                 error,
-                PolyfillError::Api { status: 401, message, .. } if message == expected
+                PolyfillError::Api { status: 401, message, retry_after: Some(delay) }
+                    if message == expected && delay == Duration::from_secs(5)
             ));
             mock.assert_async().await;
         }
@@ -2844,13 +2843,12 @@ mod tests {
     async fn credential_errors_only_retain_valid_retry_hints() {
         let mut server = Server::new_async().await;
         let client = create_test_client_with_auth(&server.url());
-        let date = "Wed, 01 Jan 2025 00:00:07 GMT";
         for (hint, expected) in [
             ("passphrase-sentinel", None),
             ("18446744073709551616-sentinel", None),
             ("+7", None),
             ("Wednesday, 01-Jan-31T00:00:00 GMT", None),
-            (date, Some(date)),
+            ("Wed, 01 Jan 2025 00:00:07 GMT", Some(Duration::ZERO)),
         ] {
             let mock = server
                 .mock("POST", "/auth/api-key")
@@ -2862,8 +2860,7 @@ mod tests {
             assert!(!format!("{error:?} {error}").contains("sentinel"));
             assert!(matches!(
                 error,
-                PolyfillError::Api { status: 429, retry_after, .. }
-                    if retry_after.as_deref() == expected
+                PolyfillError::Api { status: 429, retry_after, .. } if retry_after == expected
             ));
             mock.assert_async().await;
         }
@@ -2919,10 +2916,10 @@ mod tests {
             .await;
         let client = create_test_client_with_auth(&server.url());
         let err = client.create_or_derive_api_key().await.unwrap_err();
-        assert_eq!(err.retry_delay(), Some(std::time::Duration::from_secs(3)));
         assert!(matches!(
             err,
-            PolyfillError::Api { status: 503, message, .. } if !message.contains("sensitive")
+            PolyfillError::Api { status: 503, message, retry_after: Some(delay) }
+                if !message.contains("sensitive") && delay == Duration::from_secs(3)
         ));
         create.assert_async().await;
         derive.assert_async().await;
@@ -2958,7 +2955,6 @@ mod tests {
                 Err(crate::errors::PolyfillError::Api {
                     status: actual,
                     message,
-                    error_code: None,
                     retry_after: None,
                 }) if usize::from(actual) == status && message == "Failed to create API key"
             ));

@@ -361,8 +361,8 @@ pub mod retry {
                 result => return result,
             };
             let hint = match &err {
-                PolyfillError::Api { .. } => err.retry_delay(),
-                PolyfillError::RateLimit { retry_after, .. } => *retry_after,
+                PolyfillError::Api { retry_after, .. }
+                | PolyfillError::RateLimit { retry_after, .. } => *retry_after,
                 _ => None,
             };
             let Some(wait) = retry_wait(config, delay, hint.unwrap_or_default()) else {
@@ -435,15 +435,14 @@ pub mod retry {
                 max_delay: Duration::ZERO,
                 ..RetryConfig::default()
             };
-            for hint in ["1", "18446744073709551615", "18446744073709551616"] {
+            for hint in [Duration::from_secs(1), Duration::MAX] {
                 let mut calls = 0;
                 let result = with_retry(&config, OperationSafety::ReadOnly, || {
                     calls += 1;
                     std::future::ready(Err::<(), _>(PolyfillError::Api {
                         status: 503,
                         message: "unavailable".into(),
-                        error_code: None,
-                        retry_after: Some(hint.into()),
+                        retry_after: Some(hint),
                     }))
                 })
                 .await;
