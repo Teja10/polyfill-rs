@@ -1,7 +1,5 @@
 ![polyfill-rs](header.png)
 
-[![Crates.io](https://img.shields.io/crates/v/polyfill-rs.svg)](https://crates.io/crates/polyfill-rs)
-[![Documentation](https://docs.rs/polyfill-rs/badge.svg)](https://docs.rs/polyfill-rs)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
 
 A Rust client for the Polymarket CLOB with offline order signing, typed submission outcomes and fixed-point order books.
@@ -12,10 +10,12 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-polyfill-rs = "0.3.0"
+polyfill-rs = { git = "https://github.com/Teja10/polyfill-rs" }
 ```
 
-```rust
+Do not install `polyfill-rs` from crates.io. That is the upstream project, which has a different API.
+
+```rust,no_run
 use polyfill_rs::ClobClient;
 
 #[tokio::main]
@@ -31,9 +31,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 **Order safety**: signing does no network I/O, and submitting tells you whether the order was accepted, refused or might be live
 
-**Fixed-point order books**: integer prices and sizes inside, exact decimals at the API
+**Fixed-point order books**: prices and sizes are integers, rounded to four decimal places
 
-**Typed market rules**: tick size, minimum size and exchange route come from one market lookup and are checked before signing
+**Typed market rules**: tick size, minimum size and exchange route are checked before signing
 
 ## Benchmarks
 
@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # Offline: order signing, JSON parsing and order book updates
 cargo bench --bench comparison_benchmarks
 
-# Online: REST latency from your machine (the example requires .env with API credentials)
+# Online: REST latency from your machine
 cargo bench --bench network_benchmarks
 cargo run --example performance_benchmark --release
 ```
@@ -63,6 +63,10 @@ The order API changed, so code written for 0.2 or for `polymarket-rs-client` nee
 | `SignedOrderWithHash { order, expected_order_id }` | `SignedOrder` with `id()` |
 | `cancel(id)`, `cancel_orders`, `cancel_all`, `cancel_market_orders` | `cancel(CancelScope)`, returning a `CancelResponse`; check `outcome(id)` |
 | `get_balance_allowance(params)` | `get_balance_allowance(BalanceAsset)` |
+| `calculate_taker_fee(usd, price, &details)` | `calculate_fee(shares, price, &schedule, FeeRole::Taker)?`, which takes shares |
+| `WebSocketStream`, `StreamManager`, `MarketStream` | `WsTransport`, decoding frames as `BookMessage` |
+| `LiveDataStream` | `coinbase::CoinbaseStream` or `polybolt::subscribe` |
+| `PolyfillClient`, `ApiCreds`, `polyfill_rs::client::Market` and other types there | `ClobClient`, `ApiCredentials`, `polyfill_rs::Market` |
 | `start_keepalive`, `prewarm_connections`, `prewarm_order_submission` | Removed; reuse one client |
 
 ## Usage Examples
@@ -71,35 +75,39 @@ The order API changed, so code written for 0.2 or for `polymarket-rs-client` nee
 ```rust
 use polyfill_rs::{
     time::now_millis, CancelOutcome, CancelScope, ClobClient, OrderArgs, Side, Submission,
-    TimeInForce, Wallet,
+    TimeInForce,
 };
 use rust_decimal_macros::dec;
 
-let wallet = Wallet::Deposit(deposit_address);
-let client = ClobClient::with_l2_headers(host, private_key, wallet, api_creds)?;
+async fn place_and_cancel(
+    client: &ClobClient,
+    condition_id: &str,
+    token_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Reuse these rules for the market's other orders, but keep the tick size current.
+    // See "Order Rules" below.
+    let market = client.get_clob_market_info(condition_id).await?;
+    let rules = market.order_rules(condition_id, token_id)?;
 
-// Fetch the market's exchange route, tick and minimum size once; reuse them for every order.
-let market = client.get_clob_market_info(condition_id).await?;
-let rules = market.order_rules(condition_id, token_id)?;
+    // Signing is local. The order ID is known before anything is sent.
+    let args = OrderArgs::new(token_id, dec!(0.75), dec!(100), Side::BUY);
+    let order = client.create_order(&args, &rules, now_millis())?;
 
-// Signing is local. The order ID is known before anything is sent.
-let args = OrderArgs::new(token_id, dec!(0.75), dec!(100), Side::BUY);
-let order = client.create_order(&args, &rules, now_millis())?;
+    // An error here means nothing was sent.
+    match client.submit(&order, TimeInForce::Gtc { post_only: true }).await? {
+        Submission::Accepted(status) => println!("{} is {status:?}", order.id()),
+        Submission::Rejected(error) => return Err(error.into()),
+        // The order may be live. Look it up or cancel it before signing a replacement.
+        Submission::Unknown(error) => eprintln!("Reconcile {}: {error}", order.id()),
+    }
 
-// An error here means nothing was sent.
-match client.submit(&order, TimeInForce::Gtc { post_only: true }).await? {
-    Submission::Accepted(status) => println!("{} is {status:?}", order.id()),
-    Submission::Rejected(error) => return Err(error.into()),
-    // The order may be live. Look it up or cancel it before signing a replacement.
-    Submission::Unknown(error) => eprintln!("Reconcile {}: {error}", order.id()),
-}
-
-// HTTP success alone does not confirm a cancellation. Check this order's outcome.
-let reply = client.cancel(CancelScope::Order(order.id())).await?;
-match reply.outcome(order.id()) {
-    CancelOutcome::Canceled => {}
-    CancelOutcome::Refused(reason) => return Err(reason.into()),
-    CancelOutcome::Unconfirmed => return Err("cancellation reply omits the order".into()),
+    // HTTP success alone does not confirm a cancellation. Check this order's outcome.
+    let reply = client.cancel(CancelScope::Order(order.id())).await?;
+    match reply.outcome(order.id()) {
+        CancelOutcome::Canceled => Ok(()),
+        CancelOutcome::Refused(reason) => Err(reason.into()),
+        CancelOutcome::Unconfirmed => Err("cancellation reply omits the order".into()),
+    }
 }
 ```
 
@@ -113,18 +121,21 @@ This crate does not include the onramp address, an onchain provider or a wrap he
 
 **High-Frequency Market Making:**
 ```rust
-use polyfill_rs::{OrderBookImpl, Side};
+use polyfill_rs::{ClobClient, OrderBookImpl, Result, Side};
 
 // Build a local book from an initial snapshot before processing live updates.
-let snapshot = client.get_order_book(token_id).await?;
-let mut book = OrderBookImpl::new(token_id.to_owned(), 100);
-for bid in snapshot.bids {
-    book.apply_level(Side::BUY, bid.price, bid.size)?;
+async fn load_book(client: &ClobClient, token_id: &str) -> Result<OrderBookImpl> {
+    let snapshot = client.get_order_book(token_id).await?;
+    let mut book = OrderBookImpl::new(token_id.to_owned(), 100);
+    for bid in snapshot.bids {
+        book.apply_level(Side::BUY, bid.price, bid.size)?;
+    }
+    for ask in snapshot.asks {
+        book.apply_level(Side::SELL, ask.price, ask.size)?;
+    }
+    println!("Spread in ticks: {:?}", book.spread_fast());
+    Ok(book)
 }
-for ask in snapshot.asks {
-    book.apply_level(Side::SELL, ask.price, ask.size)?;
-}
-let spread = book.spread_fast(); // Returns in ticks
 ```
 
 ## How It Works
@@ -145,8 +156,15 @@ Order book updates achieve ~10x throughput improvement by eliminating decimal pa
 Estimates what an order would cost against the visible book:
 
 ```rust
-let impact = book.calculate_market_impact(Side::BUY, Decimal::from(1000));
-// Returns: average price, total cost, size filled, and impact as a fraction of the best price
+use polyfill_rs::{OrderBookImpl, Side};
+use rust_decimal_macros::dec;
+
+// Impact is a fraction of the best price: 0.01 is 1%.
+fn impact_of_buying_1000_shares(book: &OrderBookImpl) {
+    if let Some(impact) = book.calculate_market_impact(Side::BUY, dec!(1000)) {
+        println!("{} on average, impact {}", impact.average_price, impact.impact_pct);
+    }
+}
 ```
 
 It walks the best `max_depth` levels and returns `None` if they cannot fill the requested size,
@@ -161,6 +179,8 @@ EIP-712 order signing and HMAC-SHA256 request authentication. The client never f
 ## HTTP Client Configurations
 
 ```rust
+use polyfill_rs::ClobClient;
+
 // For co-located servers (aggressive settings)
 let client = ClobClient::new_colocated("https://clob.polymarket.com");
 
@@ -183,17 +203,23 @@ let client = ClobClient::new("https://clob.polymarket.com");
 ```rust
 use polyfill_rs::{ClobClient, Wallet};
 
-// Select Eoa only when the signing key holds the funds itself.
-let mut client = ClobClient::with_l1_headers(
-    "https://clob.polymarket.com",
-    &std::env::var("PRIVATE_KEY")?,
-    Wallet::Eoa,
-)?;
+async fn trading_client() -> Result<ClobClient, Box<dyn std::error::Error>> {
+    // Select Eoa only when the signing key holds the funds itself. Otherwise pass the address
+    // of the account that does, such as Wallet::Deposit(address).
+    let mut client = ClobClient::with_l1_headers(
+        "https://clob.polymarket.com",
+        &std::env::var("PRIVATE_KEY")?,
+        Wallet::Eoa,
+    )?;
 
-// Nonce defaults to zero. Call set_credential_nonce before changing credential sets.
-let api_creds = client.create_or_derive_api_key().await?;
-client.set_api_creds(api_creds);
+    // Nonce defaults to zero. Call set_credential_nonce before changing credential sets.
+    let api_creds = client.create_or_derive_api_key().await?;
+    client.set_api_creds(api_creds);
+    Ok(client)
+}
 ```
+
+If you already have API credentials, pass them to `ClobClient::with_l2_headers` instead.
 
 ### Order Rules
 
@@ -202,22 +228,35 @@ market. If you already have them, for example from Gamma, build `OrderRules` you
 route from `Route::from_version(version, neg_risk)`. Use a `clobTokenIds` entry for `v1` (CTF) or
 a `positionIds` entry for `v2`. Missing or unsupported versions must not fall back to CTF.
 
+A market's route never changes, but its tick size can while it trades. Update
+`OrderRules::tick_size` from each `tick_size_change` event (`BookMessage::new_tick_size`) or from
+a fresh `get_order_book` reply. The exchange rejects prices off the current tick.
+
 Limit orders use shares and rest on the book: submit them with `TimeInForce::Gtc` or
 `TimeInForce::Gtd`. An immediate BUY spends USD instead:
 
 ```rust
-use polyfill_rs::{MarketOrderArgs, TimeInForce};
+use polyfill_rs::{
+    time::now_millis, ClobClient, MarketOrderArgs, OrderRules, Result, Submission, TimeInForce,
+};
 use rust_decimal_macros::dec;
 
-let args = MarketOrderArgs {
-    token_id: token_id.to_owned(),
-    amount: dec!(25),                 // USD, in whole cents
-    max_price: dec!(0.52),            // cap on signed USD per share after rounding
-    minimum_market_buy_cash: dec!(1), // smallest spend this market accepts
-};
-let book = client.get_order_book(token_id).await?;
-let order = client.create_market_order(&args, book, &rules, now_millis())?;
-let submission = client.submit(&order, TimeInForce::Fok).await?;
+async fn buy_now(
+    client: &ClobClient,
+    rules: &mut OrderRules,
+    token_id: &str,
+) -> Result<Submission> {
+    let args = MarketOrderArgs {
+        token_id: token_id.to_owned(),
+        amount: dec!(25),                 // USD, in whole cents
+        max_price: dec!(0.52),            // cap on signed USD per share after rounding
+        minimum_market_buy_cash: dec!(1), // smallest spend this market accepts
+    };
+    let book = client.get_order_book(token_id).await?;
+    rules.tick_size = book.tick_size;
+    let order = client.create_market_order(&args, book, rules, now_millis())?;
+    client.submit(&order, TimeInForce::Fok).await
+}
 ```
 
 ### Real-Time Order Book Tracking
@@ -225,31 +264,35 @@ let submission = client.submit(&order, TimeInForce::Fok).await?;
 Here's where it gets interesting. You can track live order books for multiple tokens:
 
 ```rust
-use polyfill_rs::{Exchange, OrderBookManager, OrderDelta, Side};
+use polyfill_rs::{Exchange, OrderBookManager, OrderDelta, Result, Side};
 use rust_decimal_macros::dec;
 
-let book_manager = OrderBookManager::new(50); // Reads return the best 50 levels per side
-let exchange = Exchange::Polymarket;
-book_manager.get_or_create_book(exchange, "market_token").await;
+async fn track_book() -> Result<()> {
+    let book_manager = OrderBookManager::new(50); // Reads return the best 50 levels per side
+    let exchange = Exchange::Polymarket;
+    book_manager.get_or_create_book(exchange, "market_token").await;
 
-// This is what happens when you get a WebSocket update
-let delta = OrderDelta {
-    token_id: "market_token".to_string(),
-    timestamp: chrono::Utc::now(),
-    side: Side::BUY,
-    price: dec!(0.75),
-    size: dec!(100), // 0 means remove this price level
-    sequence: 1,
-};
+    // This is what happens when you get a WebSocket update
+    let delta = OrderDelta {
+        token_id: "market_token".to_string(),
+        timestamp: chrono::Utc::now(),
+        side: Side::BUY,
+        price: dec!(0.75),
+        size: dec!(100), // 0 means remove this price level
+        sequence: 1,
+    };
 
-book_manager.apply_delta(exchange, delta).await?;
+    book_manager.apply_delta(exchange, delta).await?;
 
-// Get a local copy for analytics
-let book = book_manager.get_or_create_book(exchange, "market_token").await;
-let spread = book.spread();           // How tight is the market?
-let mid_price = book.mid_price();     // Fair value estimate
-let best_bid = book.best_bid();       // Highest buy price
-let best_ask = book.best_ask();       // Lowest sell price
+    // Get a local copy for analytics
+    let book = book_manager.get_or_create_book(exchange, "market_token").await;
+    let spread = book.spread();           // How tight is the market?
+    let mid_price = book.mid_price();     // Fair value estimate
+    let best_bid = book.best_bid();       // Highest buy price
+    let best_ask = book.best_ask();       // Lowest sell price
+    println!("{best_bid:?} / {best_ask:?}, mid {mid_price:?}, spread {spread:?}");
+    Ok(())
+}
 ```
 
 ### Market Impact Analysis
@@ -257,32 +300,35 @@ let best_ask = book.best_ask();       // Lowest sell price
 Before you place a big order, you probably want to know what it'll cost you:
 
 ```rust
-use polyfill_rs::{types::MarketOrderRequest, FillEngine, Side};
+use polyfill_rs::{types::MarketOrderRequest, FillEngine, OrderBookImpl, Result, Side};
 use rust_decimal_macros::dec;
 
-let mut fill_engine = FillEngine::new(
-    dec!(0.001), // minimum fill size
-    dec!(0.02),  // max slippage: 2%
-    10,          // simulation fee in basis points
-);
+fn simulate_buy(book: &OrderBookImpl) -> Result<()> {
+    let mut fill_engine = FillEngine::new(
+        dec!(0.001), // minimum fill size
+        dec!(0.02),  // max slippage: 2%
+        10,          // simulation fee in basis points
+    );
 
-// Simulate buying $1000 worth
-let order = MarketOrderRequest {
-    token_id: "market_token".to_string(),
-    side: Side::BUY,
-    amount: dec!(1000),
-    slippage_tolerance: Some(dec!(0.005)), // 0.5%
-    client_id: None,
-};
+    // Simulate buying $1000 worth
+    let order = MarketOrderRequest {
+        token_id: "market_token".to_string(),
+        side: Side::BUY,
+        amount: dec!(1000),
+        slippage_tolerance: Some(dec!(0.005)), // 0.5%
+        client_id: None,
+    };
 
-let result = fill_engine.execute_market_order(&order, &book)?;
+    let result = fill_engine.execute_market_order(&order, book)?;
 
-println!("If you bought $1000 worth right now:");
-println!("- Average price: ${}", result.average_price);
-println!("- Total tokens: {}", result.total_size);
-println!("- Fees: ${}", result.fees);
-if let Some(impact) = book.calculate_market_impact(order.side, result.total_size) {
-    println!("- Market impact: {}%", impact.impact_pct * dec!(100));
+    println!("If you bought $1000 worth right now:");
+    println!("- Average price: ${}", result.average_price);
+    println!("- Total tokens: {}", result.total_size);
+    println!("- Fees: ${}", result.fees);
+    if let Some(impact) = book.calculate_market_impact(order.side, result.total_size) {
+        println!("- Market impact: {}%", impact.impact_pct * dec!(100));
+    }
+    Ok(())
 }
 ```
 
@@ -298,53 +344,54 @@ expects every ten seconds, and decode the frames. Public order books need no cre
 use polyfill_rs::{BookMessage, CloseDisposition, RawMessage, WsTransport};
 use std::time::Duration;
 
-let mut socket = WsTransport::new("wss://ws-subscriptions-clob.polymarket.com/ws/market");
-let subscription = serde_json::json!({
-    "type": "market",
-    "assets_ids": ["token_id_1", "token_id_2"],
-    "initial_dump": true,
-    "custom_feature_enabled": true,
-});
-socket.connect().await?;
-'connect: loop {
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-    let mut open = socket.send(&subscription).await.is_ok();
-    while open {
-        let message = tokio::select! {
-            _ = heartbeat.tick() => {
-                // PONG counts as activity, so a stale socket is a dead one.
-                open = !socket.is_stale(Duration::from_secs(30))
-                    && socket.send_text("PING".into()).await.is_ok();
-                continue;
-            }
-            message = socket.recv() => message,
-        };
-        match message {
-            Some(Ok(RawMessage::Text(text))) if text == "PONG" => {}
-            Some(Ok(RawMessage::Text(text))) => {
-                // A frame holds one event or an array of events.
-                let events: Vec<BookMessage> = if text.starts_with('[') {
-                    serde_json::from_str(&text)?
-                } else {
-                    vec![serde_json::from_str(&text)?]
-                };
-                for event in events {
-                    println!("{:?}: {:?}", event.event_type, event.asset_id);
+async fn stream_books() -> Result<(), Box<dyn std::error::Error>> {
+    let mut socket = WsTransport::new("wss://ws-subscriptions-clob.polymarket.com/ws/market");
+    let subscription = serde_json::json!({
+        "type": "market",
+        "assets_ids": ["token_id_1", "token_id_2"],
+        "initial_dump": true,
+        "custom_feature_enabled": true,
+    });
+    socket.connect().await?;
+    loop {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        let mut open = socket.send(&subscription).await.is_ok();
+        while open {
+            let message = tokio::select! {
+                _ = heartbeat.tick() => {
+                    // PONG counts as activity, so a stale socket is a dead one.
+                    open = !socket.is_stale(Duration::from_secs(30))
+                        && socket.send_text("PING".into()).await.is_ok();
+                    continue;
                 }
-            }
-            Some(Ok(RawMessage::Binary(_))) => {}
-            Some(Ok(RawMessage::Close(close))) => match close.disposition() {
-                CloseDisposition::Retry => break,
-                CloseDisposition::Resolved => break 'connect,
-                CloseDisposition::Review => {
-                    eprintln!("Review close {:?}: {}", close.code, close.reason);
-                    break 'connect;
+                message = socket.recv() => message,
+            };
+            match message {
+                Some(Ok(RawMessage::Text(text))) if text == "PONG" => {}
+                Some(Ok(RawMessage::Text(text))) => {
+                    // A frame holds one event or an array of events.
+                    let events: Vec<BookMessage> = if text.starts_with('[') {
+                        serde_json::from_str(&text)?
+                    } else {
+                        vec![serde_json::from_str(&text)?]
+                    };
+                    for event in events {
+                        println!("{:?}: {:?}", event.event_type, event.asset_id);
+                    }
                 }
-            },
-            Some(Err(_)) | None => break,
+                Some(Ok(RawMessage::Binary(_))) => {}
+                Some(Ok(RawMessage::Close(close))) => match close.disposition() {
+                    CloseDisposition::Retry => break,
+                    CloseDisposition::Resolved => return Ok(()),
+                    CloseDisposition::Review => {
+                        return Err(format!("Review close {:?}: {}", close.code, close.reason).into());
+                    }
+                },
+                Some(Err(_)) | None => break,
+            }
         }
+        socket.reconnect().await?;
     }
-    socket.reconnect().await?;
 }
 ```
 
@@ -411,6 +458,8 @@ The key insight: with fast order book updates, you can check hundreds of tokens 
 `max_depth` sets how many levels per side reads return:
 
 ```rust
+use polyfill_rs::OrderBookManager;
+
 // For most trading bots: 10-50 levels is plenty
 let book_manager = OrderBookManager::new(20);
 
@@ -442,13 +491,19 @@ next poll returns `None`.
 If you're tracking lots of tokens, you might want to clean up stale books:
 
 ```rust
+use polyfill_rs::OrderBookManager;
+use std::time::Duration;
+
 // Remove books that haven't updated in 5 minutes
-let removed = book_manager.cleanup_stale_books(Duration::from_secs(300)).await;
-println!("Cleaned up {} stale order books", removed);
+async fn clean_up(book_manager: &OrderBookManager) {
+    let removed = book_manager.cleanup_stale_books(Duration::from_secs(300)).await;
+    println!("Cleaned up {} stale order books", removed);
+}
 ```
 
-### Market Microstructure Compliance
-Automatic tick size validation and price quantization prevent market fragmentation and ensure exchange compatibility. Sub-tick pricing rejection happens at ingress with zero-cost integer modulo operations.
+### Tick Size Validation
+Books round every price and size to four decimal places. They reject prices off the market's tick
+only after you call `set_tick_size`.
 
 ### Memory Management
 A book's memory grows with the number of active price levels, whatever its `max_depth`. Remove idle books with `cleanup_stale_books`.

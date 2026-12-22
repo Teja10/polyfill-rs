@@ -28,7 +28,7 @@
 //!     let api_creds = client.create_or_derive_api_key().await?;
 //!     client.set_api_creds(api_creds);
 //!
-//!     // Every order in a market follows the same rules, so fetch them once.
+//!     // The route is fixed for a market, but the tick size can change: see `OrderRules`.
 //!     let market = client.get_clob_market_info("condition_id").await?;
 //!     let rules = market.order_rules("condition_id", "token_id")?;
 //!
@@ -168,6 +168,11 @@ pub mod stream;
 pub mod transport;
 pub mod types;
 pub mod utils;
+
+/// Compiles the README's Rust blocks as doc tests.
+#[cfg(all(doctest, feature = "stream"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod tests {

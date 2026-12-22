@@ -407,7 +407,11 @@ impl Route {
     }
 }
 
-/// Market settings that every order in one market must follow.
+/// Market settings that an order must follow.
+///
+/// `route` is fixed for a market, but `tick_size` can change while it trades. Update it from each
+/// `tick_size_change` event or from a fresh [`OrderBookSummary::tick_size`]: the exchange rejects
+/// prices off the current tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrderRules {
     /// Exchange that must verify the signature.

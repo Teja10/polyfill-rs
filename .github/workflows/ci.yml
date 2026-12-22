@@ -36,10 +36,11 @@ jobs:
       run: cargo clippy --all-targets --all-features -- -D warnings
 
     # The `stream` feature is on by default, so nothing else builds without it.
-    - name: Check without default features
-      run: cargo check --no-default-features --all-targets
+    - name: Run clippy without default features
+      run: cargo clippy --no-default-features --all-targets -- -D warnings
 
-    # Also builds every example and runs the preprod lifecycle example's offline tests.
+    # Also builds every example, compiles the README's Rust blocks and runs the preprod lifecycle
+    # example's offline tests.
     - name: Run tests
       run: cargo test --all-features
 

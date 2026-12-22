@@ -6,7 +6,7 @@
 cargo test --all-features
 ```
 
-This runs the unit tests in `src/`, the documentation examples and the tests inside
+This runs the unit tests in `src/`, the documentation and README examples and the tests inside
 `examples/clob_v2_preprod_lifecycle.rs`. HTTP and WebSocket tests talk to local mock servers, so
 they need no credentials and no network access.
 
@@ -22,7 +22,7 @@ CI also runs:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo check --no-default-features --all-targets
+cargo clippy --no-default-features --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 ```
 
@@ -41,7 +41,7 @@ These examples call the real API. None of them runs in CI.
 |---------|-------|---------------|
 | `cargo run --example quick_demo` | Network | No |
 | `cargo run --example fee_test` | Network | No |
-| `cargo run --example performance_benchmark --release` | Network, API credentials in `.env` | No |
+| `cargo run --example performance_benchmark --release` | Network | No |
 | `cargo run --example clob_v2_preprod_lifecycle --release` | The variables below | Yes, one post-only order on preprod |
 
 ## CLOB V2 Preprod Lifecycle Verification

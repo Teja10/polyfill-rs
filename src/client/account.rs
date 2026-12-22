@@ -188,14 +188,8 @@ impl ClobClient {
         Ok(request.query(&[("signature_type", signature_type)]))
     }
 
-    /// Set up notifications for order fills and other events
-    ///
-    /// This configures push notifications so you get alerted when:
-    /// - Your orders get filled
-    /// - Your orders get cancelled
-    /// - Market conditions change significantly
-    ///
-    /// The signature proves you own the account and want to receive notifications.
+    /// Return the account's current notifications, such as order fills and cancellations. Remove
+    /// them with [`Self::drop_notifications`].
     pub async fn get_notifications(&self) -> Result<Value> {
         let signature_type = self.order_builder()?.wallet().signature_type();
         let request = self
