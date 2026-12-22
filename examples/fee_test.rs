@@ -18,15 +18,15 @@ async fn main() -> Result<()> {
     let mut estimates = 0;
     for market in markets.data.iter().filter(|market| is_15_minute(market)) {
         let details = client.get_clob_market_info(&market.condition_id).await?;
-        let Some(schedule) = details.fee_details else {
-            warn!("Skipping market without a fee schedule");
-            continue;
-        };
         for token in &market.tokens {
             if token.price <= dec!(0) || token.price >= dec!(1) {
                 continue;
             }
-            let fee = calculate_fee(dec!(100), token.price, &schedule, FeeRole::Taker)?;
+            // A market without a schedule charges no fees.
+            let fee = match &details.fee_details {
+                Some(schedule) => calculate_fee(dec!(100), token.price, schedule, FeeRole::Taker)?,
+                None => dec!(0),
+            };
             info!(
                 "{} {}: price={} fee={fee} for 100 shares",
                 market.question, token.outcome, token.price

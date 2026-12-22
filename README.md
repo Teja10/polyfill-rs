@@ -63,11 +63,17 @@ The order API changed, so code written for 0.2 or for `polymarket-rs-client` nee
 | `SignedOrderWithHash { order, expected_order_id }` | `SignedOrder` with `id()` |
 | `cancel(id)`, `cancel_orders`, `cancel_all`, `cancel_market_orders` | `cancel(CancelScope)`, returning a `CancelResponse`; check `outcome(id)` |
 | `get_balance_allowance(params)` | `get_balance_allowance(BalanceAsset)` |
+| `get_order_books` and `get_last_trade_prices` returning a list | Both return a map keyed by token ID |
 | `calculate_taker_fee(usd, price, &details)` | `calculate_fee(shares, price, &schedule, FeeRole::Taker)?`, which takes shares |
 | `WebSocketStream`, `StreamManager`, `MarketStream` | `WsTransport`, decoding frames as `BookMessage` |
 | `LiveDataStream` | `coinbase::CoinbaseStream` or `polybolt::subscribe` |
+| `CoinbaseStream` reconnecting silently | Yields `Err` with `ConnectionLost` on each loss; keep polling until `None` |
+| `PolyfillError::RateLimit { retry_after, .. }` | `PolyfillError::Api { status: 429, retry_after, .. }` |
+| `error_code` in `Api`, `field` in `Validation`, all fields of `Timeout` | Removed |
 | `PolyfillClient`, `ApiCreds`, `polyfill_rs::client::Market` and other types there | `ClobClient`, `ApiCredentials`, `polyfill_rs::Market` |
 | `start_keepalive`, `prewarm_connections`, `prewarm_order_submission` | Removed; reuse one client |
+| `math::{mid_price, notional, round_to_tick, spread_pct}` | The `_fast` version of each, which takes integer ticks |
+| `utils::{address, crypto, rate_limit, url}`, `BookAnalytics::volatility` | Removed |
 
 ## Usage Examples
 
@@ -98,6 +104,7 @@ async fn place_and_cancel(
         Submission::Accepted(status) => println!("{} is {status:?}", order.id()),
         Submission::Rejected(error) => return Err(error.into()),
         // The order may be live. Look it up or cancel it before signing a replacement.
+        // Soon after submission, a 404 from the lookup proves nothing.
         Submission::Unknown(error) => eprintln!("Reconcile {}: {error}", order.id()),
     }
 
@@ -113,8 +120,8 @@ async fn place_and_cancel(
 
 Polymarket applies fees at match time. Signed orders do not include fee information; query
 `client.get_clob_market_info(condition_id).await?.fee_details` when you need fee parameters for
-estimation or simulation. A missing schedule is unknown, not zero. Pass shares, not USD, to
-`calculate_fee(shares, price, &schedule, FeeRole::Taker)?`.
+estimation or simulation. A missing schedule means the market charges no fees. Pass shares, not
+USD, to `calculate_fee(shares, price, &schedule, FeeRole::Taker)?`.
 
 API-only users must wrap USDC.e into pUSD through Polymarket's Collateral Onramp before trading.
 This crate does not include the onramp address, an onchain provider or a wrap helper.

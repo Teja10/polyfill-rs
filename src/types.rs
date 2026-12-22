@@ -909,7 +909,7 @@ pub struct ClobMarketDetails {
     pub neg_risk: Option<bool>,
     #[serde(rename = "ibce")]
     pub is_blockaid_check_enabled: Option<bool>,
-    /// Omission means unknown, not fee-free. A present schedule must be complete.
+    /// The exchange omits it when the market charges no fees. A present schedule must be complete.
     #[serde(rename = "fd", skip_serializing_if = "Option::is_none")]
     pub fee_details: Option<ClobFeeDetails>,
     #[serde(rename = "oas")]

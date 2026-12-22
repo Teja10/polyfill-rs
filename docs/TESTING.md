@@ -35,11 +35,13 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 ## Live Checks
 
-These examples call the real API. None of them runs in CI.
+These examples call live services. None of them runs in CI.
 
 | Command | Needs | Places orders |
 |---------|-------|---------------|
 | `cargo run --example quick_demo` | Network | No |
+| `cargo run --example comprehensive_demo` | Network | No |
+| `cargo run --example coinbase_btc` | Network; calls Coinbase, not Polymarket | No |
 | `cargo run --example fee_test` | Network | No |
 | `cargo run --example performance_benchmark --release` | Network | No |
 | `cargo run --example clob_v2_preprod_lifecycle --release` | The variables below | Yes, one post-only order on preprod |
