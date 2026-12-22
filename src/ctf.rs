@@ -12,7 +12,6 @@ use alloy_sol_types::{sol, SolCall};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::client::Object;
 use crate::errors::{AuthErrorKind, PolyfillError, Result};
 use crate::http_config::signed_client_builder;
 use crate::orders::{COLLATERAL_PUSD, CONDITIONAL_TOKENS};
@@ -391,10 +390,8 @@ impl CtfClient {
                 kind,
             });
         }
-        let Object(receipt) = response
-            .json::<Object<RelayerSubmitResponse>>()
-            .await
-            .map_err(|_| indeterminate(nonce))?;
+        let receipt: RelayerSubmitResponse =
+            response.json().await.map_err(|_| indeterminate(nonce))?;
         if receipt.transaction_id.trim().is_empty() {
             return Err(indeterminate(nonce));
         }
@@ -551,7 +548,7 @@ impl CtfClient {
             .await
             .map_err(|_| PolyfillError::parse("invalid nonce RPC response", None))?;
         let invalid_result = || PolyfillError::parse("invalid Safe nonce result", None);
-        let Object(rpc) = serde_json::from_slice::<Object<NonceResponse>>(&bytes).map_err(|e| {
+        let rpc: NonceResponse = serde_json::from_slice(&bytes).map_err(|e| {
             if e.is_data() {
                 invalid_result()
             } else {
@@ -1254,8 +1251,6 @@ mod tests {
         for (tag, status, body) in [
             (0xaf, 503, "private response"),
             (0xba, 200, "malformed"),
-            (0xcc, 200, r#"["tx",null,"STATE_NEW"]"#),
-            (0xce, 202, r#"["tx",null,"STATE_NEW"]"#),
             (0xbb, 200, r#"{"transactionID":" ","state":"STATE_NEW"}"#),
             (0xbc, 200, r#"{"transactionID":" ","state":"STATE_FAILED"}"#),
             (

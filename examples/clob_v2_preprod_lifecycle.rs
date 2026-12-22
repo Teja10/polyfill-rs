@@ -10,8 +10,8 @@ use alloy_primitives::B256;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use polyfill_rs::time::now_millis;
 use polyfill_rs::{
-    ApiCredentials, CancelResponse, CancelScope, ClobClient, OpenOrder, OrderArgs, Side,
-    SignedOrder, Submission, TimeInForce, Wallet,
+    ApiCredentials, CancelOutcome, CancelResponse, CancelScope, ClobClient, OpenOrder, OrderArgs,
+    Side, SignedOrder, Submission, TimeInForce, Wallet,
 };
 
 const PREPROD_HOST: &str = "https://clob-v2.polymarket.com";
@@ -141,14 +141,11 @@ where
     }
 
     let canceled = match cancel(id).await {
-        Ok(response) if response.is_canceled(id) => Ok(()),
-        Ok(response) => Err(anyhow!(
-            "Cancellation not confirmed: {}",
-            response
-                .not_canceled
-                .get(id)
-                .map_or("order missing from the reply", String::as_str)
-        )),
+        Ok(response) => match response.outcome(id) {
+            CancelOutcome::Canceled => Ok(()),
+            CancelOutcome::Refused(reason) => Err(anyhow!("Cancellation refused: {reason}")),
+            CancelOutcome::Unconfirmed => Err(anyhow!("Cancellation reply omits the order")),
+        },
         Err(error) => Err(error).context("Cancellation not confirmed"),
     };
     if canceled.is_ok() {
@@ -218,7 +215,7 @@ mod tests {
                 |id| {
                     target = Some(id);
                     std::future::ready(Ok(CancelResponse {
-                        canceled: vec![id.to_owned()],
+                        canceled: [id.to_owned()].into(),
                         not_canceled: Default::default(),
                     }))
                 },
@@ -241,7 +238,7 @@ mod tests {
             |id| async move {
                 assert_eq!(id, "signed");
                 Ok(CancelResponse {
-                    canceled: vec!["unrelated".into()],
+                    canceled: ["unrelated".into()].into(),
                     not_canceled: [(id.to_owned(), "already filled".into())].into(),
                 })
             },

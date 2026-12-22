@@ -96,6 +96,7 @@ pub use crate::types::{
     BatchPriceRequest,
     BatchPriceResponse,
     BookParams,
+    CancelOutcome,
     CancelResponse,
     CancelScope,
     ClientConfig,

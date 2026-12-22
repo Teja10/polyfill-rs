@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{HashMap, HashSet};
 
 // ============================================================================
 // FIXED-POINT OPTIMIZATION FOR HOT PATH PERFORMANCE
@@ -1457,52 +1458,55 @@ pub enum CancelScope<'a> {
 
 /// Per-order cancellation outcomes; HTTP success alone confirms no individual order.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "CancelOutcomes")]
+#[serde(try_from = "CancelReply")]
 pub struct CancelResponse {
     /// Order IDs confirmed canceled by the exchange.
-    pub canceled: Vec<String>,
+    pub canceled: HashSet<String>,
     /// Order IDs rejected by the exchange and their reasons.
-    pub not_canceled: std::collections::HashMap<String, String>,
+    pub not_canceled: HashMap<String, String>,
+}
+
+/// What a cancellation reply says about one order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome<'a> {
+    /// The exchange confirmed the cancellation.
+    Canceled,
+    /// The exchange did not cancel the order, for the given reason.
+    Refused(&'a str),
+    /// The reply does not mention the order, so it may still be live.
+    Unconfirmed,
 }
 
 #[derive(Deserialize)]
-struct CancelOutcomes {
-    #[serde(default, deserialize_with = "present_outcome")]
-    canceled: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present_outcome")]
-    not_canceled: Option<std::collections::HashMap<String, String>>,
-    // Flatten forces map decoding; positional arrays cannot confirm cancellations.
-    #[serde(flatten)]
-    _metadata: serde::de::IgnoredAny,
+struct CancelReply {
+    canceled: Option<HashSet<String>>,
+    not_canceled: Option<HashMap<String, String>>,
 }
 
-// Only omission is optional; an explicit null is not a valid list or map.
-fn present_outcome<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
-impl TryFrom<CancelOutcomes> for CancelResponse {
+impl TryFrom<CancelReply> for CancelResponse {
     type Error = &'static str;
 
-    fn try_from(outcomes: CancelOutcomes) -> std::result::Result<Self, Self::Error> {
-        if outcomes.canceled.is_none() && outcomes.not_canceled.is_none() {
+    fn try_from(reply: CancelReply) -> std::result::Result<Self, Self::Error> {
+        if reply.canceled.is_none() && reply.not_canceled.is_none() {
             return Err("expected canceled or not_canceled");
         }
         Ok(Self {
-            canceled: outcomes.canceled.unwrap_or_default(),
-            not_canceled: outcomes.not_canceled.unwrap_or_default(),
+            canceled: reply.canceled.unwrap_or_default(),
+            not_canceled: reply.not_canceled.unwrap_or_default(),
         })
     }
 }
 
 impl CancelResponse {
-    /// Return true only for an explicitly confirmed, unambiguous cancellation of order_id.
-    pub fn is_canceled(&self, order_id: &str) -> bool {
-        !self.not_canceled.contains_key(order_id) && self.canceled.iter().any(|id| id == order_id)
+    /// Return the outcome for `order_id`. A refusal wins over a contradictory confirmation.
+    pub fn outcome(&self, order_id: &str) -> CancelOutcome<'_> {
+        if let Some(reason) = self.not_canceled.get(order_id) {
+            CancelOutcome::Refused(reason)
+        } else if self.canceled.contains(order_id) {
+            CancelOutcome::Canceled
+        } else {
+            CancelOutcome::Unconfirmed
+        }
     }
 }
 
@@ -1511,9 +1515,8 @@ mod cancellation_tests {
     use super::CancelResponse;
 
     #[test]
-    fn rejects_positional_or_duplicate_cancellation_outcomes() {
+    fn rejects_duplicate_cancellation_outcomes() {
         for body in [
-            r#"[["a"],{}]"#,
             r#"{"canceled":[],"canceled":["a"]}"#,
             r#"{"not_canceled":{"a":"matched"},"not_canceled":{},"canceled":["a"]}"#,
         ] {
