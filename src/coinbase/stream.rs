@@ -12,7 +12,7 @@ use crate::coinbase::types::{
     Message, SpotObservation, SpotSource, SpotState, Subscribe, Unsubscribe,
 };
 use crate::errors::{PolyfillError, Result, StreamErrorKind};
-use crate::stream::{ConnectionState, ReconnectConfig, ReconnectResult, StreamStats};
+use crate::stream::{ConnectionState, ReconnectConfig, StreamStats};
 use crate::transport::{RawMessage, WsTransport};
 use crate::types::{BookLevel, Price, Qty, Side};
 use chrono::{DateTime, Utc};
@@ -189,6 +189,13 @@ pub const DEFAULT_URL: &str = "wss://ws-feed.exchange.coinbase.com";
 /// Maintains local orderbook state that is automatically updated from
 /// the WebSocket feed. Provides the same performance optimizations as
 /// the rest of polyfill-rs (fixed-point integers, SIMD parsing).
+///
+/// # Errors while polling
+/// * `ConnectionLost`: the socket closed, failed or went silent, or a frame was invalid. Each
+///   loss yields this error once and clears the books. Record the gap and poll again: the
+///   stream backs off, reconnects, resubscribes and delivers a new snapshot.
+/// * Any other error is final, and the next poll returns `None`. The server rejected the
+///   subscription, or reconnecting was denied or ran out of attempts.
 pub struct CoinbaseStream {
     /// WebSocket transport
     transport: WsTransport,
@@ -200,7 +207,6 @@ pub struct CoinbaseStream {
     max_depth: usize,
     connection_state: ConnectionState,
     idle_timer: Option<Pin<Box<Sleep>>>,
-    gap_pending: bool,
 }
 
 impl CoinbaseStream {
@@ -228,7 +234,6 @@ impl CoinbaseStream {
             max_depth: 100,
             connection_state: ConnectionState::Connected,
             idle_timer: None,
-            gap_pending: false,
         }
     }
 
@@ -293,7 +298,6 @@ impl CoinbaseStream {
         self.subscription_started = false;
         self.clear_books();
         self.idle_timer = None;
-        self.gap_pending = false;
     }
 
     /// Subscribe to level2 orderbook updates (requires authentication)
@@ -392,26 +396,27 @@ impl CoinbaseStream {
         mut bytes: Vec<u8>,
         observed_at: DateTime<Utc>,
     ) -> Result<Option<Message>> {
-        let result =
+        let applied =
             parse_message(&mut bytes).and_then(|message| self.apply_message(message, observed_at));
-        let subscription_rejected = match &result {
-            Ok(Some(Message::Error(_))) => true,
-            Ok(_) => return result,
-            Err(_) => false,
-        };
-        self.transport.stats_mut().errors += 1;
-        if subscription_rejected {
-            // Replaying a rejected channel or product on a fresh socket would
-            // bypass the handshake retry limit forever.
-            self.invalidate();
-            self.connection_state = ConnectionState::Failed;
-            return Err(PolyfillError::stream(
-                "Coinbase rejected the subscription",
-                StreamErrorKind::SubscriptionFailed,
-            ));
+        match applied {
+            Ok(Some(Message::Error(_))) => {
+                self.transport.stats_mut().errors += 1;
+                // Replaying a rejected channel or product on a fresh socket would
+                // bypass the handshake retry limit forever.
+                self.invalidate();
+                self.connection_state = ConnectionState::Failed;
+                Err(PolyfillError::stream(
+                    "Coinbase rejected the subscription",
+                    StreamErrorKind::SubscriptionFailed,
+                ))
+            },
+            Ok(message) => Ok(message),
+            Err(error) => {
+                self.transport.stats_mut().errors += 1;
+                warn!("Invalid Coinbase frame: {error}");
+                Err(self.lose_connection())
+            },
         }
-        self.start_reconnect();
-        result
     }
 
     fn apply_message(
@@ -498,27 +503,35 @@ impl CoinbaseStream {
         self.invalidate();
         self.connection_state = ConnectionState::Failed;
         let guard = ReconnectGuard(self);
-        Self::restore_subscription(&mut guard.0.transport, &guard.0.subscription).await?;
+        guard.0.transport.reconnect().await?;
+        guard.0.transport.send(&guard.0.subscription).await?;
         guard.0.subscription_started = true;
         guard.0.connection_state = ConnectionState::Connected;
         Ok(())
     }
 
-    async fn restore_subscription(transport: &mut WsTransport, request: &Subscribe) -> Result<()> {
-        transport.reconnect().await?;
-        transport.send(request).await
-    }
-
-    fn start_reconnect(&mut self) {
+    /// Clear the books, schedule a reconnect and return the one error that reports the loss.
+    fn lose_connection(&mut self) -> PolyfillError {
         self.invalidate();
-        self.gap_pending = true;
-        let mut transport = WsTransport::new(self.transport.url())
+        // The boxed future outlives this call, so it must own the transport. The placeholder
+        // answers `get_stats` and holds configuration changes until the transport returns.
+        let mut placeholder = WsTransport::new(self.transport.url())
             .with_reconnect_config(self.transport.reconnect_config().clone());
+        *placeholder.stats_mut() = self.transport.stats().clone();
+        let mut transport = std::mem::replace(&mut self.transport, placeholder);
         let subscription = self.subscription.clone();
         self.connection_state = ConnectionState::Reconnecting(Box::pin(async move {
-            Self::restore_subscription(&mut transport, &subscription).await?;
-            Ok(ReconnectResult { transport })
+            let result = transport.reconnect().await;
+            if result.is_ok() && transport.send(&subscription).await.is_err() {
+                // The next poll finds no socket and reports this as another loss.
+                transport.disconnect();
+            }
+            (transport, result)
         }));
+        PolyfillError::stream(
+            "Coinbase connection lost; awaiting a new snapshot",
+            StreamErrorKind::ConnectionLost,
+        )
     }
 
     // A silent socket never wakes poll_next. Arm a real deadline, reusing
@@ -552,36 +565,26 @@ impl Stream for CoinbaseStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            if std::mem::take(&mut self.gap_pending) {
-                return Poll::Ready(Some(Err(PolyfillError::stream(
-                    "Coinbase feed gap; awaiting a new snapshot",
-                    StreamErrorKind::ConnectionLost,
-                ))));
-            }
             match &mut self.connection_state {
                 ConnectionState::Failed => return Poll::Ready(None),
                 ConnectionState::Reconnecting(future) => {
-                    match std::task::ready!(future.as_mut().poll(cx)) {
-                        Ok(result) => {
-                            let config = self.transport.reconnect_config().clone();
-                            self.transport = result.transport.with_reconnect_config(config);
-                            self.subscription_started = true;
-                            self.connection_state = ConnectionState::Connected;
-                        },
-                        Err(e) => {
-                            error!("Coinbase reconnection failed permanently: {}", e);
-                            self.connection_state = ConnectionState::Failed;
-                            return Poll::Ready(Some(Err(e)));
-                        },
+                    let (transport, result) = std::task::ready!(future.as_mut().poll(cx));
+                    let config = self.transport.reconnect_config().clone();
+                    self.transport = transport.with_reconnect_config(config);
+                    if let Err(e) = result {
+                        error!("Coinbase reconnection failed permanently: {}", e);
+                        self.connection_state = ConnectionState::Failed;
+                        return Poll::Ready(Some(Err(e)));
                     }
+                    self.subscription_started = true;
+                    self.connection_state = ConnectionState::Connected;
                 },
                 ConnectionState::Connected => {},
             }
 
             if self.transport.is_connected() && self.timed_out(cx) {
                 warn!("Coinbase heartbeat timed out");
-                self.start_reconnect();
-                continue;
+                return Poll::Ready(Some(Err(self.lose_connection())));
             }
             let received = {
                 let mut recv = std::pin::pin!(self.transport.recv());
@@ -599,13 +602,11 @@ impl Stream for CoinbaseStream {
                 Some(Ok(RawMessage::Binary(bytes))) => bytes,
                 Some(Ok(RawMessage::Close(_))) | None => {
                     info!("Coinbase WebSocket closed");
-                    self.start_reconnect();
-                    continue;
+                    return Poll::Ready(Some(Err(self.lose_connection())));
                 },
                 Some(Err(e)) => {
                     warn!("Coinbase WebSocket error: {e}");
-                    self.start_reconnect();
-                    continue;
+                    return Poll::Ready(Some(Err(self.lose_connection())));
                 },
             };
             let observed_at = self
@@ -782,10 +783,7 @@ mod tests {
         let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
             "bids":[["0.1","10.00005"],["0.10000","0.0000000000000000000000000001"]],
             "asks":[["1","1"]]}"#;
-        assert!(matches!(
-            stream.handle_message(snapshot.into(), now),
-            Err(PolyfillError::Validation { .. })
-        ));
+        assert!(stream.handle_message(snapshot.into(), now).is_err());
         assert!(matches!(stream.spot(BTC), SpotState::Gap));
         assert!(stream.books().is_empty());
     }
@@ -816,8 +814,8 @@ mod tests {
         assert!(!stream.has_snapshot(BTC));
     }
 
-    #[tokio::test]
-    async fn empty_batches_require_valid_time_without_refreshing_the_quote() {
+    #[test]
+    fn empty_batches_require_valid_time_without_refreshing_the_quote() {
         const EMPTY: &str = r#"{"type":"l2update","product_id":"BTC-USD",
             "time":"2026-01-01T00:00:01Z","changes":[]}"#;
         let mut stream = CoinbaseStream::new(vec![BTC.into()]);
@@ -838,18 +836,15 @@ mod tests {
         assert!(stream.book(BTC).is_some());
 
         let malformed = EMPTY.replace("2026-01-01T00:00:01Z", "invalid");
-        assert!(stream
-            .handle_message(malformed.into_bytes(), later)
-            .is_err());
-        assert!(matches!(stream.spot(BTC), SpotState::Gap));
-        assert!(stream.books().is_empty());
         assert!(matches!(
-            stream.next().await,
-            Some(Err(PolyfillError::Stream {
+            stream.handle_message(malformed.into_bytes(), later),
+            Err(PolyfillError::Stream {
                 kind: StreamErrorKind::ConnectionLost,
                 ..
-            }))
+            })
         ));
+        assert!(matches!(stream.spot(BTC), SpotState::Gap));
+        assert!(stream.books().is_empty());
     }
 
     #[tokio::test]
@@ -951,6 +946,62 @@ mod tests {
             result = stream.next() => panic!("retry finished early: {result:?}"),
             _ = listener.accept() => panic!("retried before Retry-After"),
             _ = tokio::time::sleep(Duration::from_secs(59)) => {},
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), listener.accept()) => {
+                result.unwrap().unwrap();
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn early_closes_yield_one_error_each_and_delay_the_second_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        // Longer than the test timeout, so waiting before the first retry would fail.
+        let base_delay = Duration::from_secs(30);
+        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
+            ReconnectConfig {
+                base_delay,
+                ..ReconnectConfig::default()
+            },
+        );
+        let server = async {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+                peer.next().await.unwrap().unwrap();
+                peer.close(None).await.unwrap();
+                assert_eq!(peer.next().await.unwrap().unwrap(), Frame::Close(None));
+            }
+        };
+        let client = async {
+            stream.subscribe_batch().await.unwrap();
+            for reconnects in 0..2 {
+                assert!(matches!(
+                    stream.next().await,
+                    Some(Err(PolyfillError::Stream {
+                        kind: StreamErrorKind::ConnectionLost,
+                        ..
+                    }))
+                ));
+                assert_eq!(stream.get_stats().reconnect_count, reconnects);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+
+        tokio::time::pause();
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            _ = listener.accept() => panic!("retried before base_delay"),
+            _ = tokio::time::sleep(base_delay - Duration::from_secs(1)) => {},
         }
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::time::resume();

@@ -46,14 +46,9 @@ impl Default for ReconnectConfig {
     }
 }
 
-/// Result of a successful reconnection attempt
-pub struct ReconnectResult {
-    /// New connected transport
-    pub transport: WsTransport,
-}
-
-/// Type alias for the boxed reconnection future
-type ReconnectFuture = Pin<Box<dyn Future<Output = Result<ReconnectResult>> + Send>>;
+/// Owns the transport while it reconnects, then returns it with the outcome so that its
+/// statistics and backoff survive a failure too.
+type ReconnectFuture = Pin<Box<dyn Future<Output = (WsTransport, Result<()>)> + Send>>;
 
 /// Connection state for resilient streams
 pub enum ConnectionState {
