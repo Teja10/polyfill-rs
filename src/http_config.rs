@@ -6,40 +6,6 @@
 use reqwest::{Client, ClientBuilder};
 use std::time::Duration;
 
-/// Connection pre-warming helper
-pub async fn prewarm_connections(client: &Client, base_url: &str) -> Result<(), reqwest::Error> {
-    // GET request to establish TCP/TLS connection
-    let _ = client
-        .get(format!("{}/time", base_url))
-        .timeout(Duration::from_millis(1000))
-        .send()
-        .await;
-
-    Ok(())
-}
-
-/// Warm the POST /order path by making a request that fails fast
-/// This ensures subsequent order submissions get ~330ms latency instead of ~900ms
-pub async fn prewarm_order_endpoint(client: &Client, base_url: &str) -> Result<(), reqwest::Error> {
-    // First warm TCP/TLS with GET
-    let _ = client
-        .get(format!("{}/time", base_url))
-        .timeout(Duration::from_millis(1000))
-        .send()
-        .await;
-
-    // Then warm POST path - this will fail auth but warms the route
-    let _ = client
-        .post(format!("{}/order", base_url))
-        .header("Content-Type", "application/json")
-        .body("{}")
-        .timeout(Duration::from_millis(2000))
-        .send()
-        .await;
-
-    Ok(())
-}
-
 /// Bound signed requests through body completion and never replay them automatically.
 pub(crate) fn signed_client_builder() -> ClientBuilder {
     ClientBuilder::new()

@@ -179,14 +179,11 @@ pub use crate::utils::{crypto, math, rate_limit, retry, time, url};
 // Module declarations
 pub mod auth;
 pub mod book;
-pub mod buffer_pool;
 pub mod client;
 #[cfg(feature = "stream")]
 pub mod coinbase;
-pub mod connection_manager;
 pub mod ctf;
 pub mod decode;
-pub mod dns_cache;
 pub mod errors;
 pub mod fees;
 pub mod fill;

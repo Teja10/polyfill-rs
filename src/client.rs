@@ -6,8 +6,7 @@
 use crate::auth::{create_l1_headers, create_l2_headers};
 use crate::errors::{PolyfillError, Result};
 use crate::http_config::{
-    create_colocated_client, create_internet_client, create_optimized_client, prewarm_connections,
-    prewarm_order_endpoint,
+    create_colocated_client, create_internet_client, create_optimized_client,
 };
 use crate::orders::OrderBuilder;
 use crate::types::{
@@ -198,12 +197,6 @@ pub struct ClobClient {
     credential_nonce: U256,
     api_creds: Option<ApiCreds>,
     order_builder: Option<OrderBuilder>,
-    #[allow(dead_code)]
-    dns_cache: Option<std::sync::Arc<crate::dns_cache::DnsCache>>,
-    #[allow(dead_code)]
-    connection_manager: Option<std::sync::Arc<crate::connection_manager::ConnectionManager>>,
-    #[allow(dead_code)]
-    buffer_pool: std::sync::Arc<crate::buffer_pool::BufferPool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,63 +210,25 @@ impl ClobClient {
         &self.http_client
     }
 
-    /// Create a client for `host` with connection management and buffer pooling.
-    /// Only a multi-thread Tokio runtime prewarms the DNS cache and buffers.
+    fn from_http(http_client: Client, host: &str) -> Self {
+        Self {
+            http_client,
+            base_url: host.to_string(),
+            chain_id: 137,
+            credential_nonce: U256::ZERO,
+            api_creds: None,
+            order_builder: None,
+        }
+    }
+
+    /// Create a client for `host` with balanced timeouts and connection pooling.
     ///
     /// # Panics
     /// Panics if the required non-redirecting HTTP transport cannot be initialized.
     pub fn new(host: &str) -> Self {
-        let optimized_client =
+        let http_client =
             create_optimized_client().expect("A non-redirecting HTTP client is required");
-
-        // A current-thread runtime cannot hand off its tasks during block_in_place.
-        let prewarm_runtime = tokio::runtime::Handle::try_current()
-            .ok()
-            .filter(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let dns_cache = prewarm_runtime.as_ref().and_then(|handle| {
-            tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    let cache = crate::dns_cache::DnsCache::new().await.ok()?;
-                    let hostname = host
-                        .trim_start_matches("https://")
-                        .trim_start_matches("http://")
-                        .split('/')
-                        .next()?;
-                    cache.prewarm(hostname).await.ok()?;
-                    Some(std::sync::Arc::new(cache))
-                })
-            })
-        });
-
-        // Initialize connection manager
-        let connection_manager = Some(std::sync::Arc::new(
-            crate::connection_manager::ConnectionManager::new(
-                optimized_client.clone(),
-                host.to_string(),
-            ),
-        ));
-
-        // Initialize buffer pool (512KB buffers, pool of 10)
-        let buffer_pool = std::sync::Arc::new(crate::buffer_pool::BufferPool::new(512 * 1024, 10));
-
-        if let Some(handle) = prewarm_runtime {
-            let pool_clone = buffer_pool.clone();
-            handle.spawn(async move {
-                pool_clone.prewarm(3).await;
-            });
-        }
-
-        Self {
-            http_client: optimized_client,
-            base_url: host.to_string(),
-            chain_id: 137, // Default to Polygon
-            credential_nonce: U256::ZERO,
-            api_creds: None,
-            order_builder: None,
-            dns_cache,
-            connection_manager,
-            buffer_pool,
-        }
+        Self::from_http(http_client, host)
     }
 
     /// Create a client for `host` optimized for co-located environments.
@@ -283,26 +238,7 @@ impl ClobClient {
     pub fn new_colocated(host: &str) -> Self {
         let http_client =
             create_colocated_client().expect("A non-redirecting HTTP client is required");
-
-        let connection_manager = Some(std::sync::Arc::new(
-            crate::connection_manager::ConnectionManager::new(
-                http_client.clone(),
-                host.to_string(),
-            ),
-        ));
-        let buffer_pool = std::sync::Arc::new(crate::buffer_pool::BufferPool::new(512 * 1024, 10));
-
-        Self {
-            http_client,
-            base_url: host.to_string(),
-            chain_id: 137,
-            credential_nonce: U256::ZERO,
-            api_creds: None,
-            order_builder: None,
-            dns_cache: None,
-            connection_manager,
-            buffer_pool,
-        }
+        Self::from_http(http_client, host)
     }
 
     /// Create a client for `host` optimized for internet connections.
@@ -312,26 +248,7 @@ impl ClobClient {
     pub fn new_internet(host: &str) -> Self {
         let http_client =
             create_internet_client().expect("A non-redirecting HTTP client is required");
-
-        let connection_manager = Some(std::sync::Arc::new(
-            crate::connection_manager::ConnectionManager::new(
-                http_client.clone(),
-                host.to_string(),
-            ),
-        ));
-        let buffer_pool = std::sync::Arc::new(crate::buffer_pool::BufferPool::new(512 * 1024, 10));
-
-        Self {
-            http_client,
-            base_url: host.to_string(),
-            chain_id: 137,
-            credential_nonce: U256::ZERO,
-            api_creds: None,
-            order_builder: None,
-            dns_cache: None,
-            connection_manager,
-            buffer_pool,
-        }
+        Self::from_http(http_client, host)
     }
 
     /// Bind `private_key` and `wallet` to a Polygon client at `host`.
@@ -351,28 +268,9 @@ impl ClobClient {
             .parse::<PrivateKeySigner>()
             .map_err(|_| PolyfillError::config("Invalid private key"))?;
         let order_builder = OrderBuilder::new(signer, wallet)?;
-        let http_client = create_optimized_client()?;
-
-        // Initialize infrastructure modules
-        let dns_cache = None; // Skip DNS cache for simplicity in this constructor
-        let connection_manager = Some(std::sync::Arc::new(
-            crate::connection_manager::ConnectionManager::new(
-                http_client.clone(),
-                host.to_string(),
-            ),
-        ));
-        let buffer_pool = std::sync::Arc::new(crate::buffer_pool::BufferPool::new(512 * 1024, 10));
-
         Ok(Self {
-            http_client,
-            base_url: host.to_string(),
-            chain_id,
-            credential_nonce: U256::ZERO,
-            api_creds: None,
             order_builder: Some(order_builder),
-            dns_cache,
-            connection_manager,
-            buffer_pool,
+            ..Self::from_http(create_optimized_client()?, host)
         })
     }
 
@@ -442,42 +340,6 @@ impl ClobClient {
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("Wallet not set"))?
             .trading_approval(side, options)
-    }
-
-    /// Start background keep-alive to maintain warm connection
-    /// Sends periodic lightweight requests to prevent connection drops
-    pub async fn start_keepalive(&self, interval: std::time::Duration) {
-        if let Some(manager) = &self.connection_manager {
-            manager.start_keepalive(interval).await;
-        }
-    }
-
-    /// Stop keep-alive background task
-    pub async fn stop_keepalive(&self) {
-        if let Some(manager) = &self.connection_manager {
-            manager.stop_keepalive().await;
-        }
-    }
-
-    /// Pre-warm connections to reduce first-request latency (GET only)
-    pub async fn prewarm_connections(&self) -> Result<()> {
-        prewarm_connections(&self.http_client, &self.base_url)
-            .await
-            .map_err(|e| {
-                PolyfillError::network(format!("Failed to prewarm connections: {}", e), e)
-            })?;
-        Ok(())
-    }
-
-    /// Pre-warm the order endpoint specifically for consistent ~330ms order submission latency
-    /// This warms both GET and POST paths to ensure subsequent orders are fast
-    pub async fn prewarm_order_submission(&self) -> Result<()> {
-        prewarm_order_endpoint(&self.http_client, &self.base_url)
-            .await
-            .map_err(|e| {
-                PolyfillError::network(format!("Failed to prewarm order endpoint: {}", e), e)
-            })?;
-        Ok(())
     }
 
     /// Get the wallet address
