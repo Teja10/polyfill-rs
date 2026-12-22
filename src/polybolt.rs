@@ -404,7 +404,7 @@ impl Feed {
 
     async fn open(&mut self) -> Result<(), Error> {
         if let Err(error) = self.socket.handshake().await {
-            match error {
+            let retry_after = match &error {
                 PolyfillError::Api {
                     status: 401 | 403, ..
                 } => return Err(Error::Authentication(Rejection::AuthInvalid)),
@@ -412,10 +412,12 @@ impl Feed {
                     status: 429 | 503,
                     retry_after,
                     ..
-                } => self.retry = retry_after.unwrap_or_default(),
-                // The transport already removed the URL, headers and response body.
-                error => warn!("PolyBolt connection failed: {error}"),
-            }
+                } => *retry_after,
+                _ => None,
+            };
+            // The transport already removed the URL, headers and response body.
+            warn!(?retry_after, "PolyBolt connection failed: {error}");
+            self.retry = retry_after.unwrap_or_default();
             return Err(Error::Disconnected(None));
         }
         self.socket
@@ -492,7 +494,10 @@ impl Feed {
             }
             match timeout(SETUP, self.open()).await {
                 Ok(result) => result?,
-                Err(_) => return Err(self.timeout_error().await),
+                Err(_) => {
+                    warn!("PolyBolt connection was not set up within {SETUP:?}");
+                    return Err(self.timeout_error().await);
+                },
             }
         }
         loop {
@@ -510,6 +515,9 @@ impl Feed {
                 Instant::from_std(last) + IDLE_TIMEOUT
             };
             if Instant::now() >= deadline {
+                if waiting {
+                    warn!("PolyBolt sent no snapshot within {SETUP:?} of the subscription");
+                }
                 return Err(self.timeout_error().await);
             }
             // Control frames update activity inside recv. Recompute the deadline
@@ -1068,19 +1076,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_handshake_failures_are_logged_and_retried_without_a_hint() {
-        let (listener, mut feed) = local(Channels::Spot(Provider::Pyth), None).await;
-        let client = async {
-            let logs = Logs::capture();
-            assert_eq!(feed.open().await, Err(Error::Disconnected(None)));
-            assert_eq!(feed.retry, Duration::ZERO);
-            let text = logs.text();
-            assert!(
-                text.contains("404") && !text.contains("untrusted"),
-                "{text}"
-            );
-        };
-        run(reject_upgrade(&listener, 404, 60), client).await;
+    async fn refused_connections_log_their_status_and_wait() {
+        for (status, wait) in [(429, Some(60)), (503, Some(60)), (404, None)] {
+            let (listener, mut feed) = local(Channels::Spot(Provider::Pyth), None).await;
+            let client = async {
+                let logs = Logs::capture();
+                assert_eq!(feed.open().await, Err(Error::Disconnected(None)));
+                let wait = wait.map(Duration::from_secs);
+                assert_eq!(feed.retry, wait.unwrap_or_default());
+                let text = logs.text();
+                assert!(text.contains(&format!("({status})")), "{text}");
+                assert!(text.contains(&format!("retry_after={wait:?}")), "{text}");
+                assert!(!text.contains("untrusted"), "{text}");
+            };
+            run(reject_upgrade(&listener, status, 60), client).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_timeouts_are_logged() {
+        let logs = Logs::capture();
+        // The listener never answers the upgrade, so the paused clock jumps to the timeout.
+        let (_listener, mut feed) = local(Channels::Spot(Provider::Pyth), None).await;
+        tokio::time::pause();
+        assert_eq!(feed.next_frame().await, Err(Error::Disconnected(None)));
+        assert!(logs.text().contains("not set up within 10s"));
+        tokio::time::resume();
+
+        let (mut feed, _peer) = live_spot().await;
+        feed.series[0].phase = Phase::AwaitSnapshot;
+        tokio::time::pause();
+        assert_eq!(feed.next_frame().await, Err(Error::Disconnected(None)));
+        assert!(logs.text().contains("no snapshot within 10s"));
     }
 
     #[tokio::test]

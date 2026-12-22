@@ -439,7 +439,7 @@ pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
     use std::future::{pending, ready};
-    use std::sync::{Arc, Mutex, Once};
+    use std::sync::{Arc, LazyLock, Mutex, Once};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::tungstenite::http::Response;
@@ -579,6 +579,15 @@ pub(crate) mod tests {
                     Ok(())
                 }
             }
+
+            // While only one dispatcher exists, tracing asks the thread that first reaches a call
+            // site whether to log it, and caches that answer for every thread. Without this
+            // second one, a parallel test that logs the same event would disable it here.
+            static SECOND: LazyLock<tracing::Dispatch> = LazyLock::new(|| {
+                let discard = tracing_subscriber::fmt().with_writer(std::io::sink);
+                tracing::Dispatch::new(discard.finish())
+            });
+            LazyLock::force(&SECOND);
 
             let text = Arc::default();
             let shared = Arc::clone(&text);
