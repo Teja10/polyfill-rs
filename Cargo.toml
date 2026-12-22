@@ -10,15 +10,11 @@ readme = "README.md"
 keywords = ["polymarket", "trading", "hft", "crypto", "prediction-markets"]
 categories = ["api-bindings", "network-programming", "finance"]
 documentation = "https://docs.rs/polyfill-rs"
-homepage = "https://github.com/floor-licker/polyfill-rs"
 
 [dependencies]
-# Pin base64ct to avoid Edition 2024 requirement
-base64ct = "=1.6.0"
 # Async runtime and futures
 tokio = { version = "1.41", features = ["full"] }
 futures = "0.3"
-futures-util = "0.3"
 
 # HTTP client
 reqwest = { version = "0.12.24", features = ["json", "stream", "gzip"] }
@@ -28,7 +24,6 @@ serde = { version = "1.0", features = ["derive"] }
 # RawValue keeps the digits of JSON numbers used for signing.
 serde_json = { version = "1.0", features = ["raw_value"] }
 simd-json = "0.13"
-dotenv = "0.15"
 
 # Ethereum and crypto
 alloy-primitives = "0.8.26"
@@ -60,7 +55,6 @@ httpdate = "1"
 # Utilities
 uuid = { version = "1.0", features = ["v4", "serde"] }
 url = "2.5"
-bytes = "1.0"
 rand = "0.8"
 
 # Optional WebSocket support for streaming
@@ -71,10 +65,10 @@ log = { version = "0.4", optional = true }
 [dev-dependencies]
 anyhow = "1.0"
 criterion = { version = "0.5", features = ["html_reports"] }
-tokio-test = "0.4"
+dotenv = "0.15"
 mockito = "1.0"
-proptest = "1.0"
-env_logger = "0.10"
+# Pause and advance the clock in timeout tests.
+tokio = { version = "1.41", features = ["test-util"] }
 
 [features]
 default = ["stream"]
