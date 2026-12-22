@@ -6,14 +6,9 @@ use crate::errors::{PolyfillError, Result};
 use crate::types::ApiKeysResponse;
 use alloy_primitives::U256;
 use reqwest::Method;
-use serde::Deserialize;
 
-/// Describe a rejection by a credential endpoint without its body, which can echo keys other
-/// than the one used for this request.
-fn credential_error(response: &reqwest::Response, failure: &'static str) -> PolyfillError {
-    PolyfillError::rejection(response, failure)
-}
-
+/// Return a successful `response`, or an error without its body, which can echo keys other than
+/// the one used for this request.
 fn credential_response(
     response: reqwest::Response,
     failure: &'static str,
@@ -21,28 +16,8 @@ fn credential_response(
     if response.status().is_success() {
         Ok(response)
     } else {
-        Err(credential_error(&response, failure))
+        Err(PolyfillError::rejection(&response, failure))
     }
-}
-
-fn is_existing_api_key(body: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct Rejection {
-        code: Option<String>,
-        error: Option<String>,
-        message: Option<String>,
-    }
-
-    let Ok(rejection) = serde_json::from_slice::<Rejection>(body) else {
-        return false;
-    };
-    if let Some(code) = rejection.code.as_deref() {
-        return matches!(code, "API_KEY_ALREADY_EXISTS" | "DUPLICATE_API_KEY");
-    }
-    rejection.error.or(rejection.message).is_some_and(|reason| {
-        reason.eq_ignore_ascii_case("API key already exists")
-            || reason.eq_ignore_ascii_case("duplicate API key")
-    })
 }
 
 impl ClobClient {
@@ -67,55 +42,67 @@ impl ClobClient {
 
     /// Create credentials for the selected nonce, returning an error on any rejection.
     pub async fn create_api_key(&self) -> Result<ApiCreds> {
-        self.request_api_key(false).await
+        self.request_api_key(Method::POST, "/auth/api-key", "Failed to create API key")
+            .await
     }
 
-    async fn credential_request(
+    async fn request_api_key(
         &self,
         method: Method,
         endpoint: &str,
-    ) -> Result<reqwest::Response> {
+        failure: &'static str,
+    ) -> Result<ApiCreds> {
         let headers = create_l1_headers(self.order_builder()?.signer(), self.credential_nonce)?;
         let url = self.endpoint_url(endpoint)?;
         let request = self.create_request_with_headers(method, url, headers);
-        Ok(request.send().await?)
-    }
-
-    async fn request_api_key(&self, derive_if_existing: bool) -> Result<ApiCreds> {
-        let response = self
-            .credential_request(Method::POST, "/auth/api-key")
-            .await?;
-        if response.status().is_success() {
-            return Ok(response.json().await?);
-        }
-
-        let error = credential_error(&response, "Failed to create API key");
-        if derive_if_existing
-            && matches!(response.status().as_u16(), 400 | 409)
-            && response
-                .bytes()
-                .await
-                .is_ok_and(|body| is_existing_api_key(&body))
-        {
-            return self.derive_api_key().await;
-        }
-        Err(error)
+        let response = credential_response(request.send().await?, failure)?;
+        Ok(response.json().await?)
     }
 
     /// Derive credentials for the selected nonce; rejects missing auth and failed requests.
     pub async fn derive_api_key(&self) -> Result<ApiCreds> {
-        let response = self
-            .credential_request(Method::GET, "/auth/derive-api-key")
-            .await?;
-        Ok(credential_response(response, "Failed to derive API key")?
-            .json()
-            .await?)
+        self.request_api_key(
+            Method::GET,
+            "/auth/derive-api-key",
+            "Failed to derive API key",
+        )
+        .await
     }
 
-    /// Create credentials for the selected nonce or derive after a duplicate-key response.
-    /// Propagates transport and other API errors without issuing another request.
+    /// Create credentials for the selected nonce, or derive them if the exchange refuses with
+    /// HTTP 400 or 409. Its refusal does not say whether the key already exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns any other creation error without deriving. If deriving fails too, the error is
+    /// that failure with the status of the refused creation added to its message.
     pub async fn create_or_derive_api_key(&self) -> Result<ApiCreds> {
-        self.request_api_key(true).await
+        let status = match self.create_api_key().await {
+            Err(PolyfillError::Api {
+                status: status @ (400 | 409),
+                ..
+            }) => status,
+            result => return result,
+        };
+        self.derive_api_key().await.map_err(|mut error| {
+            let refusal = format!("; creating one was refused first (HTTP {status})");
+            match &mut error {
+                PolyfillError::Api { message, .. }
+                | PolyfillError::Network { message, .. }
+                | PolyfillError::Parse { message, .. }
+                | PolyfillError::Internal { message, .. } => message.push_str(&refusal),
+                // A timeout has no message to extend, and is retryable like a network error.
+                PolyfillError::Timeout => {
+                    error = PolyfillError::network(
+                        format!("Deriving an API key timed out{refusal}"),
+                        PolyfillError::Timeout,
+                    );
+                },
+                // The rest fail before anything is sent, so creation would have failed alike.
+                _ => {},
+            }
+            error
+        })
     }
 
     /// Get all API keys for the authenticated user
@@ -164,8 +151,8 @@ mod tests {
         let mut server = Server::new_async().await;
         let mut client = create_test_client_with_auth(&server.url());
         for (nonce, status, body) in [
-            ("0", 400, r#"{"error":"API key already exists"}"#),
-            ("41", 409, r#"{"code":"API_KEY_ALREADY_EXISTS"}"#),
+            ("0", 400, r#"{"error":"Could not create api key"}"#),
+            ("41", 409, "not JSON"),
         ] {
             let create = server
                 .mock("POST", "/auth/api-key")
@@ -286,46 +273,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn escaped_duplicate_code_derives_once_and_redacts_credential_errors() {
+    async fn failed_derivation_names_both_failures_without_their_bodies() {
         let mut server = Server::new_async().await;
         let create = server
             .mock("POST", "/auth/api-key")
-            .with_status(409)
-            .with_body(r#"{"code":"DUPLICATE\u005fAPI_KEY","message":"already \"exists\""}"#)
-            .create_async()
-            .await;
-        let derive = server
-            .mock("GET", "/auth/derive-api-key")
-            .with_status(503)
-            .with_header("retry-after", "3")
-            .with_body("sensitive")
+            .with_status(400)
+            .with_body(r#"{"error":"sensitive"}"#)
+            .expect(2)
             .create_async()
             .await;
         let client = create_test_client_with_auth(&server.url());
-        let err = client.create_or_derive_api_key().await.unwrap_err();
-        assert!(matches!(
-            err,
-            PolyfillError::Api { status: 503, message, retry_after: Some(delay) }
-                if !message.contains("sensitive") && delay == Duration::from_secs(3)
-        ));
+        for (status, failure) in [
+            (503, "Failed to derive API key"),
+            (200, "HTTP response decoding failed"),
+        ] {
+            let derive = server
+                .mock("GET", "/auth/derive-api-key")
+                .with_status(status)
+                .with_header("retry-after", "3")
+                .with_body(r#""sensitive""#)
+                .create_async()
+                .await;
+            let error = client.create_or_derive_api_key().await.unwrap_err();
+            assert!(!format!("{error:?} {error}").contains("sensitive"));
+            let text = error.to_string();
+            assert!(
+                text.contains(failure) && text.contains("HTTP 400"),
+                "{text}"
+            );
+            match error {
+                PolyfillError::Api { retry_after, .. } => {
+                    assert_eq!((status, retry_after), (503, Some(Duration::from_secs(3))));
+                },
+                other => assert!(matches!(other, PolyfillError::Parse { .. })),
+            }
+            derive.assert_async().await;
+        }
         create.assert_async().await;
-        derive.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn create_or_derive_api_key_preserves_non_duplicate_failures() {
-        for (status, body) in [
-            (400, r#"{"error":"invalid signature: sensitive"}"#),
-            (409, r#"{"code":"INVALID_NONCE","message":"sensitive"}"#),
-            (400, r#"{"error":"could not create api key"}"#),
-            (409, "API key already exists: sensitive"),
-            (503, r#"{"error":"API key already exists"}"#),
-        ] {
+    async fn create_or_derive_api_key_derives_only_after_400_or_409() {
+        for status in [401, 429, 503] {
             let mut server = Server::new_async().await;
             let create = server
                 .mock("POST", "/auth/api-key")
                 .with_status(status)
-                .with_body(body)
+                .with_body(r#"{"error":"API key already exists"}"#)
                 .expect(1)
                 .create_async()
                 .await;
