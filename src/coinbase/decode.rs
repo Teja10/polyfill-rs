@@ -1,10 +1,6 @@
-//! Coinbase message decoding
-//!
-//! Fast parsing of Coinbase WebSocket messages using SIMD-accelerated JSON
-//! parsing when available, with serde_json fallback.
+//! Typed decoding of Coinbase WebSocket messages.
 
 use crate::coinbase::types::{Heartbeat, Message};
-use crate::decode::fast_parse::parse_json_fast;
 use crate::errors::{PolyfillError, Result};
 use crate::types::{decimal_to_qty, Qty, Side};
 use rust_decimal::Decimal;
@@ -42,12 +38,20 @@ pub fn parse_side(s: &str) -> Result<Side> {
     }
 }
 
-/// Parse a raw Coinbase WebSocket message
-///
-/// Uses SIMD-accelerated parsing when available via simd_json,
-/// falls back to serde_json for compatibility
-pub fn parse_message(bytes: &mut [u8]) -> Result<Message> {
-    parse_message_value(parse_json_fast(bytes)?)
+/// Return the type of a raw message if [`parse_message_value`] decodes it. The result is never
+/// the peer's own text, so it is safe to log.
+pub(super) fn known_type(value: &Value) -> Option<&'static str> {
+    const TYPES: [&str; 7] = [
+        "l2update",
+        "match",
+        "heartbeat",
+        "snapshot",
+        "subscriptions",
+        "last_match",
+        "error",
+    ];
+    let name = value.get("type")?.as_str()?;
+    TYPES.into_iter().find(|known| *known == name)
 }
 
 fn decode<T: DeserializeOwned>(name: &str, value: Value) -> Result<T> {
@@ -55,7 +59,7 @@ fn decode<T: DeserializeOwned>(name: &str, value: Value) -> Result<T> {
         .map_err(|e| PolyfillError::parse(format!("Invalid {name}: {e}"), None))
 }
 
-/// Parse from a JSON Value (useful when message is already parsed)
+/// Decode a raw Coinbase WebSocket message. An unknown type decodes as an empty heartbeat.
 pub fn parse_message_value(value: Value) -> Result<Message> {
     let type_str = value
         .get("type")

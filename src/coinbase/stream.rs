@@ -4,8 +4,11 @@
 //! with automatic reconnection and local orderbook state management.
 
 use crate::book::OrderBook;
-use crate::coinbase::decode::{exact_level, parse_message, parse_side, quantity_units};
+use crate::coinbase::decode::{
+    exact_level, known_type, parse_message_value, parse_side, quantity_units,
+};
 use crate::coinbase::types::{Message, SpotObservation, SpotSource, SpotState, Subscribe};
+use crate::decode::fast_parse::parse_json_fast;
 use crate::errors::{PolyfillError, Result, StreamErrorKind};
 use crate::stream::{ConnectionState, ReconnectConfig, StreamStats};
 use crate::transport::{RawMessage, WsTransport};
@@ -17,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::time::{Instant, Sleep};
 use tracing::{error, info, warn};
 
@@ -80,6 +84,9 @@ impl ProductBook {
 /// Default Coinbase Exchange WebSocket URL
 pub const DEFAULT_URL: &str = "wss://ws-feed.exchange.coinbase.com";
 
+/// How long a subscription may go without a snapshot of every product. PolyBolt allows the same.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Coinbase level2 WebSocket stream
 ///
 /// Maintains local orderbook state that is automatically updated from
@@ -87,11 +94,12 @@ pub const DEFAULT_URL: &str = "wss://ws-feed.exchange.coinbase.com";
 /// the rest of polyfill-rs (fixed-point integers, SIMD parsing).
 ///
 /// # Errors while polling
-/// * `ConnectionLost`: the socket closed, failed or went silent, or a frame was invalid. Each
-///   loss yields this error once and clears the books. Record the gap and poll again: the
-///   stream backs off, reconnects, resubscribes and delivers a new snapshot.
+/// * `ConnectionLost`: the socket closed, failed or went silent, a frame was invalid, a snapshot
+///   did not arrive within 10 seconds of subscribing, or the server sent an error after an
+///   earlier snapshot. Each loss yields this error once and clears the books. Record the gap and
+///   poll again: the stream backs off, reconnects, resubscribes and delivers a new snapshot.
 /// * Any other error is final, and the next poll returns `None`. The server rejected the
-///   subscription, or reconnecting was denied or ran out of attempts.
+///   subscription before any snapshot, or reconnecting was denied or ran out of attempts.
 pub struct CoinbaseStream {
     /// WebSocket transport
     transport: WsTransport,
@@ -100,6 +108,8 @@ pub struct CoinbaseStream {
     snapshot_id: u64,
     max_depth: usize,
     connection_state: ConnectionState,
+    /// When the subscription was sent on the current connection.
+    subscribed_at: Option<Instant>,
     idle_timer: Option<Pin<Box<Sleep>>>,
 }
 
@@ -125,6 +135,7 @@ impl CoinbaseStream {
             snapshot_id: 0,
             max_depth: 100,
             connection_state: ConnectionState::Connected,
+            subscribed_at: None,
             idle_timer: None,
         }
     }
@@ -173,6 +184,7 @@ impl CoinbaseStream {
     fn invalidate(&mut self) {
         self.transport.disconnect();
         self.books.clear();
+        self.subscribed_at = None;
         self.idle_timer = None;
     }
 
@@ -191,7 +203,11 @@ impl CoinbaseStream {
         self.transport
             .send(&self.subscription)
             .await
-            .inspect_err(|_| self.invalidate())
+            .inspect_err(|_| self.invalidate())?;
+        self.subscribed_at = Some(Instant::now());
+        // An armed timer can be later than the snapshot deadline.
+        self.idle_timer = None;
+        Ok(())
     }
 
     /// Returns the exact quote for `product_id`, or a gap until a valid
@@ -230,11 +246,21 @@ impl CoinbaseStream {
         mut bytes: Vec<u8>,
         observed_at: DateTime<Utc>,
     ) -> Result<Option<Message>> {
-        let applied =
-            parse_message(&mut bytes).and_then(|message| self.apply_message(message, observed_at));
+        let mut frame_type = None;
+        let applied = parse_json_fast(&mut bytes).and_then(|value| {
+            frame_type = known_type(&value);
+            self.apply_message(parse_message_value(value)?, observed_at)
+        });
         match applied {
-            Ok(Some(Message::Error(_))) => {
+            Ok(Some(Message::Error(error))) => {
                 self.transport.stats_mut().errors += 1;
+                // Debug formatting escapes the peer's text.
+                warn!("Coinbase sent an error: {error:?}");
+                // A subscription that once worked was not rejected. Coinbase also announces
+                // disconnects this way, for example of a slow consumer.
+                if self.snapshot_id > 0 {
+                    return Err(self.lose_connection());
+                }
                 // Replaying a rejected channel or product on a fresh socket would
                 // bypass the handshake retry limit forever.
                 self.invalidate();
@@ -248,7 +274,10 @@ impl CoinbaseStream {
             Err(_) => {
                 self.transport.stats_mut().errors += 1;
                 // Never log the decode error: it can quote text chosen by the peer.
-                warn!("Invalid Coinbase frame");
+                warn!(
+                    "Invalid Coinbase frame: {}",
+                    frame_type.unwrap_or("unknown type")
+                );
                 Err(self.lose_connection())
             },
         }
@@ -332,18 +361,28 @@ impl CoinbaseStream {
         )
     }
 
+    /// When the current subscription times out, unless every product has its snapshot.
+    fn snapshot_deadline(&self) -> Option<Instant> {
+        let subscribed_at = self.subscribed_at?;
+        let mut products = self.subscription.product_ids.iter();
+        products
+            .any(|id| !self.books.contains_key(id))
+            .then(|| subscribed_at + SNAPSHOT_TIMEOUT)
+    }
+
     // A silent socket never wakes poll_next. Arm a real deadline, reusing
     // the same timer and moving it only when the old deadline fires.
     fn timed_out(&mut self, cx: &mut Context<'_>) -> bool {
         let timeout = self.transport.reconnect_config().heartbeat_timeout;
-        let Some(deadline) = self
+        let silence_deadline = self
             .transport
             .last_activity()
             .and_then(|last| last.checked_add(timeout))
-        else {
+            .map(Instant::from_std);
+        let deadlines = silence_deadline.into_iter().chain(self.snapshot_deadline());
+        let Some(deadline) = deadlines.min() else {
             return false;
         };
-        let deadline = Instant::from_std(deadline);
         let timer = self
             .idle_timer
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
@@ -374,12 +413,14 @@ impl Stream for CoinbaseStream {
                         return Poll::Ready(Some(Err(e)));
                     }
                     self.connection_state = ConnectionState::Connected;
+                    self.subscribed_at = Some(Instant::now());
                 },
                 ConnectionState::Connected => {},
             }
 
             if self.transport.is_connected() && self.timed_out(cx) {
-                warn!("Coinbase heartbeat timed out");
+                let awaiting_snapshot = self.snapshot_deadline().is_some();
+                warn!(awaiting_snapshot, "Coinbase connection timed out");
                 return Poll::Ready(Some(Err(self.lose_connection())));
             }
             let Poll::Ready(received) = std::pin::pin!(self.transport.recv()).poll(cx) else {
@@ -416,11 +457,9 @@ impl Stream for CoinbaseStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::tests::{accept, backpressure_close, reject_upgrade, run};
+    use crate::transport::tests::{accept, backpressure_close, reject_upgrade, run, Logs};
     use crate::types::SocketClose;
     use futures::{SinkExt, StreamExt};
-    use std::time::Duration;
-    use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::{tungstenite::Message as Frame, WebSocketStream};
 
@@ -588,6 +627,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_frame_warnings_name_the_type_without_quoting_the_peer() {
+        let mut stream = CoinbaseStream::new(vec![BTC.into()]);
+        let now = DateTime::UNIX_EPOCH;
+        let logs = Logs::capture();
+        for frame in [
+            r#"{"type":"snapshot","product_id":"forged"}"#,
+            r#"{"type":"l2update","product_id":"BTC-USD","time":"2026-01-01T00:00:00Z",
+                "changes":[["forged","1","1"]]}"#,
+            r#"{"kind":"forged"}"#,
+        ] {
+            stream.handle_message(SNAPSHOT.into(), now).unwrap();
+            assert!(stream.handle_message(frame.into(), now).is_err());
+        }
+        let text = logs.text();
+        for name in ["snapshot", "l2update", "unknown type"] {
+            let warning = format!("Invalid Coinbase frame: {name}\n");
+            assert!(text.contains(&warning), "{text}");
+        }
+        assert!(!text.contains("forged"), "{text}");
+    }
+
+    #[test]
     fn empty_batches_require_valid_time_without_refreshing_the_quote() {
         const EMPTY: &str = r#"{"type":"l2update","product_id":"BTC-USD",
             "time":"2026-01-01T00:00:01Z","changes":[]}"#;
@@ -685,19 +746,6 @@ mod tests {
         assert!(stream.next().await.is_none());
     }
 
-    async fn throttle_until_client_disconnects(listener: &TcpListener) {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        socket.readable().await.unwrap();
-        let response = b"HTTP/1.1 429 Too Many Requests\r\n\
-                         Retry-After: 60\r\nContent-Length: 0\r\n\r\n";
-        socket.write_all(response).await.unwrap();
-        // EOF means the client consumed the rejection and entered its retry sleep.
-        let bytes = tokio::io::copy(&mut socket, &mut tokio::io::sink())
-            .await
-            .unwrap();
-        assert!(bytes > 0);
-    }
-
     #[tokio::test]
     async fn reconfiguration_preserves_automatic_retry_after() {
         let (listener, stream) = local().await;
@@ -707,7 +755,7 @@ mod tests {
             ..ReconnectConfig::default()
         });
         assert!(is_loss(stream.next().await));
-        let server = throttle_until_client_disconnects(&listener);
+        let server = reject_upgrade(&listener, 429, 60);
         tokio::select! {
             result = stream.next() => panic!("retry finished early: {result:?}"),
             result = tokio::time::timeout(Duration::from_secs(3), server) => result.unwrap(),
@@ -790,12 +838,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_product_ends_once_and_discards_both_books() {
+    async fn an_error_after_a_snapshot_is_logged_and_retried_with_backoff() {
+        let (listener, stream) = local().await;
+        // Longer than the test timeout, so waiting before the first retry would fail.
+        let base_delay = Duration::from_secs(30);
+        let mut stream = stream.with_reconnect_config(ReconnectConfig {
+            base_delay,
+            ..ReconnectConfig::default()
+        });
+        let server = async {
+            for reconnected in [false, true] {
+                let mut peer = accept(&listener).await;
+                peer.next().await.unwrap().unwrap();
+                // The second error arrives before a snapshot, but the product once worked.
+                if !reconnected {
+                    peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
+                }
+                let error = r#"{"type":"error","message":"ErrSlowConsume\nforged"}"#;
+                peer.send(Frame::Text(error.into())).await.unwrap();
+                // The client must hang up by itself.
+                assert!(!matches!(peer.next().await, Some(Ok(_))));
+            }
+        };
+        let client = async {
+            let logs = Logs::capture();
+            stream.subscribe_batch().await.unwrap();
+            assert!(is_snapshot(stream.next().await));
+            for _ in 0..2 {
+                assert!(is_loss(stream.next().await));
+                assert!(stream.books.is_empty());
+            }
+            let text = logs.text();
+            assert!(text.contains(r"ErrSlowConsume\nforged"), "{text}");
+        };
+        run(server, client).await;
+
+        assert_retry_waits(&mut stream, &listener, base_delay).await;
+    }
+
+    #[tokio::test]
+    async fn heartbeats_do_not_extend_the_wait_for_a_snapshot() {
+        let silence = ReconnectConfig::default().heartbeat_timeout;
+        for (frame, limit) in [
+            (r#"{"type":"heartbeat"}"#, SNAPSHOT_TIMEOUT),
+            (SNAPSHOT, silence),
+        ] {
+            let (listener, mut stream) = local().await;
+            let (connected, mut peer) = tokio::join!(stream.connect(), accept(&listener));
+            connected.unwrap();
+            // Arm the timer for the heartbeat timeout before subscribing.
+            assert!(futures::poll!(stream.next()).is_pending());
+            stream.subscribe_batch().await.unwrap();
+            let start = Instant::now();
+            peer.send(Frame::Text(frame.into())).await.unwrap();
+            assert!(stream.next().await.unwrap().is_ok());
+
+            // The peer stays silent, so the paused clock jumps to each armed deadline.
+            tokio::time::pause();
+            assert!(is_loss(stream.next().await));
+            let waited = start.elapsed();
+            assert!(waited > limit - Duration::from_secs(1), "{waited:?}");
+            assert!(waited < limit + Duration::from_secs(1), "{waited:?}");
+            tokio::time::resume();
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_product_ends_once_without_a_reconnect() {
         let (listener, mut stream) = local().await;
         let server = async {
             let mut peer = accept(&listener).await;
             peer.next().await.unwrap().unwrap();
-            peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
             let denial = serde_json::json!({
                 "type": "error", "message": "Invalid product ID", "reason": "untrusted rejection"
             });
@@ -803,7 +916,6 @@ mod tests {
         };
         let client = async {
             stream.subscribe_batch().await.unwrap();
-            assert!(is_snapshot(stream.next().await));
             let error = stream.next().await.unwrap().unwrap_err();
             assert!(!format!("{error:?}").contains("untrusted"));
             assert!(matches!(
@@ -814,8 +926,6 @@ mod tests {
                 }
             ));
             assert!(!stream.is_connected());
-            assert!(stream.books.is_empty());
-            assert!(matches!(stream.spot(BTC), SpotState::Gap));
             assert!(stream.next().await.is_none());
         };
         run(server, client).await;
