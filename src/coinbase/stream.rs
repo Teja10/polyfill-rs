@@ -98,8 +98,9 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 ///   did not arrive within 10 seconds of subscribing, or the server sent an error after an
 ///   earlier snapshot. Each loss yields this error once and clears the books. Record the gap and
 ///   poll again: the stream backs off, reconnects, resubscribes and delivers a new snapshot.
-/// * Any other error is final, and the next poll returns `None`. The server rejected the
-///   subscription before any snapshot, or reconnecting was denied or ran out of attempts.
+/// * Any other error is final, and the next poll returns `None`. The server rejected the first
+///   subscription or `max_retries` resubscriptions in a row, or reconnecting was denied or ran
+///   out of attempts.
 pub struct CoinbaseStream {
     /// WebSocket transport
     transport: WsTransport,
@@ -110,6 +111,8 @@ pub struct CoinbaseStream {
     connection_state: ConnectionState,
     /// When the subscription was sent on the current connection.
     subscribed_at: Option<Instant>,
+    /// Resubscriptions that the server rejected since every product last had a snapshot.
+    rejections: u32,
     idle_timer: Option<Pin<Box<Sleep>>>,
 }
 
@@ -136,6 +139,7 @@ impl CoinbaseStream {
             max_depth: 100,
             connection_state: ConnectionState::Connected,
             subscribed_at: None,
+            rejections: 0,
             idle_timer: None,
         }
     }
@@ -191,8 +195,9 @@ impl CoinbaseStream {
     /// Subscribe to level2_batch orderbook updates (no authentication required), connecting
     /// first if needed.
     ///
-    /// Delivers updates in 50ms batches. If the server rejects the subscription, the stream
-    /// yields `SubscriptionFailed` once and ends.
+    /// Delivers updates in 50ms batches. If the server rejects the subscription before the first
+    /// snapshot, the stream yields `SubscriptionFailed` once and ends. A rejection while it
+    /// resubscribes after a loss is another loss, until `max_retries` of them in a row end it.
     ///
     /// # Errors
     /// Returns a [`Self::connect`] error, or `ConnectionLost` if the request cannot be sent.
@@ -256,13 +261,9 @@ impl CoinbaseStream {
                 self.transport.stats_mut().errors += 1;
                 // Debug formatting escapes the peer's text.
                 warn!("Coinbase sent an error: {error:?}");
-                // A subscription that once worked was not rejected. Coinbase also announces
-                // disconnects this way, for example of a slow consumer.
-                if self.snapshot_id > 0 {
+                if self.may_recover() {
                     return Err(self.lose_connection());
                 }
-                // Replaying a rejected channel or product on a fresh socket would
-                // bypass the handshake retry limit forever.
                 self.invalidate();
                 self.connection_state = ConnectionState::Failed;
                 Err(PolyfillError::stream(
@@ -281,6 +282,20 @@ impl CoinbaseStream {
                 Err(self.lose_connection())
             },
         }
+    }
+
+    /// Return whether to reconnect after a server error, counting a rejected resubscription.
+    fn may_recover(&mut self) -> bool {
+        if self.snapshot_id == 0 {
+            return false;
+        }
+        // On a live subscription the error announces a disconnect, such as of a slow consumer.
+        if self.snapshot_deadline().is_none() {
+            return true;
+        }
+        // Each handshake starts a new retry budget, so a permanent rejection needs its own count.
+        self.rejections += 1;
+        self.rejections < self.transport.reconnect_config().max_retries
     }
 
     fn apply_message(
@@ -309,6 +324,9 @@ impl CoinbaseStream {
                 }
                 product.projection.timestamp = observed_at;
                 self.books.insert(id.clone(), product);
+                if self.snapshot_deadline().is_none() {
+                    self.rejections = 0;
+                }
             },
             Message::L2Update(update) => {
                 let Some(product) = self.books.get_mut(&update.product_id) else {
@@ -874,6 +892,47 @@ mod tests {
         run(server, client).await;
 
         assert_retry_waits(&mut stream, &listener, base_delay).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_resubscriptions_use_up_the_retry_budget_until_a_snapshot() {
+        let (listener, stream) = local().await;
+        let mut stream = stream.with_reconnect_config(ReconnectConfig {
+            max_retries: 2,
+            base_delay: Duration::ZERO,
+            ..ReconnectConfig::default()
+        });
+        let connections = [true, false, true, false, false];
+        let server = async {
+            for snapshot in connections {
+                let mut peer = accept(&listener).await;
+                peer.next().await.unwrap().unwrap();
+                if snapshot {
+                    peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
+                }
+                let error = r#"{"type":"error","message":"no"}"#;
+                peer.send(Frame::Text(error.into())).await.unwrap();
+                assert!(!matches!(peer.next().await, Some(Ok(_))));
+            }
+        };
+        let client = async {
+            stream.subscribe_batch().await.unwrap();
+            for snapshot in &connections[..4] {
+                if *snapshot {
+                    assert!(is_snapshot(stream.next().await));
+                }
+                assert!(is_loss(stream.next().await));
+            }
+            assert!(matches!(
+                stream.next().await,
+                Some(Err(PolyfillError::Stream {
+                    kind: StreamErrorKind::SubscriptionFailed,
+                    ..
+                }))
+            ));
+            assert!(stream.next().await.is_none());
+        };
+        run(server, client).await;
     }
 
     #[tokio::test]
