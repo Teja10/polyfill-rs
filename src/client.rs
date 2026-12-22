@@ -11,7 +11,7 @@ use crate::http_config::{
 use crate::orders::{OrderBuilder, COLLATERAL_PUSD, CONDITIONAL_TOKENS, EXCHANGE_V2};
 use crate::types::{
     order_body, ApiKeysResponse, CancelResponse, CancelScope, OrderRules, PlacementStatus, Route,
-    SignedOrder, Submission, TimeInForce, WssAuth,
+    SignedOrder, Submission, TimeInForce,
 };
 use crate::utils::time::now_secs;
 use crate::{BalanceAsset, TradingApproval, Wallet};
@@ -323,19 +323,6 @@ impl ClobClient {
         use alloy_primitives::hex;
         self.signer()
             .map(|s| hex::encode_prefixed(s.address().as_slice()))
-    }
-
-    /// Return USER WebSocket authentication or an error if L2 credentials are not set.
-    /// Public market data does not require authentication.
-    pub fn create_wss_auth(&self) -> Result<WssAuth> {
-        let creds = self
-            .get_api_creds()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-        Ok(WssAuth {
-            api_key: creds.api_key.clone(),
-            secret: creds.secret.clone(),
-            passphrase: creds.passphrase.clone(),
-        })
     }
 
     /// Derive the Polymarket proxy wallet address from the signer's EOA
@@ -2735,33 +2722,6 @@ mod tests {
                 mock.assert_async().await;
             }
             redirected.assert_async().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn user_subscription_requires_l2_and_redacts_credentials() {
-        let mut client = create_test_client_with_auth("https://example.invalid");
-        assert!(client.create_wss_auth().is_err());
-        client.set_api_creds(ApiCredentials {
-            api_key: "fixture-key".into(),
-            secret: "dGVzdA==".into(),
-            passphrase: "fixture-passphrase".into(),
-        });
-        let subscription = crate::types::WssSubscription {
-            auth: client.create_wss_auth().unwrap(),
-            markets: Some(vec!["condition".into()]),
-            asset_ids: None,
-            channel_type: "USER".into(),
-        };
-        let payload = serde_json::to_value(&subscription).unwrap();
-        assert_eq!(payload["type"], "USER");
-        assert_eq!(
-            payload["auth"],
-            json!({"apiKey":"fixture-key","secret":"dGVzdA==","passphrase":"fixture-passphrase"})
-        );
-        let debug = format!("{subscription:?}");
-        for credential in ["fixture-key", "dGVzdA==", "fixture-passphrase"] {
-            assert!(!debug.contains(credential));
         }
     }
 

@@ -162,37 +162,6 @@ pub fn qty_to_decimal(units: Qty) -> Decimal {
     Decimal::from(units) / Decimal::from(SCALE_FACTOR)
 }
 
-/// Check if a price is properly tick-aligned
-///
-/// This is used to validate incoming price data. In a well-behaved system,
-/// all prices should already be tick-aligned, but we check anyway to catch
-/// bugs or malicious data.
-///
-/// A price is tick-aligned if it's an exact multiple of the minimum tick size.
-/// Since we use integer ticks internally, this just checks if the price
-/// converts cleanly to our internal representation.
-pub fn is_price_tick_aligned(decimal: Decimal, tick_size_decimal: Decimal) -> bool {
-    // Convert tick size to our internal representation
-    let tick_size_ticks = match decimal_to_price(tick_size_decimal) {
-        Ok(ticks) => ticks,
-        Err(_) => return false,
-    };
-
-    // Convert the price to ticks
-    let price_ticks = match decimal_to_price(decimal) {
-        Ok(ticks) => ticks,
-        Err(_) => return false,
-    };
-
-    // Check if price is a multiple of tick size
-    // If tick_size_ticks is 0, we consider everything aligned (no restrictions)
-    if tick_size_ticks == 0 {
-        return true;
-    }
-
-    price_ticks % tick_size_ticks == 0
-}
-
 /// Exchange venue for orderbook management.
 ///
 /// Used as a key component in `OrderBookManager` to distinguish books
@@ -356,10 +325,7 @@ pub struct OrderBook {
     pub sequence: u64,
 }
 
-/// Order book delta for streaming updates - EXTERNAL API VERSION
-///
-/// This is what we receive from WebSocket streams and REST API calls.
-/// It uses Decimal for compatibility with external systems.
+/// Order book delta for streaming updates
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderDelta {
     pub token_id: String,
@@ -368,89 +334,6 @@ pub struct OrderDelta {
     pub price: Decimal,
     pub size: Decimal, // 0 means remove level
     pub sequence: u64,
-}
-
-/// Order book delta for streaming updates - INTERNAL HOT PATH VERSION
-///
-/// This is what we use internally for processing order book updates.
-/// Converting to this format on ingress gives us massive performance gains.
-///
-/// Why the performance matters:
-/// - We might process 10,000+ deltas per second in active markets
-/// - Each delta triggers multiple calculations (spread, impact, etc.)
-/// - Using integers instead of Decimal can make the difference between
-///   keeping up with the market feed vs falling behind
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FastOrderDelta {
-    pub token_id_hash: u64, // Hash of token_id for fast lookup (avoids string comparisons)
-    pub timestamp: DateTime<Utc>,
-    pub side: Side,
-    pub price: Price, // Price in ticks
-    pub size: Qty,    // Size in fixed-point units (0 means remove level)
-    pub sequence: u64,
-}
-
-impl FastOrderDelta {
-    /// Create from external OrderDelta with validation and tick alignment
-    ///
-    /// # Errors
-    /// Rejects negative sizes, prices misaligned with `tick_size`, and conversion failures.
-    pub fn from_order_delta(
-        delta: &OrderDelta,
-        tick_size: Option<Decimal>,
-    ) -> std::result::Result<Self, &'static str> {
-        // A tiny negative size would otherwise round to a deletion.
-        if delta.size < Decimal::ZERO {
-            return Err("negative book level size");
-        }
-        // Validate tick alignment if we have a tick size
-        if let Some(tick_size) = tick_size {
-            if !is_price_tick_aligned(delta.price, tick_size) {
-                return Err("Price not aligned to tick size");
-            }
-        }
-
-        // Convert to fixed-point with validation
-        let price = decimal_to_price(delta.price)?;
-        let size = decimal_to_qty(delta.size)?;
-
-        // Hash the token_id for fast lookups
-        // This avoids string comparisons in the hot path
-        let token_id_hash = {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            delta.token_id.hash(&mut hasher);
-            hasher.finish()
-        };
-
-        Ok(Self {
-            token_id_hash,
-            timestamp: delta.timestamp,
-            side: delta.side,
-            price,
-            size,
-            sequence: delta.sequence,
-        })
-    }
-
-    /// Convert back to external OrderDelta (for API responses)
-    /// We need the original token_id since we only store the hash
-    pub fn to_order_delta(self, token_id: String) -> OrderDelta {
-        OrderDelta {
-            token_id,
-            timestamp: self.timestamp,
-            side: self.side,
-            price: price_to_decimal(self.price),
-            size: qty_to_decimal(self.size),
-            sequence: self.sequence,
-        }
-    }
-
-    /// Check if this delta removes a level (size is zero)
-    pub fn is_removal(self) -> bool {
-        self.size == 0
-    }
 }
 
 /// Trade execution event
@@ -1105,44 +988,30 @@ impl Default for ClientConfig {
     }
 }
 
-/// L2 credentials for a USER WebSocket subscription. Serialized values are sensitive.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct WssAuth {
-    /// API key issued by the CLOB.
-    #[serde(rename = "apiKey")]
-    pub api_key: String,
-    /// API secret as issued, without decoding.
-    pub secret: String,
-    /// Passphrase associated with the API key.
-    pub passphrase: String,
-}
-
-impl std::fmt::Debug for WssAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WssAuth([redacted])")
-    }
-}
-
-/// WebSocket subscription request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WssSubscription {
-    /// Authentication information
-    pub auth: WssAuth,
-    /// Array of markets (condition IDs) for USER channel
-    pub markets: Option<Vec<String>>,
-    /// Optional asset filter in the authenticated request.
-    pub asset_ids: Option<Vec<String>>,
-    /// Authenticated channel type: "USER".
-    #[serde(rename = "type")]
-    pub channel_type: String,
-}
-
 /// Peer-supplied WebSocket close details. A close without a payload has no code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocketClose {
     pub code: Option<u16>,
-    /// Empty for USER streams because a peer can echo credentials in this field.
+    /// Text chosen by the peer. Never log it on an authenticated socket: the peer can echo
+    /// credentials.
     pub reason: String,
+}
+
+impl SocketClose {
+    /// Return what the owner of a market subscription should do after this close.
+    ///
+    /// [`CloseDisposition::Resolved`] describes the assets subscribed when the peer closed. An
+    /// asset added while the close was in flight still needs a new subscription.
+    pub fn disposition(&self) -> CloseDisposition {
+        const ALL_RESOLVED: &str = "all subscribed assets resolved";
+        match self.code {
+            Some(1000) if self.reason.trim().eq_ignore_ascii_case(ALL_RESOLVED) => {
+                CloseDisposition::Resolved
+            },
+            Some(1000 | 1001 | 1011 | 1012 | 1013) | None => CloseDisposition::Retry,
+            Some(_) => CloseDisposition::Review,
+        }
+    }
 }
 
 /// Suggested action for the owner of a closed market subscription.
@@ -1154,102 +1023,6 @@ pub enum CloseDisposition {
     Retry,
     /// Other close codes require caller review before opening another socket.
     Review,
-}
-
-/// USER orders arrive as exchange notifications or normalized `user_order_update` data.
-/// The exchange may omit status and creation time, so neither is synthesized.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum UserOrder {
-    /// CLOB notification. `timestamp` is the exchange event time in milliseconds.
-    Exchange {
-        id: String,
-        market: String,
-        asset_id: String,
-        side: Side,
-        price: Decimal,
-        original_size: Decimal,
-        size_matched: Decimal,
-        #[serde(rename = "type")]
-        action: String,
-        status: Option<String>,
-        #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
-        timestamp: u64,
-    },
-    /// Fully normalized order supplied by a typed feed.
-    Normalized(Order),
-}
-
-/// Individual maker allocation in a USER trade, not necessarily the subscriber's order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserMakerOrder {
-    pub order_id: String,
-    pub asset_id: String,
-    pub matched_amount: Decimal,
-    pub price: Decimal,
-    pub side: Option<Side>,
-    pub maker_address: Option<String>,
-    pub outcome: Option<String>,
-}
-
-/// USER trade lifecycle notification or normalized `user_trade` data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum UserTrade {
-    /// Exchange event time is in milliseconds. A fee rate is not a paid fee.
-    Exchange {
-        id: String,
-        market: String,
-        asset_id: String,
-        side: Side,
-        price: Decimal,
-        size: Decimal,
-        status: String,
-        taker_order_id: String,
-        trader_side: Option<String>,
-        #[serde(default)]
-        maker_orders: Vec<UserMakerOrder>,
-        fee_rate_bps: Option<Decimal>,
-        transaction_hash: Option<String>,
-        #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
-        timestamp: u64,
-    },
-    /// Fully normalized fill supplied by a typed feed.
-    Normalized(FillEvent),
-}
-
-/// WebSocket message types for streaming
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum StreamMessage {
-    /// A market event, including snapshots, price changes, tick changes and resolutions.
-    #[cfg(feature = "stream")]
-    #[serde(rename = "market")]
-    Market { data: crate::stream::BookMessage },
-    /// Final event of this connection. The stream never reconnects implicitly.
-    #[serde(rename = "closed")]
-    Closed {
-        close: SocketClose,
-        disposition: CloseDisposition,
-    },
-    #[serde(rename = "book_update")]
-    BookUpdate { data: OrderDelta },
-    #[serde(rename = "trade")]
-    Trade { data: FillEvent },
-    #[serde(rename = "order_update")]
-    OrderUpdate { data: Order },
-    #[serde(rename = "heartbeat")]
-    Heartbeat { timestamp: DateTime<Utc> },
-    /// User channel events
-    #[serde(rename = "user_order_update")]
-    UserOrderUpdate { data: UserOrder },
-    #[serde(rename = "user_trade")]
-    UserTrade { data: UserTrade },
-    /// Market channel events
-    #[serde(rename = "market_book_update")]
-    MarketBookUpdate { data: OrderDelta },
-    #[serde(rename = "market_trade")]
-    MarketTrade { data: FillEvent },
 }
 
 /// Parameters for querying open orders
@@ -1644,6 +1417,32 @@ pub type ApiCreds = ApiCredentials;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_disposition_follows_the_code_and_resolution_reason() {
+        for (code, reason, expected) in [
+            (Some(1013), "busy", CloseDisposition::Retry),
+            (Some(1000), "maintenance", CloseDisposition::Retry),
+            (
+                Some(1000),
+                "All subscribed assets resolved",
+                CloseDisposition::Resolved,
+            ),
+            (
+                Some(1013),
+                "All subscribed assets resolved",
+                CloseDisposition::Retry,
+            ),
+            (None, "", CloseDisposition::Retry),
+            (Some(1008), "policy", CloseDisposition::Review),
+        ] {
+            let close = SocketClose {
+                code,
+                reason: reason.into(),
+            };
+            assert_eq!(close.disposition(), expected, "{close:?}");
+        }
+    }
 
     #[test]
     fn market_decimals_round_trip_quoted_ticks_and_exact_rewards() {

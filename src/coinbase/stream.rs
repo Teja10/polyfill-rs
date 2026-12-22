@@ -4,17 +4,12 @@
 //! with automatic reconnection and local orderbook state management.
 
 use crate::book::OrderBook;
-use crate::coinbase::decode::{
-    add_exact_size, add_units, exact_level, parse_message, parse_side, project_level,
-    quantity_units,
-};
-use crate::coinbase::types::{
-    Message, SpotObservation, SpotSource, SpotState, Subscribe, Unsubscribe,
-};
+use crate::coinbase::decode::{exact_level, parse_message, parse_side, quantity_units};
+use crate::coinbase::types::{Message, SpotObservation, SpotSource, SpotState, Subscribe};
 use crate::errors::{PolyfillError, Result, StreamErrorKind};
-use crate::stream::{ConnectionState, ReconnectConfig, ReconnectResult, StreamStats};
+use crate::stream::{ConnectionState, ReconnectConfig, StreamStats};
 use crate::transport::{RawMessage, WsTransport};
-use crate::types::{BookLevel, Price, Qty, Side};
+use crate::types::{decimal_to_price, BookLevel, Side};
 use chrono::{DateTime, Utc};
 use futures::Stream;
 use rust_decimal::Decimal;
@@ -25,147 +20,48 @@ use std::task::{Context, Poll};
 use tokio::time::{Instant, Sleep};
 use tracing::{error, info, warn};
 
-#[derive(Default)]
-struct SpotSide {
-    exact: BTreeMap<Decimal, Decimal>,
-    // Partition positive tick totals so a deletion promotes just one level.
-    visible: BTreeMap<Price, Qty>,
-    reserve: BTreeMap<Price, Qty>,
-}
-
-impl SpotSide {
-    fn load_snapshot(
-        &mut self,
-        book: &mut OrderBook,
-        side: Side,
-        depth: usize,
-        levels: &[(String, String)],
-    ) -> Result<()> {
-        // Sum duplicate prices before rounding; updates instead replace the entire price.
-        for (price, size) in levels {
-            let (price, size) = exact_level(price, size)?;
-            if !size.is_zero() {
-                let total = self.exact.entry(price).or_default();
-                *total = add_exact_size(*total, size)?;
-            }
-        }
-        for (&price, &size) in &self.exact {
-            if let Some((tick, units)) = project_level(price, size)? {
-                if units > 0 {
-                    let total = self.reserve.entry(tick).or_default();
-                    *total = add_units(*total, units)?;
-                }
-            }
-        }
-        self.fill(book, side, depth);
-        Ok(())
-    }
-
-    fn apply(
-        &mut self,
-        book: &mut OrderBook,
-        side: Side,
-        depth: usize,
-        (price, size): (Decimal, Decimal),
-    ) -> Result<()> {
-        let previous = if size.is_zero() {
-            self.exact.remove(&price)
-        } else {
-            self.exact.insert(price, size)
-        };
-        let Some((tick, units)) = project_level(price, size)? else {
-            return Ok(());
-        };
-        let old = previous
-            .map(quantity_units)
-            .transpose()?
-            .unwrap_or_default();
-        if old == units {
-            return Ok(());
-        }
-
-        if let Some(total) = self.visible.get_mut(&tick) {
-            *total = add_units(*total - old, units)?;
-            book.apply_level_fast(side, tick, *total);
-            if *total == 0 {
-                self.visible.remove(&tick);
-                self.fill(book, side, depth);
-            }
-            return Ok(());
-        }
-
-        if let Some(total) = self.reserve.get_mut(&tick) {
-            *total = add_units(*total - old, units)?;
-            if *total == 0 {
-                self.reserve.remove(&tick);
-            }
-            return Ok(());
-        }
-
-        // A new tick can displace only the worst visible price.
-        if self.visible.len() == depth {
-            let displaced = match side {
-                Side::BUY => self
-                    .visible
-                    .first_entry()
-                    .filter(|entry| *entry.key() < tick),
-                Side::SELL => self
-                    .visible
-                    .last_entry()
-                    .filter(|entry| *entry.key() > tick),
-            };
-            let Some(entry) = displaced else {
-                self.reserve.insert(tick, units);
-                return Ok(());
-            };
-            let (price, qty) = entry.remove_entry();
-            self.reserve.insert(price, qty);
-            book.apply_level_fast(side, price, 0);
-        }
-        self.visible.insert(tick, units);
-        book.apply_level_fast(side, tick, units);
-        Ok(())
-    }
-
-    fn fill(&mut self, book: &mut OrderBook, side: Side, depth: usize) {
-        while self.visible.len() < depth {
-            let best = match side {
-                Side::BUY => self.reserve.pop_last(),
-                Side::SELL => self.reserve.pop_first(),
-            };
-            let Some((tick, units)) = best else {
-                break;
-            };
-            self.visible.insert(tick, units);
-            book.apply_level_fast(side, tick, units);
-        }
-    }
-}
-
-/// Keep all exact levels: deleting the best can promote a level outside
-/// the legacy book's depth or below its minimum representable quantity.
-struct SpotBook {
-    bids: SpotSide,
-    asks: SpotSide,
+/// One product's levels, keyed by exact price and projected onto the fixed-point book.
+///
+/// Exact sizes are kept because several prices can share one projected tick, and because the
+/// best level can be too small to appear in the projection.
+struct ProductBook {
+    bids: BTreeMap<Decimal, Decimal>,
+    asks: BTreeMap<Decimal, Decimal>,
+    /// `timestamp` is the receipt time of the last snapshot or nonempty batch.
+    projection: OrderBook,
     exchange_time: Option<DateTime<Utc>>,
-    observed_at: DateTime<Utc>,
     snapshot_id: u64,
 }
 
-impl SpotBook {
-    fn side_mut(&mut self, side: Side) -> &mut SpotSide {
-        match side {
+impl ProductBook {
+    /// Replace the size at one exact price; zero removes it. Rejects malformed, nonpositive
+    /// or unrepresentable values before changing anything.
+    fn apply(&mut self, side: Side, price: &str, size: &str) -> Result<()> {
+        let (price, size) = exact_level(price, size)?;
+        let units = quantity_units(size)?;
+        let levels = match side {
             Side::BUY => &mut self.bids,
             Side::SELL => &mut self.asks,
+        };
+        let previous = if size.is_zero() {
+            levels.remove(&price)
+        } else {
+            levels.insert(price, size)
+        };
+        // Prices too large for a book tick stay available through the exact quote only.
+        if let Ok(tick) = decimal_to_price(price) {
+            let previous = previous.map_or(Ok(0), quantity_units)?;
+            self.projection.adjust_level(side, tick, units - previous);
         }
+        Ok(())
     }
 
-    fn quote<'a>(&self, product_id: &'a str) -> Option<SpotObservation<'a>> {
-        let (&bid, &bid_size) = self.bids.exact.last_key_value()?;
-        let (&ask, &ask_size) = self.asks.exact.first_key_value()?;
+    fn quote(&self) -> Option<SpotObservation<'_>> {
+        let (&bid, &bid_size) = self.bids.last_key_value()?;
+        let (&ask, &ask_size) = self.asks.first_key_value()?;
         (bid < ask).then_some(SpotObservation {
             source: SpotSource::Coinbase,
-            product_id,
+            product_id: &self.projection.token_id,
             bid: BookLevel {
                 price: bid,
                 size: bid_size,
@@ -175,7 +71,7 @@ impl SpotBook {
                 size: ask_size,
             },
             exchange_time: self.exchange_time,
-            observed_at: self.observed_at,
+            observed_at: self.projection.timestamp,
             snapshot_id: self.snapshot_id,
         })
     }
@@ -189,18 +85,22 @@ pub const DEFAULT_URL: &str = "wss://ws-feed.exchange.coinbase.com";
 /// Maintains local orderbook state that is automatically updated from
 /// the WebSocket feed. Provides the same performance optimizations as
 /// the rest of polyfill-rs (fixed-point integers, SIMD parsing).
+///
+/// # Errors while polling
+/// * `ConnectionLost`: the socket closed, failed or went silent, or a frame was invalid. Each
+///   loss yields this error once and clears the books. Record the gap and poll again: the
+///   stream backs off, reconnects, resubscribes and delivers a new snapshot.
+/// * Any other error is final, and the next poll returns `None`. The server rejected the
+///   subscription, or reconnecting was denied or ran out of attempts.
 pub struct CoinbaseStream {
     /// WebSocket transport
     transport: WsTransport,
     subscription: Subscribe,
-    subscription_started: bool,
-    books: HashMap<String, OrderBook>,
-    spot_books: HashMap<String, SpotBook>,
+    books: HashMap<String, ProductBook>,
     snapshot_id: u64,
     max_depth: usize,
     connection_state: ConnectionState,
     idle_timer: Option<Pin<Box<Sleep>>>,
-    gap_pending: bool,
 }
 
 impl CoinbaseStream {
@@ -221,35 +121,20 @@ impl CoinbaseStream {
         Self {
             transport: WsTransport::new(url),
             subscription: Subscribe::level2_batch(product_ids),
-            subscription_started: false,
             books: HashMap::new(),
-            spot_books: HashMap::new(),
             snapshot_id: 0,
             max_depth: 100,
             connection_state: ConnectionState::Connected,
             idle_timer: None,
-            gap_pending: false,
         }
     }
 
-    /// Set the maximum orderbook depth to maintain
+    /// Set how many of the best levels per side each [`Self::book`] returns
     pub fn with_max_depth(mut self, depth: usize) -> Self {
-        if depth == self.max_depth {
-            return self;
-        }
-        for (id, book) in &mut self.books {
-            book.reset_projection(depth);
-            let spot = self
-                .spot_books
-                .get_mut(id)
-                .expect("each projected book has an exact book for the same product");
-            for side in [Side::BUY, Side::SELL] {
-                let levels = spot.side_mut(side);
-                levels.reserve.append(&mut levels.visible);
-                levels.fill(book, side, depth);
-            }
-        }
         self.max_depth = depth;
+        for product in self.books.values_mut() {
+            product.projection.max_depth = depth;
+        }
         self
     }
 
@@ -283,93 +168,44 @@ impl CoinbaseStream {
         })
     }
 
-    fn clear_books(&mut self) {
-        self.books.clear();
-        self.spot_books.clear();
-    }
-
     fn invalidate(&mut self) {
         self.transport.disconnect();
-        self.subscription_started = false;
-        self.clear_books();
+        self.books.clear();
         self.idle_timer = None;
-        self.gap_pending = false;
     }
 
-    /// Subscribe to level2 orderbook updates (requires authentication)
+    /// Subscribe to level2_batch orderbook updates (no authentication required), connecting
+    /// first if needed.
     ///
-    /// Must be called within 5 seconds of connecting or the connection will be dropped.
-    /// Note: level2 now requires authentication on Coinbase Exchange.
-    /// Use `subscribe_batch()` for unauthenticated access. If the server rejects
-    /// the subscription, the stream yields `SubscriptionFailed` once and ends.
-    pub async fn subscribe(&mut self) -> Result<()> {
-        self.subscribe_to(Subscribe::level2).await
-    }
-
-    /// Subscribe to level2_batch orderbook updates (no authentication required)
+    /// Delivers updates in 50ms batches. If the server rejects the subscription, the stream
+    /// yields `SubscriptionFailed` once and ends.
     ///
-    /// Delivers updates in 50ms batches. This is the recommended method for
-    /// unauthenticated access to orderbook data. If the server rejects the
-    /// subscription, the stream yields `SubscriptionFailed` once and ends.
+    /// # Errors
+    /// Returns a [`Self::connect`] error, or `ConnectionLost` if the request cannot be sent.
     pub async fn subscribe_batch(&mut self) -> Result<()> {
-        self.subscribe_to(Subscribe::level2_batch).await
-    }
-
-    async fn subscribe_to(&mut self, request: fn(Vec<String>) -> Subscribe) -> Result<()> {
-        let next = request(std::mem::take(&mut self.subscription.product_ids));
-        let replacing = self.subscription_started && self.subscription.channels != next.channels;
-        self.subscription = next;
-        if replacing || !self.transport.is_connected() {
+        if !self.transport.is_connected() {
             self.connect().await?;
         }
-        // A canceled flush may leave the request buffered on this socket.
-        self.subscription_started = true;
         self.transport
             .send(&self.subscription)
             .await
             .inspect_err(|_| self.invalidate())
     }
 
-    /// Stop all subscribed channels and discard buffered frames and books.
-    /// Returns a transport error if the unsubscribe could not be sent. Canceling
-    /// an in-flight unsubscribe also disconnects and stops automatic retries.
-    pub async fn unsubscribe(&mut self) -> Result<()> {
-        // A buffered unsubscribe may reach the server even if the flush is canceled.
-        struct StopOnDrop<'a>(&'a mut CoinbaseStream);
-
-        impl Drop for StopOnDrop<'_> {
-            fn drop(&mut self) {
-                self.0.invalidate();
-                self.0.connection_state = ConnectionState::Failed;
-            }
-        }
-
-        let unsubscribe = Unsubscribe {
-            type_: "unsubscribe",
-            product_ids: self.subscription.product_ids.clone(),
-            channels: self.subscription.channels.clone(),
-        };
-        let guard = StopOnDrop(self);
-        guard.0.transport.send(&unsubscribe).await
-    }
-
     /// Returns the exact quote for `product_id`, or a gap until a valid
     /// two-sided book exists on the current connection.
     pub fn spot(&self, product_id: &str) -> SpotState<'_> {
-        self.spot_books
-            .get_key_value(product_id)
-            .and_then(|(id, book)| book.quote(id))
+        self.books
+            .get(product_id)
+            .and_then(ProductBook::quote)
             .map_or(SpotState::Gap, SpotState::Live)
     }
 
     /// Returns the fixed-point book for `product_id` after its snapshot.
     pub fn book(&self, product_id: &str) -> Option<&OrderBook> {
-        self.books.get(product_id)
-    }
-
-    /// Get all orderbooks
-    pub fn books(&self) -> &HashMap<String, OrderBook> {
-        &self.books
+        self.books
+            .get(product_id)
+            .map(|product| &product.projection)
     }
 
     /// Check if we have received the initial snapshot for a product
@@ -392,26 +228,27 @@ impl CoinbaseStream {
         mut bytes: Vec<u8>,
         observed_at: DateTime<Utc>,
     ) -> Result<Option<Message>> {
-        let result =
+        let applied =
             parse_message(&mut bytes).and_then(|message| self.apply_message(message, observed_at));
-        let subscription_rejected = match &result {
-            Ok(Some(Message::Error(_))) => true,
-            Ok(_) => return result,
-            Err(_) => false,
-        };
-        self.transport.stats_mut().errors += 1;
-        if subscription_rejected {
-            // Replaying a rejected channel or product on a fresh socket would
-            // bypass the handshake retry limit forever.
-            self.invalidate();
-            self.connection_state = ConnectionState::Failed;
-            return Err(PolyfillError::stream(
-                "Coinbase rejected the subscription",
-                StreamErrorKind::SubscriptionFailed,
-            ));
+        match applied {
+            Ok(Some(Message::Error(_))) => {
+                self.transport.stats_mut().errors += 1;
+                // Replaying a rejected channel or product on a fresh socket would
+                // bypass the handshake retry limit forever.
+                self.invalidate();
+                self.connection_state = ConnectionState::Failed;
+                Err(PolyfillError::stream(
+                    "Coinbase rejected the subscription",
+                    StreamErrorKind::SubscriptionFailed,
+                ))
+            },
+            Ok(message) => Ok(message),
+            Err(error) => {
+                self.transport.stats_mut().errors += 1;
+                warn!("Invalid Coinbase frame: {error}");
+                Err(self.lose_connection())
+            },
         }
-        self.start_reconnect();
-        result
     }
 
     fn apply_message(
@@ -426,27 +263,23 @@ impl CoinbaseStream {
                     return Ok(None);
                 }
                 self.snapshot_id += 1;
-                let mut spot = SpotBook {
-                    bids: SpotSide::default(),
-                    asks: SpotSide::default(),
-                    observed_at,
+                let mut product = ProductBook {
+                    bids: BTreeMap::new(),
+                    asks: BTreeMap::new(),
+                    projection: OrderBook::new(id.clone(), self.max_depth),
                     exchange_time: None,
                     snapshot_id: self.snapshot_id,
                 };
-                let mut book = OrderBook::new(id.clone(), self.max_depth);
                 for (side, levels) in [(Side::BUY, &snapshot.bids), (Side::SELL, &snapshot.asks)] {
-                    spot.side_mut(side)
-                        .load_snapshot(&mut book, side, self.max_depth, levels)?;
+                    for (price, size) in levels {
+                        product.apply(side, price, size)?;
+                    }
                 }
-                book.timestamp = observed_at;
-                self.books.insert(id.clone(), book);
-                self.spot_books.insert(id.clone(), spot);
+                product.projection.timestamp = observed_at;
+                self.books.insert(id.clone(), product);
             },
             Message::L2Update(update) => {
-                let id = &update.product_id;
-                let (Some(book), Some(spot)) =
-                    (self.books.get_mut(id), self.spot_books.get_mut(id))
-                else {
+                let Some(product) = self.books.get_mut(&update.product_id) else {
                     // Do not emit a book update that callers cannot resolve.
                     return Ok(None);
                 };
@@ -459,17 +292,10 @@ impl CoinbaseStream {
                     return Ok(None);
                 }
                 for (side, price, size) in &update.changes {
-                    let side = parse_side(side)?;
-                    spot.side_mut(side).apply(
-                        book,
-                        side,
-                        self.max_depth,
-                        exact_level(price, size)?,
-                    )?;
+                    product.apply(parse_side(side)?, price, size)?;
                 }
-                spot.exchange_time = Some(time);
-                spot.observed_at = observed_at;
-                book.timestamp = observed_at;
+                product.exchange_time = Some(time);
+                product.projection.timestamp = observed_at;
             },
             Message::Heartbeat(_)
             | Message::Subscriptions(_)
@@ -479,46 +305,28 @@ impl CoinbaseStream {
         Ok(Some(message))
     }
 
-    /// Discard all books and replay the selected channels on a new socket.
-    /// Returns connection or subscription errors without restoring old books.
-    /// After failure or cancellation, polling ends until the caller explicitly
-    /// connects again.
-    pub async fn reconnect(&mut self) -> Result<()> {
-        // The handshake can finish before the subscription flush is canceled.
-        struct ReconnectGuard<'a>(&'a mut CoinbaseStream);
-
-        impl Drop for ReconnectGuard<'_> {
-            fn drop(&mut self) {
-                if matches!(self.0.connection_state, ConnectionState::Failed) {
-                    self.0.transport.disconnect();
-                }
-            }
-        }
-
+    /// Clear the books, schedule a reconnect and return the one error that reports the loss.
+    fn lose_connection(&mut self) -> PolyfillError {
         self.invalidate();
-        self.connection_state = ConnectionState::Failed;
-        let guard = ReconnectGuard(self);
-        Self::restore_subscription(&mut guard.0.transport, &guard.0.subscription).await?;
-        guard.0.subscription_started = true;
-        guard.0.connection_state = ConnectionState::Connected;
-        Ok(())
-    }
-
-    async fn restore_subscription(transport: &mut WsTransport, request: &Subscribe) -> Result<()> {
-        transport.reconnect().await?;
-        transport.send(request).await
-    }
-
-    fn start_reconnect(&mut self) {
-        self.invalidate();
-        self.gap_pending = true;
-        let mut transport = WsTransport::new(self.transport.url())
+        // The boxed future outlives this call, so it must own the transport. The placeholder
+        // answers `get_stats` and holds configuration changes until the transport returns.
+        let mut placeholder = WsTransport::new(self.transport.url())
             .with_reconnect_config(self.transport.reconnect_config().clone());
+        *placeholder.stats_mut() = self.transport.stats().clone();
+        let mut transport = std::mem::replace(&mut self.transport, placeholder);
         let subscription = self.subscription.clone();
         self.connection_state = ConnectionState::Reconnecting(Box::pin(async move {
-            Self::restore_subscription(&mut transport, &subscription).await?;
-            Ok(ReconnectResult { transport })
+            let result = transport.reconnect().await;
+            if result.is_ok() && transport.send(&subscription).await.is_err() {
+                // The next poll finds no socket and reports this as another loss.
+                transport.disconnect();
+            }
+            (transport, result)
         }));
+        PolyfillError::stream(
+            "Coinbase connection lost; awaiting a new snapshot",
+            StreamErrorKind::ConnectionLost,
+        )
     }
 
     // A silent socket never wakes poll_next. Arm a real deadline, reusing
@@ -552,36 +360,25 @@ impl Stream for CoinbaseStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            if std::mem::take(&mut self.gap_pending) {
-                return Poll::Ready(Some(Err(PolyfillError::stream(
-                    "Coinbase feed gap; awaiting a new snapshot",
-                    StreamErrorKind::ConnectionLost,
-                ))));
-            }
             match &mut self.connection_state {
                 ConnectionState::Failed => return Poll::Ready(None),
                 ConnectionState::Reconnecting(future) => {
-                    match std::task::ready!(future.as_mut().poll(cx)) {
-                        Ok(result) => {
-                            let config = self.transport.reconnect_config().clone();
-                            self.transport = result.transport.with_reconnect_config(config);
-                            self.subscription_started = true;
-                            self.connection_state = ConnectionState::Connected;
-                        },
-                        Err(e) => {
-                            error!("Coinbase reconnection failed permanently: {}", e);
-                            self.connection_state = ConnectionState::Failed;
-                            return Poll::Ready(Some(Err(e)));
-                        },
+                    let (transport, result) = std::task::ready!(future.as_mut().poll(cx));
+                    let config = self.transport.reconnect_config().clone();
+                    self.transport = transport.with_reconnect_config(config);
+                    if let Err(e) = result {
+                        error!("Coinbase reconnection failed permanently: {}", e);
+                        self.connection_state = ConnectionState::Failed;
+                        return Poll::Ready(Some(Err(e)));
                     }
+                    self.connection_state = ConnectionState::Connected;
                 },
                 ConnectionState::Connected => {},
             }
 
             if self.transport.is_connected() && self.timed_out(cx) {
                 warn!("Coinbase heartbeat timed out");
-                self.start_reconnect();
-                continue;
+                return Poll::Ready(Some(Err(self.lose_connection())));
             }
             let received = {
                 let mut recv = std::pin::pin!(self.transport.recv());
@@ -590,7 +387,7 @@ impl Stream for CoinbaseStream {
             let Poll::Ready(received) = received else {
                 // Do not disconnect: the transport still owns the close and its deadline.
                 if self.transport.is_closing() {
-                    self.clear_books();
+                    self.books.clear();
                 }
                 return Poll::Pending;
             };
@@ -599,13 +396,11 @@ impl Stream for CoinbaseStream {
                 Some(Ok(RawMessage::Binary(bytes))) => bytes,
                 Some(Ok(RawMessage::Close(_))) | None => {
                     info!("Coinbase WebSocket closed");
-                    self.start_reconnect();
-                    continue;
+                    return Poll::Ready(Some(Err(self.lose_connection())));
                 },
                 Some(Err(e)) => {
                     warn!("Coinbase WebSocket error: {e}");
-                    self.start_reconnect();
-                    continue;
+                    return Poll::Ready(Some(Err(self.lose_connection())));
                 },
             };
             let observed_at = self
@@ -701,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_projection_restores_updated_reserves_on_both_sides() {
+    fn levels_beyond_the_depth_are_updated_and_reappear_on_both_sides() {
         let mut stream = CoinbaseStream::new(vec![BTC.into()]).with_max_depth(1);
         let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
             "bids":[["1","1"],["2","2"]],"asks":[["4","4"],["3","3"]]}"#;
@@ -720,11 +515,11 @@ mod tests {
         assert_eq!(book.best_bid().unwrap().size, Decimal::from(7));
         assert_eq!(book.best_ask().unwrap().size, Decimal::from(8));
         stream = stream.with_max_depth(0);
-        assert!(stream.book(BTC).unwrap().best_bid().is_none());
+        assert!(stream.book(BTC).unwrap().snapshot().bids.is_empty());
         assert_eq!(live(&stream).bid.price, Decimal::ONE);
         stream = stream.with_max_depth(1);
         assert_eq!(
-            stream.book(BTC).unwrap().best_bid().unwrap().price,
+            stream.book(BTC).unwrap().snapshot().bids[0].price,
             Decimal::ONE
         );
     }
@@ -754,70 +549,45 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_snapshot_prices_sum_before_rounding_and_updates_replace() {
+    fn the_last_duplicate_snapshot_price_wins_and_updates_replace_it() {
         let mut stream = CoinbaseStream::new(vec![BTC.into()]);
         let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
-            "bids":[["0.1","1"],["0.10000","2"],["0.1","0"]],
-            "asks":[["1","0.00004"],["1.00","0.00004"]]}"#;
+            "bids":[["0.1","1"],["0.10000","2"]],
+            "asks":[["1","3"],["1.00","0"],["2","0.00004"]]}"#;
         stream
             .handle_message(snapshot.into(), DateTime::UNIX_EPOCH)
             .unwrap();
         let book = stream.book(BTC).unwrap();
-        assert_eq!(live(&stream).bid.size, Decimal::from(3));
-        assert_eq!(book.best_bid().unwrap().size, Decimal::from(3));
-        assert_eq!(live(&stream).ask.size, Decimal::new(8, 5));
-        assert_eq!(book.best_ask().unwrap().size, Decimal::new(1, 4));
+        assert_eq!(live(&stream).bid.size, Decimal::from(2));
+        assert_eq!(book.best_bid().unwrap().size, Decimal::from(2));
+        assert_eq!(live(&stream).ask.price, Decimal::from(2));
+        assert_eq!(live(&stream).ask.size, Decimal::new(4, 5));
+        assert!(book.best_ask().is_none());
 
-        change(&mut stream, r#"["buy","0.10","4"],["sell","1","0"]"#);
+        change(&mut stream, r#"["buy","0.10","4"],["sell","2","1"]"#);
         let book = stream.book(BTC).unwrap();
         assert_eq!(book.best_bid().unwrap().size, Decimal::from(4));
-        assert!(book.best_ask().is_none());
-    }
-
-    #[test]
-    fn duplicate_snapshot_precision_loss_invalidates_both_books() {
-        let mut stream = CoinbaseStream::new(vec![BTC.into()]);
-        let now = DateTime::UNIX_EPOCH;
-        stream.handle_message(SNAPSHOT.into(), now).unwrap();
-        let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
-            "bids":[["0.1","10.00005"],["0.10000","0.0000000000000000000000000001"]],
-            "asks":[["1","1"]]}"#;
-        assert!(matches!(
-            stream.handle_message(snapshot.into(), now),
-            Err(PolyfillError::Validation { .. })
-        ));
-        assert!(matches!(stream.spot(BTC), SpotState::Gap));
-        assert!(stream.books().is_empty());
-    }
-
-    #[test]
-    fn duplicate_snapshot_quantity_overflow_invalidates_both_books() {
-        let mut stream = CoinbaseStream::new(vec![BTC.into()]);
-        let now = DateTime::UNIX_EPOCH;
-        stream.handle_message(SNAPSHOT.into(), now).unwrap();
-        let snapshot = r#"{"type":"snapshot","product_id":"BTC-USD",
-            "bids":[["0.1","461168601842738"],["0.10000","461168601842738"]],
-            "asks":[["1","1"]]}"#;
-        assert!(stream.handle_message(snapshot.into(), now).is_err());
-        assert!(matches!(stream.spot(BTC), SpotState::Gap));
-        assert!(stream.books().is_empty());
+        assert_eq!(book.best_ask().unwrap().size, Decimal::ONE);
     }
 
     #[test]
     fn corrupt_batch_invalidates_both_books() {
         let mut stream = CoinbaseStream::new(vec![BTC.into()]);
         let now = DateTime::UNIX_EPOCH;
-        stream.handle_message(SNAPSHOT.into(), now).unwrap();
-        let bad = UPDATE.replace("0.00000002", "-1");
-        assert!(stream.handle_message(bad.into_bytes(), now).is_err());
-        assert!(matches!(stream.spot(BTC), SpotState::Gap));
-        assert!(stream.books().is_empty());
-        assert!(stream.handle_message(UPDATE.into(), now).unwrap().is_none());
-        assert!(!stream.has_snapshot(BTC));
+        // The last size exceeds the book's integer range.
+        for size in ["-1", "bad", "461168601842739"] {
+            stream.handle_message(SNAPSHOT.into(), now).unwrap();
+            let bad = UPDATE.replace("0.00000002", size);
+            assert!(stream.handle_message(bad.into_bytes(), now).is_err());
+            assert!(matches!(stream.spot(BTC), SpotState::Gap));
+            assert!(stream.books.is_empty());
+            assert!(stream.handle_message(UPDATE.into(), now).unwrap().is_none());
+            assert!(!stream.has_snapshot(BTC));
+        }
     }
 
-    #[tokio::test]
-    async fn empty_batches_require_valid_time_without_refreshing_the_quote() {
+    #[test]
+    fn empty_batches_require_valid_time_without_refreshing_the_quote() {
         const EMPTY: &str = r#"{"type":"l2update","product_id":"BTC-USD",
             "time":"2026-01-01T00:00:01Z","changes":[]}"#;
         let mut stream = CoinbaseStream::new(vec![BTC.into()]);
@@ -838,18 +608,15 @@ mod tests {
         assert!(stream.book(BTC).is_some());
 
         let malformed = EMPTY.replace("2026-01-01T00:00:01Z", "invalid");
-        assert!(stream
-            .handle_message(malformed.into_bytes(), later)
-            .is_err());
-        assert!(matches!(stream.spot(BTC), SpotState::Gap));
-        assert!(stream.books().is_empty());
         assert!(matches!(
-            stream.next().await,
-            Some(Err(PolyfillError::Stream {
+            stream.handle_message(malformed.into_bytes(), later),
+            Err(PolyfillError::Stream {
                 kind: StreamErrorKind::ConnectionLost,
                 ..
-            }))
+            })
         ));
+        assert!(matches!(stream.spot(BTC), SpotState::Gap));
+        assert!(stream.books.is_empty());
     }
 
     #[tokio::test]
@@ -900,26 +667,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canceling_explicit_reconnect_during_retry_after_stops_polling() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
-            ReconnectConfig {
-                max_retries: 2,
-                base_delay: Duration::ZERO,
-                ..ReconnectConfig::default()
-            },
-        );
-        let server = throttle_until_client_disconnects(&listener);
-        tokio::select! {
-            result = stream.reconnect() => panic!("reconnect finished early: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(3), server) => result.unwrap(),
-        }
-        assert!(!stream.is_connected());
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
     async fn reconfiguration_preserves_automatic_retry_after() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -963,7 +710,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_explicit_reconnect_does_not_grant_another_retry_budget() {
+    async fn early_closes_yield_one_error_each_and_delay_the_second_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        // Longer than the test timeout, so waiting before the first retry would fail.
+        let base_delay = Duration::from_secs(30);
+        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
+            ReconnectConfig {
+                base_delay,
+                ..ReconnectConfig::default()
+            },
+        );
+        let server = async {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+                peer.next().await.unwrap().unwrap();
+                peer.close(None).await.unwrap();
+                assert_eq!(peer.next().await.unwrap().unwrap(), Frame::Close(None));
+            }
+        };
+        let client = async {
+            stream.subscribe_batch().await.unwrap();
+            for reconnects in 0..2 {
+                assert!(matches!(
+                    stream.next().await,
+                    Some(Err(PolyfillError::Stream {
+                        kind: StreamErrorKind::ConnectionLost,
+                        ..
+                    }))
+                ));
+                assert_eq!(stream.get_stats().reconnect_count, reconnects);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+
+        tokio::time::pause();
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            _ = listener.accept() => panic!("retried before base_delay"),
+            _ = tokio::time::sleep(base_delay - Duration::from_secs(1)) => {},
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), listener.accept()) => {
+                result.unwrap().unwrap();
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_reconnect_returns_the_rate_limit_and_ends() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
@@ -975,56 +778,43 @@ mod tests {
         stream
             .handle_message(SNAPSHOT.into(), DateTime::UNIX_EPOCH)
             .unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(PolyfillError::Stream {
+                kind: StreamErrorKind::ConnectionLost,
+                ..
+            }))
+        ));
+        assert!(stream.books.is_empty());
+        assert!(matches!(stream.spot(BTC), SpotState::Gap));
         let (_, result) = tokio::join!(
             crate::transport::tests::reject_upgrade(&listener, 429, 60),
-            stream.reconnect()
+            stream.next()
         );
         assert!(matches!(
             result,
-            Err(PolyfillError::RateLimit {
+            Some(Err(PolyfillError::RateLimit {
                 retry_after: Some(delay),
                 ..
-            }) if delay == Duration::from_secs(60)
+            })) if delay == Duration::from_secs(60)
         ));
-        assert!(stream.books().is_empty());
-        assert!(matches!(stream.spot(BTC), SpotState::Gap));
         assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
-    async fn rejected_level2_ends_once_and_discards_both_books() {
-        assert_terminal_rejection("level2", "Authentication required").await;
-    }
-
-    #[tokio::test]
-    async fn rejected_batch_product_ends_once_and_discards_both_books() {
-        assert_terminal_rejection("level2_batch", "Invalid product ID").await;
-    }
-
-    #[tokio::test]
-    async fn first_subscription_reuses_explicit_socket_but_channel_change_reconnects() {
+    async fn first_subscription_reuses_the_explicit_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = async {
-            for channel in ["level2", "level2_batch"] {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
-                let text = peer.next().await.unwrap().unwrap().into_text().unwrap();
-                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(request["channels"][0], channel);
-                peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
-            }
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            peer.next().await.unwrap().unwrap();
+            peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
         };
         let client = async {
             let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
             stream.connect().await.unwrap();
-            stream.subscribe().await.unwrap();
-            assert!(matches!(
-                stream.next().await,
-                Some(Ok(Message::Snapshot(_)))
-            ));
             stream.subscribe_batch().await.unwrap();
-            assert!(!stream.has_snapshot(BTC));
             assert!(matches!(
                 stream.next().await,
                 Some(Ok(Message::Snapshot(_)))
@@ -1037,28 +827,23 @@ mod tests {
         .unwrap();
     }
 
-    async fn assert_terminal_rejection(channel: &str, message: &str) {
+    #[tokio::test]
+    async fn rejected_product_ends_once_and_discards_both_books() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
         let server = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
-            let text = peer.next().await.unwrap().unwrap().into_text().unwrap();
-            let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(request["channels"][0], channel);
+            peer.next().await.unwrap().unwrap();
             peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
             let denial = serde_json::json!({
-                "type": "error", "message": message, "reason": "untrusted rejection"
+                "type": "error", "message": "Invalid product ID", "reason": "untrusted rejection"
             });
             peer.send(Frame::Text(denial.to_string())).await.unwrap();
         };
         let client = async {
-            if channel == "level2" {
-                stream.subscribe().await.unwrap();
-            } else {
-                stream.subscribe_batch().await.unwrap();
-            }
+            stream.subscribe_batch().await.unwrap();
             assert!(matches!(
                 stream.next().await,
                 Some(Ok(Message::Snapshot(_)))
@@ -1073,7 +858,7 @@ mod tests {
                 }
             ));
             assert!(!stream.is_connected());
-            assert!(stream.books().is_empty());
+            assert!(stream.books.is_empty());
             assert!(matches!(stream.spot(BTC), SpotState::Gap));
             assert!(stream.next().await.is_none());
         };
@@ -1108,20 +893,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canceling_unsubscribe_disconnects_and_stops_both_books() {
-        let (mut stream, _peer) = stream_with_snapshot().await;
-        {
-            let unsubscribe = std::pin::pin!(stream.unsubscribe());
-            crate::transport::tests::exhaust_budget().await;
-            assert!(futures::poll!(unsubscribe).is_pending());
-        }
-        assert!(!stream.is_connected());
-        assert!(stream.books().is_empty());
-        assert!(matches!(stream.spot(BTC), SpotState::Gap));
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
     async fn pending_close_invalidates_both_books_before_acknowledgement() {
         let (mut stream, _peer) = stream_with_snapshot().await;
         crate::transport::tests::backpressure_close(
@@ -1134,7 +905,7 @@ mod tests {
         .await;
         assert!(futures::poll!(stream.next()).is_pending());
         assert!(stream.transport.is_closing());
-        assert!(stream.books().is_empty());
+        assert!(stream.books.is_empty());
         assert!(matches!(stream.spot(BTC), SpotState::Gap));
 
         tokio::task::yield_now().await;
@@ -1172,7 +943,7 @@ mod tests {
             }))
         ));
         assert!(matches!(stream.spot(BTC), SpotState::Gap));
-        assert!(stream.books().is_empty());
+        assert!(stream.books.is_empty());
     }
 
     #[tokio::test]
@@ -1238,7 +1009,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_reconnect_replays_channels_and_waits_for_snapshot() {
+    async fn reconnect_replays_channels_and_waits_for_snapshot() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = async {
@@ -1281,14 +1052,14 @@ mod tests {
                 }))
             ));
             assert!(matches!(stream.spot(BTC), SpotState::Gap));
-            assert!(stream.books().is_empty());
+            assert!(stream.books.is_empty());
             assert!(matches!(
                 stream.next().await,
                 Some(Ok(Message::Heartbeat(_)))
             ));
             assert!(matches!(stream.spot(BTC), SpotState::Gap));
             assert!(stream.book(BTC).is_none());
-            assert!(stream.books().is_empty());
+            assert!(stream.books.is_empty());
             assert!(matches!(
                 stream.next().await,
                 Some(Ok(Message::Snapshot(_)))

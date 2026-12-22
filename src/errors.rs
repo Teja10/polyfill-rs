@@ -129,11 +129,12 @@ pub enum MarketDataErrorKind {
 /// Streaming error subcategories
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamErrorKind {
+    /// The WebSocket handshake did not complete.
     ConnectionFailed,
+    /// An established socket failed, closed or went silent, or no socket was open.
     ConnectionLost,
+    /// The server rejected the subscription.
     SubscriptionFailed,
-    MessageCorrupted,
-    Reconnecting,
 }
 
 impl PolyfillError {
@@ -143,10 +144,10 @@ impl PolyfillError {
             Self::Network { .. } | Self::Timeout | Self::RateLimit { .. } => true,
             // Transient does not imply that replaying an unconfirmed write is safe.
             Self::Api { status, .. } => matches!(*status, 425 | 429 | 500..=599),
-            Self::Stream { kind, .. } => matches!(
-                kind,
-                StreamErrorKind::ConnectionLost | StreamErrorKind::Reconnecting
-            ),
+            Self::Stream { kind, .. } => match kind {
+                StreamErrorKind::ConnectionFailed | StreamErrorKind::ConnectionLost => true,
+                StreamErrorKind::SubscriptionFailed => false,
+            },
             Self::IndeterminateSubmission { .. }
             | Self::UnsupportedProtocolVersion(_)
             | Self::Auth { .. }
@@ -308,19 +309,15 @@ impl From<url::ParseError> for PolyfillError {
     }
 }
 
+/// Maps a failure of an established socket. The only remedy is a new socket, so every kind
+/// is a lost connection. Handshake errors are sanitized in `transport` instead.
 #[cfg(feature = "stream")]
 impl From<tokio_tungstenite::tungstenite::Error> for PolyfillError {
     fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
-        use tokio_tungstenite::tungstenite::Error as WsError;
-
-        let kind = match &err {
-            WsError::ConnectionClosed | WsError::AlreadyClosed => StreamErrorKind::ConnectionLost,
-            WsError::Io(_) => StreamErrorKind::ConnectionFailed,
-            WsError::Protocol(_) => StreamErrorKind::MessageCorrupted,
-            _ => StreamErrorKind::ConnectionFailed,
-        };
-
-        PolyfillError::stream(format!("WebSocket error: {}", err), kind)
+        PolyfillError::stream(
+            format!("WebSocket error: {err}"),
+            StreamErrorKind::ConnectionLost,
+        )
     }
 }
 

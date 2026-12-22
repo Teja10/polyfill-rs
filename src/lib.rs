@@ -128,15 +128,12 @@ pub use crate::types::{
     SimplifiedMarketsResponse,
     SocketClose,
     SpreadResponse,
-    StreamMessage,
     Submission,
     TickSizeResponse,
     TimeInForce,
     Token,
     TokenPrice,
     TradeParams,
-    WssAuth,
-    WssSubscription,
 };
 
 // Re-export client
@@ -155,9 +152,7 @@ pub use crate::fill::{
     BookUpdate, FillEngine, FillResult, QueueFillEngine, QueueFillStats, QueuedOrder,
 };
 #[cfg(feature = "stream")]
-pub use crate::stream::{
-    BookChange, BookLevel, BookMessage, MarketStream, StreamManager, WebSocketStream,
-};
+pub use crate::stream::{BookChange, BookLevel, BookMessage};
 #[cfg(feature = "stream")]
 pub use crate::transport::{RawMessage, WsTransport};
 
@@ -188,41 +183,6 @@ pub mod stream;
 pub mod transport;
 pub mod types;
 pub mod utils;
-
-// Benchmarks
-#[cfg(test)]
-mod benches {
-    use crate::{Exchange, OrderBookManager, OrderDelta, Side};
-    use chrono::Utc;
-    use criterion::{criterion_group, criterion_main};
-    use rust_decimal::Decimal;
-    use std::str::FromStr;
-
-    #[allow(dead_code)]
-    fn order_book_benchmark(c: &mut criterion::Criterion) {
-        let book_manager = OrderBookManager::new(100);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(book_manager.get_or_create_book(Exchange::Polymarket, "test_token"));
-
-        c.bench_function("apply_order_delta", |b| {
-            b.iter(|| {
-                let delta = OrderDelta {
-                    token_id: "test_token".to_string(),
-                    timestamp: Utc::now(),
-                    side: Side::BUY,
-                    price: Decimal::from_str("0.75").unwrap(),
-                    size: Decimal::from_str("100.0").unwrap(),
-                    sequence: 1,
-                };
-
-                let _ = rt.block_on(book_manager.apply_delta(Exchange::Polymarket, delta));
-            });
-        });
-    }
-
-    criterion_group!(benches, order_book_benchmark);
-    criterion_main!(benches);
-}
 
 #[cfg(test)]
 mod tests {

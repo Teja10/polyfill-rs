@@ -17,50 +17,14 @@ use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use tracing::{debug, error, info, warn};
 
-use crate::errors::{AuthErrorKind, PolyfillError, Result, StreamErrorKind};
+use crate::errors::{parse_retry_after, AuthErrorKind, PolyfillError, Result, StreamErrorKind};
 use crate::stream::{ReconnectConfig, StreamStats};
 use crate::types::SocketClose;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Reject credential writes when tungstenite would trace unmasked frames.
-pub(crate) fn ensure_private_wire() -> Result<()> {
-    check_wire_trace(|target| log::log_enabled!(target: target, log::Level::Trace))
-}
-
-fn check_wire_trace(enabled: impl Fn(&str) -> bool) -> Result<()> {
-    if enabled("tungstenite::protocol") || enabled("tungstenite::protocol::frame") {
-        return Err(PolyfillError::config(
-            "Disable tungstenite protocol and frame TRACE logging before sending credentials",
-        ));
-    }
-    Ok(())
-}
-
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-fn retry_after(error: &WsError, now: SystemTime) -> Option<Duration> {
-    let WsError::Http(response) = error else {
-        return None;
-    };
-    if !matches!(response.status().as_u16(), 429 | 503) {
-        return None;
-    }
-    let value = response.headers().get("retry-after")?.to_str().ok()?.trim();
-    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-        // Digit-only values can fail to parse only on overflow. Keep the server floor.
-        return Some(
-            value
-                .parse()
-                .map(Duration::from_secs)
-                .unwrap_or(Duration::MAX),
-        );
-    }
-    crate::errors::parse_retry_date(value)?
-        .duration_since(now)
-        .ok()
-}
 
 // Never retain a server's response body, reason phrase, headers or the request URL.
 fn handshake_error(error: WsError) -> PolyfillError {
@@ -78,7 +42,11 @@ fn handshake_error(error: WsError) -> PolyfillError {
             },
             429 | 503 => PolyfillError::RateLimit {
                 message,
-                retry_after: retry_after(&error, SystemTime::now()),
+                retry_after: response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| parse_retry_after(value, SystemTime::now())),
             },
             _ => PolyfillError::stream(message, StreamErrorKind::ConnectionFailed),
         };
@@ -135,6 +103,9 @@ pub enum RawMessage {
 /// Encapsulates connection management, message framing, ping/pong handling,
 /// and reconnection logic. Exchange-specific streams wrap this transport
 /// and implement their own message parsing and subscription logic.
+///
+/// Once the handshake has succeeded, every socket failure is a
+/// [`StreamErrorKind::ConnectionLost`], whether it surfaces while sending or receiving.
 #[derive(Debug)]
 pub struct WsTransport {
     /// Active WebSocket connection
@@ -149,6 +120,11 @@ pub struct WsTransport {
     reconnect_config: ReconnectConfig,
     /// Last activity time for staleness detection
     last_activity: Option<std::time::Instant>,
+    /// Handshake time of the latest connection, until `reconnect` has judged its lifetime.
+    connected_at: Option<Instant>,
+    /// Wait before the next reconnect attempt. It outlives each connection, so a server that
+    /// accepts and then closes is not retried in a tight loop.
+    backoff: Duration,
 }
 
 impl WsTransport {
@@ -158,16 +134,11 @@ impl WsTransport {
             connection: None,
             pending_close: None,
             url: url.to_string(),
-            stats: StreamStats {
-                messages_received: 0,
-                messages_sent: 0,
-                errors: 0,
-                last_message_time: None,
-                connection_uptime: std::time::Duration::ZERO,
-                reconnect_count: 0,
-            },
+            stats: StreamStats::default(),
             reconnect_config: ReconnectConfig::default(),
             last_activity: None,
+            connected_at: None,
+            backoff: Duration::ZERO,
         }
     }
 
@@ -209,6 +180,7 @@ impl WsTransport {
             .map_err(handshake_error)?;
         self.pending_close = None;
         self.connection = Some(ws_stream);
+        self.connected_at = Some(Instant::now());
         self.reset_activity();
         info!("Connected to WebSocket");
         Ok(())
@@ -230,7 +202,11 @@ impl WsTransport {
         self.pending_close.is_some()
     }
 
-    /// Send a serializable message
+    /// Send `message` as JSON text. Use [`Self::send_private`] if it contains credentials.
+    ///
+    /// # Errors
+    /// Returns `Parse` if `message` cannot be serialized, or `ConnectionLost` if the write
+    /// fails or no socket is open.
     pub async fn send<T: Serialize>(&mut self, message: &T) -> Result<()> {
         let text = serde_json::to_string(message).map_err(|e| {
             PolyfillError::parse(format!("Failed to serialize message: {}", e), None)
@@ -238,45 +214,55 @@ impl WsTransport {
         self.send_text(text).await
     }
 
-    /// Send a raw text message
-    pub async fn send_text(&mut self, text: String) -> Result<()> {
-        if let Some(connection) = self.connection_mut() {
-            let ws_message = WsMessage::Text(text);
-            connection.send(ws_message).await.map_err(|e| {
-                PolyfillError::stream(
-                    format!("Failed to send message: {}", e),
-                    StreamErrorKind::MessageCorrupted,
-                )
-            })?;
-            self.stats.messages_sent += 1;
-            Ok(())
-        } else {
-            Err(PolyfillError::stream(
-                "Not connected",
-                StreamErrorKind::ConnectionFailed,
-            ))
+    /// Send a `message` that contains credentials, such as a USER channel subscription.
+    ///
+    /// Tungstenite logs each outgoing frame before masking it, at `TRACE` on the targets
+    /// `tungstenite::protocol` and `tungstenite::protocol::frame`. This checks both on every
+    /// call, because log filters can change while a socket is open.
+    ///
+    /// # Errors
+    /// Returns `Config` without sending anything if either target is logged at `TRACE`.
+    /// Retrying cannot succeed until the filter changes. Otherwise returns the same errors as
+    /// [`Self::send`].
+    pub async fn send_private<T: Serialize>(&mut self, message: &T) -> Result<()> {
+        // `log_enabled!` asks the installed logger, including tracing's bridge for `log`.
+        let traced = ["tungstenite::protocol", "tungstenite::protocol::frame"]
+            .into_iter()
+            .any(|target| log::log_enabled!(target: target, log::Level::Trace));
+        if traced {
+            return Err(PolyfillError::config(
+                "Disable tungstenite protocol and frame TRACE logging before sending credentials",
+            ));
         }
+        self.send(message).await
     }
 
-    /// Send a ping message
+    /// Send a raw text message.
+    ///
+    /// # Errors
+    /// Returns `ConnectionLost` if the write fails or no socket is open.
+    pub async fn send_text(&mut self, text: String) -> Result<()> {
+        self.write(WsMessage::Text(text)).await?;
+        self.stats.messages_sent += 1;
+        Ok(())
+    }
+
+    /// Send a control ping.
+    ///
+    /// # Errors
+    /// Returns `ConnectionLost` if the write fails or no socket is open.
     pub async fn ping(&mut self) -> Result<()> {
-        if let Some(connection) = self.connection_mut() {
-            connection
-                .send(WsMessage::Ping(vec![]))
-                .await
-                .map_err(|e| {
-                    PolyfillError::stream(
-                        format!("Failed to send ping: {}", e),
-                        StreamErrorKind::MessageCorrupted,
-                    )
-                })?;
-            Ok(())
-        } else {
-            Err(PolyfillError::stream(
+        self.write(WsMessage::Ping(vec![])).await
+    }
+
+    async fn write(&mut self, message: WsMessage) -> Result<()> {
+        let Some(connection) = self.connection_mut() else {
+            return Err(PolyfillError::stream(
                 "Not connected",
-                StreamErrorKind::ConnectionFailed,
-            ))
-        }
+                StreamErrorKind::ConnectionLost,
+            ));
+        };
+        Ok(connection.send(message).await?)
     }
 
     /// Finish a peer-initiated close, even if a caller's receive timeout fired while
@@ -344,61 +330,64 @@ impl WsTransport {
             .map(|close| Ok(RawMessage::Close(close)))
     }
 
-    /// Reconnect with exponential backoff. HTTP 401/403 fail immediately; transient
-    /// failures respect Retry-After. Exhaustion returns the final rate limit with
-    /// its retry delay intact, or a connection error for other transient failures.
-    /// If the retry deadline cannot be represented, return the triggering error.
+    /// Replace the socket, making up to `max_retries` attempts. Call this after any connection
+    /// failure, then resubscribe.
     ///
-    /// Streams should call this when they detect connection issues,
-    /// then resubscribe to their topics after successful reconnection.
+    /// Each attempt first waits for the longer of the backoff and the server's Retry-After. The
+    /// backoff starts at zero, then goes from `base_delay` up to `max_delay`. It carries over
+    /// between calls and resets only once a connection has outlived `heartbeat_timeout`.
+    ///
+    /// # Errors
+    /// * `Auth` for HTTP 401/403, without further attempts.
+    /// * `RateLimit` or `ConnectionFailed` from the last attempt once attempts run out, or
+    ///   earlier if its Retry-After is too long to schedule.
     pub async fn reconnect(&mut self) -> Result<()> {
-        let mut delay = self.reconnect_config.base_delay;
-        let mut retries = 0;
-
         self.disconnect();
+        if self
+            .connected_at
+            .take()
+            .is_some_and(|start| start.elapsed() > self.reconnect_config.heartbeat_timeout)
+        {
+            self.backoff = Duration::ZERO;
+        }
 
-        while retries < self.reconnect_config.max_retries {
-            warn!("Attempting to reconnect (attempt {})", retries + 1);
+        let mut failure = PolyfillError::stream(
+            "Reconnection is disabled: max_retries is 0",
+            StreamErrorKind::ConnectionFailed,
+        );
+        for attempt in 1..=self.reconnect_config.max_retries {
+            let retry_after = match failure {
+                PolyfillError::RateLimit { retry_after, .. } => retry_after.unwrap_or_default(),
+                _ => Duration::ZERO,
+            };
+            let wait = self.backoff.max(retry_after);
+            let Some(deadline) = Instant::now().checked_add(wait) else {
+                return Err(failure);
+            };
+            tokio::time::sleep_until(deadline).await;
+            self.backoff = if self.backoff.is_zero() {
+                self.reconnect_config.base_delay
+            } else {
+                self.backoff
+                    .mul_f64(self.reconnect_config.backoff_multiplier)
+                    .min(self.reconnect_config.max_delay)
+            };
 
+            warn!(attempt, "Attempting to reconnect");
             match self.connect().await {
                 Ok(()) => {
                     info!("Successfully reconnected");
                     self.stats.reconnect_count += 1;
                     return Ok(());
                 },
-                Err(e @ PolyfillError::Auth { .. }) => return Err(e),
-                Err(e) => {
-                    error!("Reconnection attempt {} failed: {}", retries + 1, e);
-                    retries += 1;
-
-                    if retries < self.reconnect_config.max_retries {
-                        let minimum = match e {
-                            PolyfillError::RateLimit { retry_after, .. } => retry_after,
-                            _ => None,
-                        };
-                        let wait = delay.max(minimum.unwrap_or_default());
-                        let Some(deadline) = Instant::now().checked_add(wait) else {
-                            return Err(e);
-                        };
-                        tokio::time::sleep_until(deadline).await;
-                        delay = std::cmp::min(
-                            delay.mul_f64(self.reconnect_config.backoff_multiplier),
-                            self.reconnect_config.max_delay,
-                        );
-                    } else if matches!(e, PolyfillError::RateLimit { .. }) {
-                        return Err(e);
-                    }
+                Err(denial @ PolyfillError::Auth { .. }) => return Err(denial),
+                Err(error) => {
+                    error!(attempt, "Reconnection attempt failed: {error}");
+                    failure = error;
                 },
             }
         }
-
-        Err(PolyfillError::stream(
-            format!(
-                "Failed to reconnect after {} attempts",
-                self.reconnect_config.max_retries
-            ),
-            StreamErrorKind::ConnectionFailed,
-        ))
+        Err(failure)
     }
 
     /// Get connection statistics (immutable reference)
@@ -448,15 +437,68 @@ impl WsTransport {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::Once;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::http::Response;
 
-    #[test]
-    fn credential_writes_reject_protocol_and_frame_trace_only() {
-        for target in ["tungstenite::protocol", "tungstenite::protocol::frame"] {
-            assert!(check_wire_trace(|name| name == target).is_err());
+    thread_local! {
+        static TRACED: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    struct ThreadLogger;
+
+    impl log::Log for ThreadLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            TRACED.get() == Some(metadata.target())
         }
-        assert!(check_wire_trace(|name| name == "unrelated").is_ok());
+
+        fn log(&self, _record: &log::Record<'_>) {}
+
+        fn flush(&self) {}
+    }
+
+    /// Enables TRACE for one log target on the current test's thread until dropped.
+    pub(crate) struct WireTrace;
+
+    impl WireTrace {
+        pub(crate) fn enable(target: &'static str) -> Self {
+            static INSTALL: Once = Once::new();
+            INSTALL.call_once(|| {
+                log::set_logger(&ThreadLogger).expect("no other test installs a logger");
+                log::set_max_level(log::LevelFilter::Trace);
+            });
+            TRACED.set(Some(target));
+            Self
+        }
+    }
+
+    impl Drop for WireTrace {
+        fn drop(&mut self) {
+            TRACED.set(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_writes_reject_protocol_and_frame_trace_only() {
+        // Without a socket, a write that passes the check fails with ConnectionLost.
+        let mut transport = WsTransport::new("ws://unused.invalid");
+        for target in ["tungstenite::protocol", "tungstenite::protocol::frame"] {
+            let _trace = WireTrace::enable(target);
+            assert!(matches!(
+                transport.send_private(&"credentials").await,
+                Err(PolyfillError::Config { .. })
+            ));
+        }
+        let _trace = WireTrace::enable("unrelated");
+        assert!(matches!(
+            transport.send_private(&"credentials").await,
+            Err(PolyfillError::Stream {
+                kind: StreamErrorKind::ConnectionLost,
+                ..
+            })
+        ));
     }
 
     /// Force the next TCP write in this task to yield, independent of socket buffer sizes.
@@ -524,35 +566,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn retry_after_accepts_seconds_and_http_dates_only_for_retryable_handshakes() {
-        use tokio_tungstenite::tungstenite::http::Response;
-
-        let now = httpdate::parse_http_date("Wed, 01 Jan 2025 00:00:00 GMT").unwrap();
-        let delay = |status: u16, value: &str| {
+    fn only_retryable_handshakes_keep_a_valid_retry_after() {
+        let reject = |status: u16, value: &str| {
             let response = Response::builder()
                 .status(status)
                 .header("Retry-After", value)
                 .body(Some(b"untrusted response".to_vec()))
                 .unwrap();
-            retry_after(&WsError::Http(response), now)
+            handshake_error(WsError::Http(response))
         };
-        assert_eq!(delay(429, "90"), Some(Duration::from_secs(90)));
-        assert_eq!(delay(429, ""), None);
-        assert_eq!(delay(429, "  "), None);
-        assert_eq!(delay(429, "18446744073709551616"), Some(Duration::MAX));
-        assert_eq!(delay(429, "18446744073709551616x"), None);
-        for date in [
-            "Wed, 01 Jan 2025 00:01:00 GMT",
-            "Wednesday, 01-Jan-25 00:01:00 GMT",
-            "Wed Jan  1 00:01:00 2025",
-        ] {
-            assert_eq!(delay(503, date), Some(Duration::from_secs(60)), "{date}");
+        for status in [429, 503] {
+            for (value, expected) in [("90", Some(Duration::from_secs(90))), ("untrusted", None)] {
+                assert!(matches!(
+                    reject(status, value),
+                    PolyfillError::RateLimit { retry_after, .. } if retry_after == expected
+                ));
+            }
         }
-        assert_eq!(delay(403, "90"), None);
-        assert_eq!(delay(503, "Tue, 31 Dec 2024 23:59:59 GMT"), None);
-        assert_eq!(delay(503, "Wednesday, 01-Jan-25T00:01:00 GMT"), None);
-        assert_eq!(delay(429, "-1"), None);
-        assert_eq!(delay(429, "untrusted header"), None);
+        assert!(matches!(reject(403, "90"), PolyfillError::Auth { .. }));
     }
 
     #[tokio::test]

@@ -18,8 +18,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stream = CoinbaseStream::new(vec!["BTC-USD".to_string()]).with_max_depth(50); // Keep top 50 levels
 
     stream.connect().await?;
-    // Use subscribe_batch() for unauthenticated access (50ms batches)
-    // Use subscribe() for real-time updates (requires auth)
     stream.subscribe_batch().await?;
 
     println!("Subscribed to BTC-USD level2_batch channel (50ms batches)");
@@ -27,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let start = Instant::now();
     let mut update_count = 0u64;
+    let mut gap_count = 0u64;
     let mut last_print = Instant::now();
 
     while let Some(result) = stream.next().await {
@@ -87,9 +86,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 }
             },
+            // Record the gap and poll again: the stream reconnects by itself, and returns
+            // `None` once it has given up.
             Err(e) => {
-                eprintln!("Stream error: {}", e);
-                break;
+                gap_count += 1;
+                eprintln!("Feed gap: {}", e);
             },
         }
 
@@ -105,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Messages received: {}", stats.messages_received);
     println!("  Messages sent: {}", stats.messages_sent);
     println!("  Errors: {}", stats.errors);
+    println!("  Gaps: {}", gap_count);
     println!("  Reconnects: {}", stats.reconnect_count);
     println!("  Total updates: {}", update_count);
     println!(

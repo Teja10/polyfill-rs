@@ -293,25 +293,50 @@ This tells you exactly what would happen without actually placing the order. Sup
 
 ### WebSocket Streaming (The Fun Part)
 
-Public order books need no credentials. Pass asset IDs and request an initial snapshot with `true`.
-Keep polling: the market stream sends text `PING` every ten seconds and consumes text `PONG`.
-WebSocket control frames are separate from this heartbeat.
+`WsTransport` owns one socket: it answers control pings, acknowledges a peer close and never
+exposes handshake response text. You send the subscription, the text `PING` that Polymarket
+expects every ten seconds, and decode the frames. Public order books need no credentials.
 
 ```rust
-use futures::StreamExt;
-use polyfill_rs::{CloseDisposition, StreamMessage, WebSocketStream};
+use polyfill_rs::{BookMessage, CloseDisposition, RawMessage, WsTransport};
 use std::time::Duration;
 
-let mut stream = WebSocketStream::new("wss://ws-subscriptions-clob.polymarket.com/ws/market");
-let mut delay = Duration::from_secs(1);
+let mut socket = WsTransport::new("wss://ws-subscriptions-clob.polymarket.com/ws/market");
+let subscription = serde_json::json!({
+    "type": "market",
+    "assets_ids": ["token_id_1", "token_id_2"],
+    "initial_dump": true,
+    "custom_feature_enabled": true,
+});
+socket.connect().await?;
 'connect: loop {
-    stream.subscribe_public_orderbook(vec!["token_id_1".into(), "token_id_2".into()], true).await?;
-    while let Some(message) = stream.next().await {
-        match message? {
-            StreamMessage::Market { data } => {
-                println!("{:?}: {:?}", data.event_type, data.asset_id);
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    let mut open = socket.send(&subscription).await.is_ok();
+    while open {
+        let message = tokio::select! {
+            _ = heartbeat.tick() => {
+                // PONG counts as activity, so a stale socket is a dead one.
+                open = !socket.is_stale(Duration::from_secs(30))
+                    && socket.send_text("PING".into()).await.is_ok();
+                continue;
             }
-            StreamMessage::Closed { close, disposition } => match disposition {
+            message = socket.recv() => message,
+        };
+        match message {
+            Some(Ok(RawMessage::Text(text))) if text == "PONG" => {}
+            Some(Ok(RawMessage::Text(text))) => {
+                // A frame holds one event or an array of events.
+                let events: Vec<BookMessage> = if text.starts_with('[') {
+                    serde_json::from_str(&text)?
+                } else {
+                    vec![serde_json::from_str(&text)?]
+                };
+                for event in events {
+                    println!("{:?}: {:?}", event.event_type, event.asset_id);
+                }
+            }
+            Some(Ok(RawMessage::Binary(_))) => {}
+            Some(Ok(RawMessage::Close(close))) => match close.disposition() {
                 CloseDisposition::Retry => break,
                 CloseDisposition::Resolved => break 'connect,
                 CloseDisposition::Review => {
@@ -319,17 +344,16 @@ let mut delay = Duration::from_secs(1);
                     break 'connect;
                 }
             },
-            _ => {}
+            Some(Err(_)) | None => break,
         }
     }
-    tokio::time::sleep(delay).await;
-    delay = (delay * 2).min(Duration::from_secs(60));
+    socket.reconnect().await?;
 }
 ```
 
-Use a separate connection for authenticated USER subscriptions. `unsubscribe_async` takes
-asset IDs on the public socket and condition IDs on the USER socket. Removing all IDs does
-not switch channels.
+Use a separate connection for the authenticated USER channel, and send its subscription with
+`WsTransport::send_private`. It refuses to write while tungstenite's TRACE logging would print
+the credentials.
 
 ### Example: Simple Spread Trading Bot
 
@@ -408,11 +432,15 @@ The book keeps deeper levels, so they reappear when better ones are removed. A l
 
 ### WebSocket Reconnection
 
-`WebSocketStream` does not reconnect automatically. A peer close yields one `Closed`
-event, then EOF. Code 1013 suggests retry; code 1000 also suggests retry unless all
-subscribed assets resolved. The example above backs off on `Retry` or bare EOF and
-propagates connection, read and decoding errors to its caller. Discard old book state
-before processing snapshots from a new connection.
+`WsTransport::reconnect` retries up to `ReconnectConfig::max_retries` times and keeps its
+backoff between calls, so a server that accepts and then closes is not retried in a tight loop.
+The first retry is immediate; the delay resets after a connection outlives `heartbeat_timeout`.
+Discard old book state before processing snapshots from a new connection.
+`SocketClose::disposition` maps a peer close to retry, resolved or review.
+
+`CoinbaseStream` reconnects and resubscribes by itself. Each loss yields one `ConnectionLost`
+error and clears its books: record the gap and keep polling. Any other error is final, and the
+next poll returns `None`.
 
 ### Memory Usage
 
