@@ -69,13 +69,6 @@
 
 use tracing::info;
 
-// Global constants
-pub const DEFAULT_CHAIN_ID: u64 = 137; // Polygon
-pub const DEFAULT_BASE_URL: &str = "https://clob.polymarket.com";
-pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
-pub const DEFAULT_MAX_RETRIES: u32 = 3;
-pub const DEFAULT_RATE_LIMIT_RPS: u32 = 100;
-
 // Initialize logging
 pub fn init() {
     tracing_subscriber::fmt::init();
@@ -88,7 +81,6 @@ pub use crate::types::{
     ApiCredentials,
     // Additional compatibility types
     ApiKeysResponse,
-    Balance,
     BalanceAllowance,
     BalanceAsset,
     BatchMidpointRequest,
@@ -100,7 +92,6 @@ pub use crate::types::{
     CancelResponse,
     CancelScope,
     ClientConfig,
-    ClientResult,
     ClobFeeDetails,
     ClobMarketDetails,
     ClobRewardRate,
@@ -112,7 +103,6 @@ pub use crate::types::{
     FillEvent,
     Market,
     MarketOrderArgs,
-    MarketSnapshot,
     MarketsResponse,
     MidpointResponse,
     NegRiskResponse,

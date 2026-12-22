@@ -1,6 +1,6 @@
 [package]
 name = "polyfill-rs"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 authors = ["Julius Tranquilli <julius@example.com>"]
 description = "The Fastest Polymarket Client On The Market."
@@ -41,7 +41,6 @@ rust_decimal = { version = "1.36", features = ["serde-with-float"] }
 rust_decimal_macros = "1.36"
 
 # Error handling
-anyhow = "1.0"
 thiserror = "1.0"
 
 # Crypto and encoding
@@ -70,6 +69,7 @@ tokio-tungstenite = { version = "0.21", optional = true, features = ["native-tls
 log = { version = "0.4", optional = true }
 
 [dev-dependencies]
+anyhow = "1.0"
 criterion = { version = "0.5", features = ["html_reports"] }
 tokio-test = "0.4"
 mockito = "1.0"

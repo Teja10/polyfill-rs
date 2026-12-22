@@ -276,20 +276,6 @@ pub enum OrderStatus {
     Expired,
 }
 
-/// Market snapshot representing current state
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MarketSnapshot {
-    pub token_id: String,
-    pub market_id: String,
-    pub timestamp: DateTime<Utc>,
-    pub bid: Option<Decimal>,
-    pub ask: Option<Decimal>,
-    pub mid: Option<Decimal>,
-    pub spread: Option<Decimal>,
-    pub last_price: Option<Decimal>,
-    pub volume_24h: Option<Decimal>,
-}
-
 /// Order book level (price/size pair) - EXTERNAL API VERSION
 ///
 /// This is what we expose to users and serialize to JSON.
@@ -1266,40 +1252,6 @@ pub enum StreamMessage {
     MarketTrade { data: FillEvent },
 }
 
-/// Price quote response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Quote {
-    pub token_id: String,
-    pub side: Side,
-    #[serde(with = "rust_decimal::serde::float")]
-    pub price: Decimal,
-    pub timestamp: DateTime<Utc>,
-}
-
-/// Balance information
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Balance {
-    pub token_id: String,
-    pub available: Decimal,
-    pub locked: Decimal,
-    pub total: Decimal,
-}
-
-/// Performance metrics for monitoring
-#[derive(Debug, Clone)]
-pub struct Metrics {
-    pub orders_per_second: f64,
-    pub avg_latency_ms: f64,
-    pub error_rate: f64,
-    pub uptime_pct: f64,
-}
-
-// Type aliases for common patterns
-pub type TokenId = String;
-pub type OrderId = String;
-pub type MarketId = String;
-pub type ClientId = String;
-
 /// Parameters for querying open orders
 #[derive(Debug, Clone)]
 pub struct OpenOrderParams {
@@ -1684,15 +1636,10 @@ pub struct Rewards {
     pub reward_epoch: Option<Decimal>,
 }
 
-// For compatibility with reference implementation
-pub type ClientResult<T> = anyhow::Result<T>;
-
 /// Result type used throughout the client
 pub type Result<T> = std::result::Result<T, crate::errors::PolyfillError>;
 
-// Type aliases for 100% compatibility with baseline implementation
 pub type ApiCreds = ApiCredentials;
-pub type OrderArgs = OrderRequest;
 
 #[cfg(test)]
 mod tests {
