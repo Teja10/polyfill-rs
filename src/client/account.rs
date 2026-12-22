@@ -209,7 +209,8 @@ impl ClobClient {
     /// # Errors
     ///
     /// Returns a validation error for empty IDs, `.` or `..`, or characters outside
-    /// ASCII letters, digits and `-._~`. A mismatched response ID is a parse error.
+    /// ASCII letters, digits and `-._~`. Returns [`PolyfillError::Api`] with status 404 if the
+    /// account has no such order. A mismatched response ID is a parse error.
     /// Authentication, request and decoding errors propagate.
     pub async fn get_order(&self, order_id: &str) -> Result<OpenOrder> {
         // URL parsing normalizes dot segments before the request path is signed.
@@ -222,7 +223,9 @@ impl ClobClient {
         }
         let endpoint = format!("/data/order/{order_id}");
         let request = self.signed_request(Method::GET, &endpoint, None)?;
-        let order: OpenOrder = self.signed_json(request).await?;
+        // The exchange answers 200 with `null` for an order it does not know.
+        let order: Option<OpenOrder> = self.signed_json(request).await?;
+        let order = order.ok_or_else(|| PolyfillError::api(404, "Order not found"))?;
         if order.id != order_id {
             return Err(PolyfillError::parse(
                 "Mismatched order ID in response",
@@ -485,6 +488,27 @@ mod tests {
                 .create_async()
                 .await;
             assert_eq!(client.get_order(id).await.unwrap().id, id);
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_orders_are_distinct_from_corrupt_replies() {
+        let mut server = Server::new_async().await;
+        let client = reconciliation_client(&server.url());
+        for (body, unknown) in [("null", true), ("{}", false), ("", false)] {
+            let mock = server
+                .mock("GET", "/data/order/a")
+                .with_body(body)
+                .create_async()
+                .await;
+            let error = client.get_order("a").await.unwrap_err();
+            assert!(!error.is_retryable());
+            match error {
+                PolyfillError::Api { status: 404, .. } => assert!(unknown, "{body}"),
+                PolyfillError::Parse { .. } => assert!(!unknown, "{body}"),
+                other => panic!("{body}: {other:?}"),
+            }
             mock.assert_async().await;
         }
     }

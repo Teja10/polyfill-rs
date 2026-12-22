@@ -12,8 +12,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 /// Lowercase text of the documented errors that do not prove a refusal: the exchange already has
-/// the order, an internal failure replaced the original status, or the order's state is unknown.
-const UNPROVEN_REFUSALS: [&str; 3] = ["duplicated", "context canceled", "could not process order"];
+/// the order, holds it for a delayed match, lost its state, or hid the original status.
+const UNPROVEN_REFUSALS: [&str; 4] = [
+    "duplicated",
+    "order match delayed",
+    "could not process order",
+    "context canceled",
+];
 
 /// Decide what the reply to `POST /order` proves about the order signed as `id`.
 ///
@@ -33,8 +38,8 @@ fn classify_submission(id: &str, status: u16, body: &[u8]) -> Submission {
         error: Option<String>,
     }
 
-    let unknown = |reason| Submission::Unknown(PolyfillError::parse(reason, None));
     let raw = || String::from_utf8_lossy(body).into_owned();
+    let unknown = || Submission::Unknown(PolyfillError::api(status, raw()));
     let refused = |reason: Option<String>| {
         let reason = reason.filter(|text| !text.is_empty()).unwrap_or_else(raw);
         let folded = reason.to_ascii_lowercase();
@@ -47,21 +52,24 @@ fn classify_submission(id: &str, status: u16, body: &[u8]) -> Submission {
     };
     let reply = serde_json::from_slice::<Reply>(body);
     match (status, reply) {
-        (200..=299, Ok(reply)) if reply.order_id.as_deref() == Some(id) => {
-            match (reply.success, reply.status.as_deref()) {
-                // A refusal does not name an order, so this reply contradicts itself.
-                (Some(false), _) => Submission::Unknown(PolyfillError::api(status, raw())),
-                (_, Some("live")) => Submission::Accepted(PlacementStatus::Live),
-                (_, Some("matched")) => Submission::Accepted(PlacementStatus::Matched),
-                (_, Some("delayed")) => Submission::Accepted(PlacementStatus::Delayed),
-                _ => unknown("Order response has no documented placement status"),
+        (200..=299, Ok(reply)) => {
+            let names_order = reply.order_id.as_deref() == Some(id);
+            match (names_order, reply.success, reply.status.as_deref()) {
+                (false, Some(false), _) => refused(reply.error_msg),
+                // A refusal that names the order contradicts itself.
+                (false, _, _) | (true, Some(false), _) => unknown(),
+                (true, _, Some("live")) => Submission::Accepted(PlacementStatus::Live),
+                (true, _, Some("matched")) => Submission::Accepted(PlacementStatus::Matched),
+                (true, _, Some("delayed")) => Submission::Accepted(PlacementStatus::Delayed),
+                (true, _, _) => unknown(),
             }
         },
-        (200..=299, Ok(reply)) if reply.success == Some(false) => refused(reply.error_msg),
-        (200..=299, _) => unknown("Order response does not name the signed order"),
-        (400..=407 | 409..=499, reply) => refused(reply.ok().and_then(|reply| reply.error)),
+        // The exchange answers 404 for any error containing "not found", whatever its cause.
+        (400..=403 | 405..=407 | 409..=499, reply) => {
+            refused(reply.ok().and_then(|reply| reply.error))
+        },
         // Timeouts, server errors and redirects do not say whether the order was placed.
-        _ => Submission::Unknown(PolyfillError::api(status, raw())),
+        _ => unknown(),
     }
 }
 
@@ -381,6 +389,11 @@ mod tests {
                 Some(Ok(PlacementStatus::Delayed)),
             ),
             (200, r#"{"orderID":"id","status":"unmatched"}"#, None),
+            (
+                200,
+                r#"{"success":true,"orderID":"id","status":"canceled","errorMsg":"no"}"#,
+                None,
+            ),
             (200, r#"{"orderID":"id"}"#, None),
             (200, r#"{"orderID":"other","status":"live"}"#, None),
             (
@@ -410,6 +423,11 @@ mod tests {
             ),
             (
                 200,
+                r#"{"success":false,"errorMsg":"order match delayed due to market conditions"}"#,
+                None,
+            ),
+            (
+                200,
                 r#"{"success":"false","orderID":"id","status":"live"}"#,
                 None,
             ),
@@ -420,6 +438,17 @@ mod tests {
             (400, r#"{"error":"Context Canceled"}"#, None),
             (400, "context canceled", None),
             (422, r#"{"error":"could not process order"}"#, None),
+            (
+                400,
+                r#"{"error":"order match delayed due to market conditions"}"#,
+                None,
+            ),
+            (
+                400,
+                r#"{"error":"order expired while held for the market's taker delay"}"#,
+                Some(Err("order expired while held for the market's taker delay")),
+            ),
+            (404, r#"{"error":"market not found"}"#, None),
             (401, "plain text", Some(Err("plain text"))),
             (408, r#"{"error":"no"}"#, None),
             (425, "", Some(Err(""))),
@@ -435,8 +464,20 @@ mod tests {
                     message,
                     ..
                 }) if *refusal == status => Some(Err(message.as_str())),
-                Submission::Rejected(error) => panic!("{status} {body}: {error:?}"),
-                Submission::Unknown(_) => None,
+                // The reply is the only evidence of what happened, so its text must survive.
+                Submission::Unknown(PolyfillError::Api {
+                    status: actual,
+                    message,
+                    ..
+                }) if *actual == status
+                    && body.contains(message.as_str())
+                    && message.is_empty() == body.is_empty() =>
+                {
+                    None
+                },
+                Submission::Rejected(error) | Submission::Unknown(error) => {
+                    panic!("{status} {body}: {error:?}")
+                },
             };
             assert_eq!(actual, expected, "{status} {body}");
         }
@@ -471,6 +512,32 @@ mod tests {
             error,
             PolyfillError::Api { status: 425, message, retry_after: Some(delay) }
                 if message == "restarting, [redacted]" && delay == Duration::from_secs(7)
+        ));
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn unrecognized_replies_keep_their_redacted_text() {
+        let mut server = Server::new_async().await;
+        let client = reconciliation_client(&server.url());
+        let order = limit_order(&client, Side::SELL);
+        let reply = |detail: &str| {
+            json!({
+                "success": true, "orderID": order.id(), "status": "canceled",
+                "errorMsg": format!("order couldn't be fully filled for {detail}")
+            })
+            .to_string()
+        };
+        let mock = server
+            .mock("POST", "/order")
+            .with_body(reply("fixture"))
+            .create_async()
+            .await;
+        let submission = client.submit(&order, POST_ONLY).await.unwrap();
+        assert!(matches!(
+            submission,
+            Submission::Unknown(PolyfillError::Api { status: 200, message, .. })
+                if message == reply("[redacted]")
         ));
         mock.assert_async().await;
     }
