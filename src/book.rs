@@ -176,13 +176,6 @@ impl OrderBook {
     ///
     /// PERFORMANCE: Now uses fast internal calculations, only converts to Decimal at the end
     pub fn mid_price(&self) -> Option<Decimal> {
-        // BEFORE (slow, ~80ns):
-        // math::mid_price(
-        //     self.best_bid()?.price,
-        //     self.best_ask()?.price,
-        // )
-
-        // AFTER (fast, ~3ns):
         let (best_bid_ticks, best_ask_ticks) = self.best_prices_fast()?;
         let mid_ticks = math::mid_price_fast(best_bid_ticks, best_ask_ticks)?;
         Some(price_to_decimal(mid_ticks))
@@ -722,7 +715,6 @@ pub struct BookAnalytics {
     pub spread: Option<Decimal>,     // Current spread (ask - bid)
     pub spread_pct: Option<Decimal>, // Spread as percentage
     pub mid_price: Option<Decimal>,  // Current mid price
-    pub volatility: Option<Decimal>, // Price volatility (if calculated)
 }
 
 impl OrderBook {
@@ -747,17 +739,7 @@ impl OrderBook {
             spread: self.spread(),
             spread_pct: self.spread_pct(),
             mid_price: self.mid_price(),
-            volatility: self.calculate_volatility(),
         }
-    }
-
-    /// Calculate price volatility (simplified)
-    /// This is a placeholder - real volatility needs historical price data
-    fn calculate_volatility(&self) -> Option<Decimal> {
-        // This is a simplified volatility calculation
-        // In a real implementation, you'd want to track price history over time
-        // and calculate standard deviation of price changes
-        None
     }
 }
 

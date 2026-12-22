@@ -7,7 +7,6 @@
 //! - Trade execution and fill processing
 //! - Utility functions and mathematical operations
 //! - Error handling and retry logic
-//! - Rate limiting and performance optimizations
 
 use polyfill_rs::{
     // Order book management
@@ -22,7 +21,7 @@ use polyfill_rs::{
     types::{FillEvent, MarketOrderRequest, OrderDelta, OrderRequest},
 
     // Utility functions
-    utils::{address, math, rate_limit, retry, time, url},
+    utils::{math, retry, time},
 
     // Core client types
     ClobClient,
@@ -50,8 +49,6 @@ pub struct PolyfillDemo {
     fill_engine: FillEngine,
     /// Fill processor for handling fills
     fill_processor: FillProcessor,
-    /// Rate limiter
-    rate_limiter: rate_limit::TokenBucket,
     /// Statistics
     stats: DemoStats,
 }
@@ -91,23 +88,19 @@ impl PolyfillDemo {
 
         // Create fill engine
         let fill_engine = FillEngine::new(
-            dec!(1.0), // Min fill size
-            dec!(2.0), // Max slippage 2%
-            5,         // 5 bps simulation fee
+            dec!(1.0),  // Min fill size
+            dec!(0.02), // Max slippage 2%
+            5,          // 5 bps simulation fee
         );
 
         // Create fill processor
         let fill_processor = FillProcessor::new(1000);
-
-        // Create rate limiter (100 requests per second)
-        let rate_limiter = rate_limit::TokenBucket::new(100, 100);
 
         Ok(Self {
             client,
             book_manager,
             fill_engine,
             fill_processor,
-            rate_limiter,
             stats: DemoStats::default(),
         })
     }
@@ -355,7 +348,7 @@ impl PolyfillDemo {
             token_id: "12345".to_string(),
             side: Side::BUY,
             amount: dec!(50.0),
-            slippage_tolerance: Some(dec!(2.0)),
+            slippage_tolerance: Some(dec!(0.02)),
             client_id: Some("demo_market_buy".to_string()),
         };
 
@@ -411,54 +404,21 @@ impl PolyfillDemo {
         info!("  Current timestamp (millis): {}", time::now_millis());
         info!("  Current timestamp (micros): {}", time::now_micros());
 
-        // Math utilities
+        // Math utilities use integer ticks and size units of 0.0001
         info!("Math utilities:");
-        let price = dec!(0.7534);
-        let tick_size = dec!(0.01);
-        let rounded_price = math::round_to_tick(price, tick_size);
         info!(
-            "  Price: {}, Tick size: {}, Rounded: {}",
-            price, tick_size, rounded_price
+            "  0.7534 rounded to a 0.01 tick: {} ticks",
+            math::round_to_tick_fast(7534, 100)
         );
-
-        let notional = math::notional(price, dec!(100.0));
-        info!("  Notional value: {}", notional);
-
-        let spread_pct = math::spread_pct(dec!(0.75), dec!(0.76));
-        info!("  Spread percentage: {:?}", spread_pct);
-
-        let mid_price = math::mid_price(dec!(0.75), dec!(0.76));
-        info!("  Mid price: {:?}", mid_price);
-
-        // Address utilities
-        info!("Address utilities:");
-        let address = "0x1234567890123456789012345678901234567890";
-        match address::parse_address(address) {
-            Ok(addr) => info!("  Parsed address: {:?}", addr),
-            Err(e) => error!("  Failed to parse address: {}", e),
-        }
-
-        let token_id = "12345";
-        match address::validate_token_id(token_id) {
-            Ok(_) => info!("  Valid token ID: {}", token_id),
-            Err(e) => error!("  Invalid token ID: {}", e),
-        }
-
-        // URL utilities
-        info!("URL utilities:");
-        let endpoint = url::build_endpoint("https://api.example.com", "/v1/orders")?;
-        info!("  Built endpoint: {}", endpoint);
-
-        // Rate limiting
-        info!("Rate limiting:");
-        for i in 0..5 {
-            let allowed = self.rate_limiter.try_consume();
-            info!(
-                "  Request {}: {}",
-                i + 1,
-                if allowed { "ALLOWED" } else { "RATE LIMITED" }
-            );
-        }
+        info!(
+            "  Notional value of 100 shares: {} units",
+            math::notional_fast(7534, 1_000_000)
+        );
+        info!(
+            "  Spread: {:?} basis points",
+            math::spread_pct_fast(7500, 7600)
+        );
+        info!("  Mid price: {:?} ticks", math::mid_price_fast(7500, 7600));
 
         Ok(())
     }

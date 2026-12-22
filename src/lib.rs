@@ -6,7 +6,7 @@
 //! - **Real-time market data streaming** with WebSocket support
 //! - **Trade execution simulation** with slippage protection
 //! - **Comprehensive error handling** with specific error types
-//! - **Rate limiting and retry logic** for robust API interactions
+//! - **Retry logic** for robust API interactions
 //! - **Ethereum integration** with EIP-712 signing support
 //! - **Benchmarking tools** for performance analysis
 //!
@@ -145,7 +145,7 @@ pub use crate::transport::{RawMessage, WsTransport};
 pub use crate::fees::{calculate_fee, FeeRole};
 
 // Re-export utilities
-pub use crate::utils::{math, rate_limit, retry, time, url};
+pub use crate::utils::{math, retry, time};
 
 // Module declarations
 pub mod auth;

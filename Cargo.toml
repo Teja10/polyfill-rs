@@ -5,11 +5,13 @@ edition = "2021"
 authors = ["Julius Tranquilli <julius@example.com>"]
 description = "The Fastest Polymarket Client On The Market."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/floor-licker/polyfill-rs"
+repository = "https://github.com/Teja10/polyfill-rs"
 readme = "README.md"
 keywords = ["polymarket", "trading", "hft", "crypto", "prediction-markets"]
 categories = ["api-bindings", "network-programming", "finance"]
-documentation = "https://docs.rs/polyfill-rs"
+documentation = "https://github.com/Teja10/polyfill-rs"
+# The `polyfill-rs` on crates.io is the upstream project.
+publish = false
 
 [dependencies]
 # Async runtime and futures
@@ -17,7 +19,7 @@ tokio = { version = "1.41", features = ["full"] }
 futures = "0.3"
 
 # HTTP client
-reqwest = { version = "0.12.24", features = ["json", "stream", "gzip"] }
+reqwest = { version = "0.12.24", features = ["json", "gzip"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -27,7 +29,7 @@ simd-json = "0.13"
 
 # Ethereum and crypto
 alloy-primitives = "0.8.26"
-alloy-sol-types = { version = "0.8.26", features = ["eip712-serde", "json"] }
+alloy-sol-types = { version = "0.8.26", features = ["eip712-serde"] }
 alloy-signer = { version = "0.7", features = ["eip712"] }
 alloy-signer-local = { version = "0.7", features = ["eip712"] }
 
@@ -53,7 +55,7 @@ chrono = { version = "0.4", features = ["serde"] }
 httpdate = "1"
 
 # Utilities
-uuid = { version = "1.0", features = ["v4", "serde"] }
+uuid = { version = "1.0", features = ["v4"] }
 url = "2.5"
 rand = "0.8"
 
