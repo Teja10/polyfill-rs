@@ -341,17 +341,16 @@ impl CoinbaseStream {
             return false;
         };
         let deadline = Instant::from_std(deadline);
-        if Instant::now() >= deadline {
-            return true;
-        }
         let timer = self
             .idle_timer
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-        if timer.as_mut().poll(cx).is_pending() {
-            return false;
+        while Instant::now() < deadline {
+            if timer.as_mut().poll(cx).is_pending() {
+                return false;
+            }
+            timer.as_mut().reset(deadline);
         }
-        timer.as_mut().reset(deadline);
-        timer.as_mut().poll(cx).is_ready()
+        true
     }
 }
 
@@ -380,11 +379,7 @@ impl Stream for CoinbaseStream {
                 warn!("Coinbase heartbeat timed out");
                 return Poll::Ready(Some(Err(self.lose_connection())));
             }
-            let received = {
-                let mut recv = std::pin::pin!(self.transport.recv());
-                recv.as_mut().poll(cx)
-            };
-            let Poll::Ready(received) = received else {
+            let Poll::Ready(received) = std::pin::pin!(self.transport.recv()).poll(cx) else {
                 // Do not disconnect: the transport still owns the close and its deadline.
                 if self.transport.is_closing() {
                     self.books.clear();
@@ -418,10 +413,13 @@ impl Stream for CoinbaseStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::tests::{accept, backpressure_close, reject_upgrade, run};
+    use crate::types::SocketClose;
     use futures::{SinkExt, StreamExt};
     use std::time::Duration;
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::tungstenite::Message as Frame;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{tungstenite::Message as Frame, WebSocketStream};
 
     const BTC: &str = "BTC-USD";
     const SNAPSHOT: &str = r#"{"type":"snapshot","product_id":"BTC-USD",
@@ -608,39 +606,68 @@ mod tests {
         assert!(stream.book(BTC).is_some());
 
         let malformed = EMPTY.replace("2026-01-01T00:00:01Z", "invalid");
-        assert!(matches!(
-            stream.handle_message(malformed.into_bytes(), later),
-            Err(PolyfillError::Stream {
-                kind: StreamErrorKind::ConnectionLost,
-                ..
-            })
-        ));
+        let result = stream.handle_message(malformed.into_bytes(), later);
+        assert!(is_loss(result.transpose()));
         assert!(matches!(stream.spot(BTC), SpotState::Gap));
         assert!(stream.books.is_empty());
     }
 
-    #[tokio::test]
-    async fn explicit_connect_denial_does_not_start_a_reconnect_on_poll() {
+    fn is_loss(item: Option<Result<Message>>) -> bool {
+        matches!(
+            item,
+            Some(Err(PolyfillError::Stream {
+                kind: StreamErrorKind::ConnectionLost,
+                ..
+            }))
+        )
+    }
+
+    fn is_snapshot(item: Option<Result<Message>>) -> bool {
+        matches!(item, Some(Ok(Message::Snapshot(_))))
+    }
+
+    /// An unconnected stream and the local server it will connect to.
+    async fn local() -> (TcpListener, CoinbaseStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
-        let (_, result) = tokio::join!(
-            crate::transport::tests::reject_upgrade(&listener, 401, 60),
-            stream.subscribe_batch()
-        );
+        let stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
+        (listener, stream)
+    }
+
+    /// Assert that `stream` yields nothing and makes its next attempt only after `wait`.
+    async fn assert_retry_waits(
+        stream: &mut CoinbaseStream,
+        listener: &TcpListener,
+        wait: Duration,
+    ) {
+        tokio::time::pause();
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            _ = listener.accept() => panic!("retried before {wait:?}"),
+            _ = tokio::time::sleep(wait - Duration::from_secs(1)) => {},
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::select! {
+            result = stream.next() => panic!("retry finished early: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), listener.accept()) => {
+                result.unwrap().unwrap();
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_connect_denial_does_not_start_a_reconnect_on_poll() {
+        let (listener, mut stream) = local().await;
+        let result = run(reject_upgrade(&listener, 401, 60), stream.subscribe_batch()).await;
         assert!(matches!(result, Err(PolyfillError::Auth { .. })));
         assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
     async fn explicit_subscription_throttle_stops_polling_until_explicit_retry() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
-        let (_, result) = tokio::join!(
-            crate::transport::tests::reject_upgrade(&listener, 429, 60),
-            stream.subscribe_batch()
-        );
+        let (listener, mut stream) = local().await;
+        let result = run(reject_upgrade(&listener, 429, 60), stream.subscribe_batch()).await;
         assert!(matches!(
             result,
             Err(PolyfillError::RateLimit {
@@ -652,8 +679,6 @@ mod tests {
     }
 
     async fn throttle_until_client_disconnects(listener: &TcpListener) {
-        use tokio::io::AsyncWriteExt;
-
         let (mut socket, _) = listener.accept().await.unwrap();
         socket.readable().await.unwrap();
         let response = b"HTTP/1.1 429 Too Many Requests\r\n\
@@ -668,22 +693,13 @@ mod tests {
 
     #[tokio::test]
     async fn reconfiguration_preserves_automatic_retry_after() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
-            ReconnectConfig {
-                max_retries: 2,
-                base_delay: Duration::ZERO,
-                ..ReconnectConfig::default()
-            },
-        );
-        assert!(matches!(
-            stream.next().await,
-            Some(Err(PolyfillError::Stream {
-                kind: StreamErrorKind::ConnectionLost,
-                ..
-            }))
-        ));
+        let (listener, stream) = local().await;
+        let mut stream = stream.with_reconnect_config(ReconnectConfig {
+            max_retries: 2,
+            base_delay: Duration::ZERO,
+            ..ReconnectConfig::default()
+        });
+        assert!(is_loss(stream.next().await));
         let server = throttle_until_client_disconnects(&listener);
         tokio::select! {
             result = stream.next() => panic!("retry finished early: {result:?}"),
@@ -693,38 +709,21 @@ mod tests {
             max_retries: 0,
             ..ReconnectConfig::default()
         });
-        tokio::time::pause();
-        tokio::select! {
-            result = stream.next() => panic!("retry finished early: {result:?}"),
-            _ = listener.accept() => panic!("retried before Retry-After"),
-            _ = tokio::time::sleep(Duration::from_secs(59)) => {},
-        }
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::time::resume();
-        tokio::select! {
-            result = stream.next() => panic!("retry finished early: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(3), listener.accept()) => {
-                result.unwrap().unwrap();
-            },
-        }
+        assert_retry_waits(&mut stream, &listener, Duration::from_secs(60)).await;
     }
 
     #[tokio::test]
     async fn early_closes_yield_one_error_each_and_delay_the_second_retry() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (listener, stream) = local().await;
         // Longer than the test timeout, so waiting before the first retry would fail.
         let base_delay = Duration::from_secs(30);
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
-            ReconnectConfig {
-                base_delay,
-                ..ReconnectConfig::default()
-            },
-        );
+        let mut stream = stream.with_reconnect_config(ReconnectConfig {
+            base_delay,
+            ..ReconnectConfig::default()
+        });
         let server = async {
             for _ in 0..2 {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let mut peer = accept(&listener).await;
                 peer.next().await.unwrap().unwrap();
                 peer.close(None).await.unwrap();
                 assert_eq!(peer.next().await.unwrap().unwrap(), Frame::Close(None));
@@ -733,64 +732,29 @@ mod tests {
         let client = async {
             stream.subscribe_batch().await.unwrap();
             for reconnects in 0..2 {
-                assert!(matches!(
-                    stream.next().await,
-                    Some(Err(PolyfillError::Stream {
-                        kind: StreamErrorKind::ConnectionLost,
-                        ..
-                    }))
-                ));
+                assert!(is_loss(stream.next().await));
                 assert_eq!(stream.get_stats().reconnect_count, reconnects);
             }
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
 
-        tokio::time::pause();
-        tokio::select! {
-            result = stream.next() => panic!("retry finished early: {result:?}"),
-            _ = listener.accept() => panic!("retried before base_delay"),
-            _ = tokio::time::sleep(base_delay - Duration::from_secs(1)) => {},
-        }
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::time::resume();
-        tokio::select! {
-            result = stream.next() => panic!("retry finished early: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(3), listener.accept()) => {
-                result.unwrap().unwrap();
-            },
-        }
+        assert_retry_waits(&mut stream, &listener, base_delay).await;
     }
 
     #[tokio::test]
     async fn exhausted_reconnect_returns_the_rate_limit_and_ends() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
-            ReconnectConfig {
-                max_retries: 1,
-                ..ReconnectConfig::default()
-            },
-        );
+        let (listener, stream) = local().await;
+        let mut stream = stream.with_reconnect_config(ReconnectConfig {
+            max_retries: 1,
+            ..ReconnectConfig::default()
+        });
         stream
             .handle_message(SNAPSHOT.into(), DateTime::UNIX_EPOCH)
             .unwrap();
-        assert!(matches!(
-            stream.next().await,
-            Some(Err(PolyfillError::Stream {
-                kind: StreamErrorKind::ConnectionLost,
-                ..
-            }))
-        ));
+        assert!(is_loss(stream.next().await));
         assert!(stream.books.is_empty());
         assert!(matches!(stream.spot(BTC), SpotState::Gap));
-        let (_, result) = tokio::join!(
-            crate::transport::tests::reject_upgrade(&listener, 429, 60),
-            stream.next()
-        );
+        let result = run(reject_upgrade(&listener, 429, 60), stream.next()).await;
         assert!(matches!(
             result,
             Some(Err(PolyfillError::RateLimit {
@@ -803,38 +767,25 @@ mod tests {
 
     #[tokio::test]
     async fn first_subscription_reuses_the_explicit_socket() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (listener, mut stream) = local().await;
         let server = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut peer = accept(&listener).await;
             peer.next().await.unwrap().unwrap();
             peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
         };
         let client = async {
-            let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
             stream.connect().await.unwrap();
             stream.subscribe_batch().await.unwrap();
-            assert!(matches!(
-                stream.next().await,
-                Some(Ok(Message::Snapshot(_)))
-            ));
+            assert!(is_snapshot(stream.next().await));
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 
     #[tokio::test]
     async fn rejected_product_ends_once_and_discards_both_books() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
+        let (listener, mut stream) = local().await;
         let server = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut peer = accept(&listener).await;
             peer.next().await.unwrap().unwrap();
             peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
             let denial = serde_json::json!({
@@ -844,10 +795,7 @@ mod tests {
         };
         let client = async {
             stream.subscribe_batch().await.unwrap();
-            assert!(matches!(
-                stream.next().await,
-                Some(Ok(Message::Snapshot(_)))
-            ));
+            assert!(is_snapshot(stream.next().await));
             let error = stream.next().await.unwrap().unwrap_err();
             assert!(!format!("{error:?}").contains("untrusted"));
             assert!(matches!(
@@ -862,31 +810,15 @@ mod tests {
             assert!(matches!(stream.spot(BTC), SpotState::Gap));
             assert!(stream.next().await.is_none());
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 
-    async fn stream_with_snapshot() -> (
-        CoinbaseStream,
-        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
-        let (connected, mut peer) = tokio::join!(stream.connect(), async {
-            let (socket, _) = listener.accept().await.unwrap();
-            tokio_tungstenite::accept_async(socket).await.unwrap()
-        });
+    async fn stream_with_snapshot() -> (CoinbaseStream, WebSocketStream<TcpStream>) {
+        let (listener, mut stream) = local().await;
+        let (connected, mut peer) = tokio::join!(stream.connect(), accept(&listener));
         connected.unwrap();
         peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
-        assert!(matches!(
-            stream.next().await,
-            Some(Ok(Message::Snapshot(_)))
-        ));
-
+        assert!(is_snapshot(stream.next().await));
         assert!(stream.has_snapshot(BTC));
         assert!(matches!(stream.spot(BTC), SpotState::Live(_)));
         (stream, peer)
@@ -895,27 +827,18 @@ mod tests {
     #[tokio::test]
     async fn pending_close_invalidates_both_books_before_acknowledgement() {
         let (mut stream, _peer) = stream_with_snapshot().await;
-        crate::transport::tests::backpressure_close(
-            &mut stream.transport,
-            crate::types::SocketClose {
-                code: Some(1000),
-                reason: String::new(),
-            },
-        )
-        .await;
+        let close = SocketClose {
+            code: Some(1000),
+            reason: String::new(),
+        };
+        backpressure_close(&mut stream.transport, close).await;
         assert!(futures::poll!(stream.next()).is_pending());
         assert!(stream.transport.is_closing());
         assert!(stream.books.is_empty());
         assert!(matches!(stream.spot(BTC), SpotState::Gap));
 
         tokio::task::yield_now().await;
-        assert!(matches!(
-            stream.next().await,
-            Some(Err(PolyfillError::Stream {
-                kind: StreamErrorKind::ConnectionLost,
-                ..
-            }))
-        ));
+        assert!(is_loss(stream.next().await));
         assert!(!stream.transport.is_closing());
     }
 
@@ -935,34 +858,19 @@ mod tests {
             stream.idle_timer.as_ref().unwrap().deadline(),
             last + heartbeat_timeout
         );
-        assert!(matches!(
-            stream.next().await,
-            Some(Err(PolyfillError::Stream {
-                kind: StreamErrorKind::ConnectionLost,
-                ..
-            }))
-        ));
+        assert!(is_loss(stream.next().await));
         assert!(matches!(stream.spot(BTC), SpotState::Gap));
         assert!(stream.books.is_empty());
     }
 
     #[tokio::test]
     async fn reconnect_applies_configuration_changed_after_gap_to_next_cycle() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]).with_reconnect_config(
-            ReconnectConfig {
-                max_retries: 1,
-                ..ReconnectConfig::default()
-            },
-        );
-        assert!(matches!(
-            stream.next().await,
-            Some(Err(PolyfillError::Stream {
-                kind: StreamErrorKind::ConnectionLost,
-                ..
-            }))
-        ));
+        let (listener, stream) = local().await;
+        let mut stream = stream.with_reconnect_config(ReconnectConfig {
+            max_retries: 1,
+            ..ReconnectConfig::default()
+        });
+        assert!(is_loss(stream.next().await));
 
         let heartbeat_timeout = Duration::from_secs(5);
         stream = stream.with_reconnect_config(ReconnectConfig {
@@ -971,27 +879,17 @@ mod tests {
             ..ReconnectConfig::default()
         });
         let server = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut peer = accept(&listener).await;
             peer.next().await.unwrap().unwrap();
             peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
         };
         let client = async {
-            assert!(matches!(
-                stream.next().await,
-                Some(Ok(Message::Snapshot(_)))
-            ));
+            assert!(is_snapshot(stream.next().await));
             assert_eq!(
                 stream.transport.reconnect_config().heartbeat_timeout,
                 heartbeat_timeout
             );
-            assert!(matches!(
-                stream.next().await,
-                Some(Err(PolyfillError::Stream {
-                    kind: StreamErrorKind::ConnectionLost,
-                    ..
-                }))
-            ));
+            assert!(is_loss(stream.next().await));
             assert!(matches!(
                 stream.next().await,
                 Some(Err(PolyfillError::Stream {
@@ -1001,21 +899,15 @@ mod tests {
             ));
             assert!(stream.next().await.is_none());
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 
     #[tokio::test]
     async fn reconnect_replays_channels_and_waits_for_snapshot() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (listener, mut stream) = local().await;
         let server = async {
             for reconnect in [false, true] {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let mut ws = accept(&listener).await;
                 let request = ws.next().await.unwrap().unwrap().into_text().unwrap();
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&request).unwrap(),
@@ -1036,21 +928,11 @@ mod tests {
             }
         };
         let client = async {
-            let mut stream = CoinbaseStream::with_url(&url, vec![BTC.into()]);
             stream.subscribe_batch().await.unwrap();
             assert!(matches!(stream.spot(BTC), SpotState::Gap));
-            assert!(matches!(
-                stream.next().await,
-                Some(Ok(Message::Snapshot(_)))
-            ));
+            assert!(is_snapshot(stream.next().await));
             let first = live(&stream).snapshot_id;
-            assert!(matches!(
-                stream.next().await,
-                Some(Err(PolyfillError::Stream {
-                    kind: StreamErrorKind::ConnectionLost,
-                    ..
-                }))
-            ));
+            assert!(is_loss(stream.next().await));
             assert!(matches!(stream.spot(BTC), SpotState::Gap));
             assert!(stream.books.is_empty());
             assert!(matches!(
@@ -1060,17 +942,10 @@ mod tests {
             assert!(matches!(stream.spot(BTC), SpotState::Gap));
             assert!(stream.book(BTC).is_none());
             assert!(stream.books.is_empty());
-            assert!(matches!(
-                stream.next().await,
-                Some(Ok(Message::Snapshot(_)))
-            ));
+            assert!(is_snapshot(stream.next().await));
             assert_ne!(live(&stream).snapshot_id, first);
             assert_eq!(live(&stream).bid.size, Decimal::new(1, 8));
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 }

@@ -3,10 +3,12 @@
 //! Fast parsing of Coinbase WebSocket messages using SIMD-accelerated JSON
 //! parsing when available, with serde_json fallback.
 
-use crate::coinbase::types::*;
+use crate::coinbase::types::{Heartbeat, Message};
+use crate::decode::fast_parse::parse_json_fast;
 use crate::errors::{PolyfillError, Result};
 use crate::types::{decimal_to_qty, Qty, Side};
 use rust_decimal::Decimal;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 fn parse_decimal(value: &str) -> Result<Decimal> {
@@ -45,17 +47,12 @@ pub fn parse_side(s: &str) -> Result<Side> {
 /// Uses SIMD-accelerated parsing when available via simd_json,
 /// falls back to serde_json for compatibility
 pub fn parse_message(bytes: &mut [u8]) -> Result<Message> {
-    // Try SIMD parsing first (2-3x faster)
-    let value: Value = match simd_json::serde::from_slice(bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            // Fallback to serde_json
-            serde_json::from_slice(bytes)
-                .map_err(|e| PolyfillError::parse(format!("JSON parse error: {}", e), None))?
-        },
-    };
+    parse_message_value(parse_json_fast(bytes)?)
+}
 
-    parse_message_value(value)
+fn decode<T: DeserializeOwned>(name: &str, value: Value) -> Result<T> {
+    serde_json::from_value(value)
+        .map_err(|e| PolyfillError::parse(format!("Invalid {name}: {e}"), None))
 }
 
 /// Parse from a JSON Value (useful when message is already parsed)
@@ -66,36 +63,12 @@ pub fn parse_message_value(value: Value) -> Result<Message> {
         .ok_or_else(|| PolyfillError::parse("Missing 'type' field", None))?;
 
     match type_str {
-        "snapshot" => {
-            let snapshot: Snapshot = serde_json::from_value(value)
-                .map_err(|e| PolyfillError::parse(format!("Invalid snapshot: {}", e), None))?;
-            Ok(Message::Snapshot(snapshot))
-        },
-        "l2update" => {
-            let update: L2Update = serde_json::from_value(value)
-                .map_err(|e| PolyfillError::parse(format!("Invalid l2update: {}", e), None))?;
-            Ok(Message::L2Update(update))
-        },
-        "heartbeat" => {
-            let heartbeat: Heartbeat = serde_json::from_value(value)
-                .map_err(|e| PolyfillError::parse(format!("Invalid heartbeat: {}", e), None))?;
-            Ok(Message::Heartbeat(heartbeat))
-        },
-        "subscriptions" => {
-            let subs: Subscriptions = serde_json::from_value(value)
-                .map_err(|e| PolyfillError::parse(format!("Invalid subscriptions: {}", e), None))?;
-            Ok(Message::Subscriptions(subs))
-        },
-        "match" | "last_match" => {
-            let m: Match = serde_json::from_value(value)
-                .map_err(|e| PolyfillError::parse(format!("Invalid match: {}", e), None))?;
-            Ok(Message::Match(m))
-        },
-        "error" => {
-            let err: ErrorMessage = serde_json::from_value(value)
-                .map_err(|e| PolyfillError::parse(format!("Invalid error message: {}", e), None))?;
-            Ok(Message::Error(err))
-        },
+        "snapshot" => decode("snapshot", value).map(Message::Snapshot),
+        "l2update" => decode("l2update", value).map(Message::L2Update),
+        "heartbeat" => decode("heartbeat", value).map(Message::Heartbeat),
+        "subscriptions" => decode("subscriptions", value).map(Message::Subscriptions),
+        "match" | "last_match" => decode("match", value).map(Message::Match),
+        "error" => decode("error message", value).map(Message::Error),
         _ => {
             // Unknown message type - treat as heartbeat to avoid breaking
             Ok(Message::Heartbeat(Heartbeat {

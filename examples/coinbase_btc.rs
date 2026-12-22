@@ -30,62 +30,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Some(result) = stream.next().await {
         match result {
-            Ok(msg) => {
-                match msg {
-                    Message::Snapshot(snapshot) => {
+            Ok(Message::Snapshot(snapshot)) => {
+                println!(
+                    "Received snapshot: {} bids, {} asks",
+                    snapshot.bids.len(),
+                    snapshot.asks.len()
+                );
+            },
+            Ok(Message::L2Update(_)) => {
+                update_count += 1;
+
+                // Print orderbook state every second
+                if last_print.elapsed().as_secs() >= 1 {
+                    let quote = stream
+                        .book("BTC-USD")
+                        .and_then(|book| book.best_bid().zip(book.best_ask()));
+                    if let Some((bid, ask)) = quote {
+                        let spread = ask.price - bid.price;
+                        let spread_bps = (spread / bid.price) * rust_decimal::Decimal::from(10000);
+
                         println!(
-                            "Received snapshot: {} bids, {} asks",
-                            snapshot.bids.len(),
-                            snapshot.asks.len()
+                            "BTC-USD | Bid: ${:.2} ({:.4}) | Ask: ${:.2} ({:.4}) | Spread: ${:.2} ({:.1} bps) | Updates: {} | Rate: {:.0}/s",
+                            bid.price,
+                            bid.size,
+                            ask.price,
+                            ask.size,
+                            spread,
+                            spread_bps,
+                            update_count,
+                            update_count as f64 / start.elapsed().as_secs_f64()
                         );
-                    },
-                    Message::L2Update(_) => {
-                        update_count += 1;
-
-                        // Print orderbook state every second
-                        if last_print.elapsed().as_secs() >= 1 {
-                            if let Some(book) = stream.book("BTC-USD") {
-                                let best_bid = book.best_bid();
-                                let best_ask = book.best_ask();
-
-                                if let (Some(bid), Some(ask)) = (best_bid, best_ask) {
-                                    let spread = ask.price - bid.price;
-                                    let spread_bps =
-                                        (spread / bid.price) * rust_decimal::Decimal::from(10000);
-
-                                    println!(
-                                        "BTC-USD | Bid: ${:.2} ({:.4}) | Ask: ${:.2} ({:.4}) | Spread: ${:.2} ({:.1} bps) | Updates: {} | Rate: {:.0}/s",
-                                        bid.price,
-                                        bid.size,
-                                        ask.price,
-                                        ask.size,
-                                        spread,
-                                        spread_bps,
-                                        update_count,
-                                        update_count as f64 / start.elapsed().as_secs_f64()
-                                    );
-                                }
-                            }
-                            last_print = Instant::now();
-                        }
-                    },
-                    Message::Heartbeat(_) => {
-                        // Heartbeats keep the connection alive
-                    },
-                    Message::Subscriptions(subs) => {
-                        println!("Confirmed subscriptions: {:?}", subs.channels);
-                    },
-                    Message::Match(m) => {
-                        println!(
-                            "Trade: {} {} @ {} ({})",
-                            m.side, m.size, m.price, m.trade_id
-                        );
-                    },
-                    Message::Error(err) => {
-                        eprintln!("Error from Coinbase: {} ({:?})", err.message, err.reason);
-                    },
+                    }
+                    last_print = Instant::now();
                 }
             },
+            Ok(Message::Subscriptions(subs)) => {
+                println!("Confirmed subscriptions: {:?}", subs.channels);
+            },
+            Ok(Message::Match(m)) => {
+                println!(
+                    "Trade: {} {} @ {} ({})",
+                    m.side, m.size, m.price, m.trade_id
+                );
+            },
+            // The stream returns a server rejection as an `Err`, never as `Message::Error`.
+            Ok(Message::Heartbeat(_) | Message::Error(_)) => {},
             // Record the gap and poll again: the stream reconnects by itself, and returns
             // `None` once it has given up.
             Err(e) => {

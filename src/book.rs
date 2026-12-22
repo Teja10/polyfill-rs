@@ -319,7 +319,6 @@ impl OrderBook {
 
     fn snapshot_side(&self, levels: &[BookLevel]) -> Result<BTreeMap<Price, Qty>> {
         let mut prices = BTreeMap::new();
-        let mut has_zero = false;
         for level in levels {
             let FastBookLevel { price, size } = self.validated_level(level)?;
             if prices.insert(price, size).is_some() {
@@ -327,12 +326,9 @@ impl OrderBook {
                     "duplicate snapshot price after rounding",
                 ));
             }
-            has_zero |= size == 0;
         }
-        // Even an omitted level must not alias another price on the same side.
-        if has_zero {
-            prices.retain(|_, size| *size != 0);
-        }
+        // Drop zero sizes last: even an omitted level must not alias another price.
+        prices.retain(|_, size| *size != 0);
         Ok(prices)
     }
 
@@ -341,21 +337,16 @@ impl OrderBook {
             return Err(PolyfillError::validation("negative book level size"));
         }
         let level = FastBookLevel::from_book_level(level).map_err(PolyfillError::validation)?;
-        self.validate_tick_alignment(level.price)?;
-        Ok(level)
-    }
-
-    fn validate_tick_alignment(&self, price: Price) -> Result<()> {
-        if let Some(tick) = self.tick_size_ticks {
-            if tick > 0 && !price.is_multiple_of(tick) {
+        match self.tick_size_ticks {
+            Some(tick) if tick > 0 && !level.price.is_multiple_of(tick) => {
                 warn!(
                     "Rejecting misaligned price: {} not divisible by tick size {}",
-                    price, tick
+                    level.price, tick
                 );
-                return Err(PolyfillError::validation("Price not aligned to tick size"));
-            }
+                Err(PolyfillError::validation("Price not aligned to tick size"))
+            },
+            _ => Ok(level),
         }
-        Ok(())
     }
 
     /// Set the absolute `size` at `price` on `side`, rounding both to the 1e-4 grid.
@@ -1008,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_snapshot_round_trip() {
+    fn test_apply_snapshot_replaces_the_book_and_round_trips() {
         let timestamp = Utc::now();
         let snapshot = crate::types::OrderBook {
             token_id: "test_token".to_string(),
@@ -1036,6 +1027,8 @@ mod tests {
             sequence: 42,
         };
         let mut book = OrderBook::new("test_token".to_string(), 10);
+        book.apply_level_fast(Side::BUY, 9000, 10000);
+        book.apply_level_fast(Side::SELL, 9500, 20000);
 
         book.apply_snapshot(&snapshot).unwrap();
         let round_trip = book.snapshot();
@@ -1195,143 +1188,24 @@ mod tests {
     }
 
     #[test]
-    fn test_decimal_book_methods_reject_negative_size() {
+    fn test_decimal_book_methods_reject_negative_and_oversized_values() {
         let mut book = OrderBook::new("test_token".to_string(), 10);
-        let level_error = book
-            .apply_level(Side::SELL, dec!(0.5), dec!(-1))
-            .unwrap_err();
-        assert_eq!(
-            level_error.to_string(),
-            "Validation error: negative book level size"
-        );
+        for (price, size, reason) in [
+            (dec!(0.5), dec!(-1), "negative book level size"),
+            (dec!(-0.00004), dec!(1), "Price too large or negative"),
+            (Decimal::MAX, dec!(1), "Price too large or negative"),
+            (dec!(0.5), Decimal::MAX, "Quantity too large"),
+        ] {
+            let expected = format!("Validation error: {reason}");
+            for side in [Side::BUY, Side::SELL] {
+                let error = book.apply_level(side, price, size).unwrap_err();
+                assert_eq!(error.to_string(), expected);
+            }
 
-        let snapshot = crate::types::OrderBook {
-            token_id: "test_token".to_string(),
-            timestamp: Utc::now(),
-            bids: vec![BookLevel {
-                price: dec!(0.5),
-                size: dec!(-1),
-            }],
-            asks: Vec::new(),
-            sequence: 1,
-        };
-        let snapshot_error = book.apply_snapshot(&snapshot).unwrap_err();
-        assert_eq!(
-            snapshot_error.to_string(),
-            "Validation error: negative book level size"
-        );
-    }
-
-    #[test]
-    fn test_apply_level_rejects_tiny_negative_price() {
-        let mut book = OrderBook::new("test_token".to_string(), 10);
-
-        let error = book
-            .apply_level(Side::BUY, dec!(-0.00004), Decimal::ONE)
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Validation error: Price too large or negative"
-        );
-    }
-
-    #[test]
-    fn test_apply_snapshot_rejects_tiny_negative_price() {
-        let snapshot = crate::types::OrderBook {
-            token_id: "test_token".to_string(),
-            timestamp: Utc::now(),
-            bids: vec![BookLevel {
-                price: dec!(-0.00004),
-                size: Decimal::ONE,
-            }],
-            asks: Vec::new(),
-            sequence: 1,
-        };
-        let mut book = OrderBook::new("test_token".to_string(), 10);
-
-        let error = book.apply_snapshot(&snapshot).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Validation error: Price too large or negative"
-        );
-    }
-
-    #[test]
-    fn test_decimal_book_methods_reject_decimal_max() {
-        let mut book = OrderBook::new("test_token".to_string(), 10);
-        let level_error = book
-            .apply_level(Side::BUY, Decimal::MAX, Decimal::ONE)
-            .unwrap_err();
-        assert_eq!(
-            level_error.to_string(),
-            "Validation error: Price too large or negative"
-        );
-
-        let level_size_error = book
-            .apply_level(Side::BUY, dec!(0.5), Decimal::MAX)
-            .unwrap_err();
-        assert_eq!(
-            level_size_error.to_string(),
-            "Validation error: Quantity too large"
-        );
-
-        let mut snapshot = crate::types::OrderBook {
-            token_id: "test_token".to_string(),
-            timestamp: Utc::now(),
-            bids: vec![BookLevel {
-                price: Decimal::MAX,
-                size: Decimal::ONE,
-            }],
-            asks: Vec::new(),
-            sequence: 1,
-        };
-        let snapshot_error = book.apply_snapshot(&snapshot).unwrap_err();
-        assert_eq!(
-            snapshot_error.to_string(),
-            "Validation error: Price too large or negative"
-        );
-
-        snapshot.bids[0] = BookLevel {
-            price: dec!(0.5),
-            size: Decimal::MAX,
-        };
-        let snapshot_size_error = book.apply_snapshot(&snapshot).unwrap_err();
-        assert_eq!(
-            snapshot_size_error.to_string(),
-            "Validation error: Quantity too large"
-        );
-    }
-
-    #[test]
-    fn test_apply_snapshot_fully_replaces_existing_contents() {
-        let mut book = OrderBook::new("test_token".to_string(), 10);
-        book.apply_level_fast(Side::BUY, 9000, 10000);
-        book.apply_level_fast(Side::SELL, 9500, 20000);
-        let snapshot = crate::types::OrderBook {
-            token_id: "test_token".to_string(),
-            timestamp: Utc::now(),
-            bids: vec![BookLevel {
-                price: dec!(0.4),
-                size: dec!(3),
-            }],
-            asks: vec![BookLevel {
-                price: dec!(0.6),
-                size: dec!(4),
-            }],
-            sequence: 5,
-        };
-
-        book.apply_snapshot(&snapshot).unwrap();
-
-        let bids = book.bids(None);
-        assert_eq!(bids.len(), 1);
-        assert_eq!(bids[0].price, dec!(0.4));
-        assert_eq!(bids[0].size, dec!(3));
-        let asks = book.asks(None);
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].price, dec!(0.6));
-        assert_eq!(asks[0].size, dec!(4));
+            let mut snapshot = book.snapshot();
+            snapshot.bids.push(BookLevel { price, size });
+            let error = book.apply_snapshot(&snapshot).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }

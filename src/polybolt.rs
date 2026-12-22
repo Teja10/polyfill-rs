@@ -361,7 +361,7 @@ impl Series {
 struct Feed {
     socket: WsTransport,
     auth: Auth,
-    series: [Option<Series>; 2],
+    series: Vec<Series>,
     connection: u64,
     subscribed_at: Instant,
     retry: Duration,
@@ -370,17 +370,15 @@ struct Feed {
 
 impl Feed {
     fn new(channels: Channels, auth: Auth, socket: WsTransport) -> Self {
-        let pending = |channel| {
-            Some(Series {
-                channel,
-                phase: Phase::AwaitAck,
-            })
+        let pending = |channel| Series {
+            channel,
+            phase: Phase::AwaitAck,
         };
         let series = match channels {
-            Channels::Spot(provider) => [pending(Channel::Spot(provider)), None],
-            Channels::Twap60 => [None, pending(Channel::Twap60)],
+            Channels::Spot(provider) => vec![pending(Channel::Spot(provider))],
+            Channels::Twap60 => vec![pending(Channel::Twap60)],
             Channels::SpotAndTwap60(provider) => {
-                [pending(Channel::Spot(provider)), pending(Channel::Twap60)]
+                vec![pending(Channel::Spot(provider)), pending(Channel::Twap60)]
             },
         };
         Self {
@@ -432,7 +430,7 @@ impl Feed {
             },
             _ => return Err(Error::Protocol(None)),
         }
-        for series in self.series.iter_mut().flatten() {
+        for series in &mut self.series {
             if series.phase == Phase::Failed {
                 continue;
             }
@@ -477,9 +475,11 @@ impl Feed {
         }
         if !self.socket.is_connected() {
             // Recovery retires unauthorized TWAP just like a server-side rejection.
-            let [_, twap] = &self.series;
             if self.auth.chainlink_api_key.is_none()
-                && twap.as_ref().is_some_and(|s| s.phase != Phase::Failed)
+                && self
+                    .series
+                    .iter()
+                    .any(|s| s.channel == Channel::Twap60 && s.phase != Phase::Failed)
             {
                 return Err(Error::Rejected(
                     Channel::Twap60,
@@ -495,7 +495,6 @@ impl Feed {
             let waiting = self
                 .series
                 .iter()
-                .flatten()
                 .any(|s| matches!(s.phase, Phase::AwaitAck | Phase::AwaitSnapshot));
             let deadline = if waiting {
                 self.subscribed_at + SETUP
@@ -521,7 +520,6 @@ impl Feed {
             let series = self
                 .series
                 .iter_mut()
-                .flatten()
                 .find(|s| Some(s.channel.name()) == route.channel.as_deref());
             if series.as_ref().is_some_and(|s| s.phase == Phase::Failed) {
                 continue;
@@ -535,9 +533,7 @@ impl Feed {
             let Some(frame) = series.accept(msg, self.connection)? else {
                 continue;
             };
-            if self.attempts != 0
-                && matches!(frame.prices, Prices::Update(_))
-                && self.subscribed_at.elapsed() >= HEALTHY
+            if matches!(frame.prices, Prices::Update(_)) && self.subscribed_at.elapsed() >= HEALTHY
             {
                 self.attempts = 0;
             }
@@ -556,7 +552,7 @@ impl Feed {
             | Error::Protocol(Some(channel)) => {
                 // Keep the failed slot to ignore in-flight messages on the surviving socket.
                 let mut survivor = None;
-                for series in self.series.iter_mut().flatten() {
+                for series in &mut self.series {
                     if series.channel == *channel {
                         series.phase = Phase::Failed;
                     } else if series.phase != Phase::Failed {
@@ -627,11 +623,13 @@ pub fn subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::tests::{reject_upgrade, WireTrace};
+    use crate::transport::tests::{accept as accept_peer, reject_upgrade, run, WireTrace};
     use futures::{SinkExt, StreamExt};
     use serde_json::Value;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage, WebSocketStream};
+    use tokio_tungstenite::{tungstenite::Message as WsMessage, WebSocketStream};
 
     fn credentials() -> ApiCredentials {
         ApiCredentials {
@@ -818,9 +816,7 @@ mod tests {
         ] {
             let (listener, mut feed) = local(Channels::Twap60, Some("fixture-key")).await;
             let server = async {
-                let mut peer = accept_async(listener.accept().await.unwrap().0)
-                    .await
-                    .unwrap();
+                let mut peer = accept_peer(&listener).await;
                 if blocked {
                     assert!(!matches!(peer.next().await, Some(Ok(WsMessage::Text(_)))));
                 } else {
@@ -843,11 +839,7 @@ mod tests {
                     result.unwrap();
                 }
             };
-            timeout(Duration::from_secs(3), async {
-                tokio::join!(server, client)
-            })
-            .await
-            .unwrap();
+            run(server, client).await;
         }
     }
 
@@ -870,9 +862,7 @@ mod tests {
                 )))
             );
             let server = async {
-                let mut peer = accept_async(listener.accept().await.unwrap().0)
-                    .await
-                    .unwrap();
+                let mut peer = accept_peer(&listener).await;
                 assert_eq!(
                     read_request(&mut peer).await,
                     json!({"op":"auth","rid":"auth","auth":credentials()})
@@ -902,11 +892,7 @@ mod tests {
                 let frame = frames.next().await.unwrap().unwrap();
                 assert_eq!(frame.channel, Channel::Spot(provider));
             };
-            timeout(Duration::from_secs(3), async {
-                tokio::join!(server, client)
-            })
-            .await
-            .unwrap();
+            run(server, client).await;
         }
     }
 
@@ -923,31 +909,23 @@ mod tests {
                 );
                 assert!(frames.next().await.is_none());
             };
-            timeout(Duration::from_secs(3), async {
-                tokio::join!(reject_upgrade(&listener, status, 60), client)
-            })
-            .await
-            .unwrap();
+            run(reject_upgrade(&listener, status, 60), client).await;
         }
     }
 
     async fn live_spot() -> (Feed, WebSocketStream<TcpStream>) {
         let (listener, mut feed) = local(Channels::Spot(Provider::Pyth), None).await;
-        let (connected, peer) = tokio::join!(feed.socket.connect(), async {
-            accept_async(listener.accept().await.unwrap().0)
-                .await
-                .unwrap()
-        });
+        let (connected, peer) = tokio::join!(feed.socket.connect(), accept_peer(&listener));
         connected.unwrap();
-        feed.series[0].as_mut().unwrap().phase = Phase::Live(1);
+        feed.series[0].phase = Phase::Live(1);
         (feed, peer)
     }
 
     #[tokio::test]
     async fn escaped_protocol_strings_preserve_channel_isolation() {
         let (mut feed, mut peer) = live_spot().await;
-        feed.series[0].as_mut().unwrap().phase = Phase::AwaitAck;
-        feed.series[1] = Some(Series {
+        feed.series[0].phase = Phase::AwaitAck;
+        feed.series.push(Series {
             channel: Channel::Twap60,
             phase: Phase::Live(1),
         });
@@ -975,7 +953,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_live_twap_does_not_interrupt_spot_updates() {
         let (mut feed, mut peer) = live_spot().await;
-        feed.series[1] = Some(Series {
+        feed.series.push(Series {
             channel: Channel::Twap60,
             phase: Phase::Live(1),
         });
@@ -1009,9 +987,6 @@ mod tests {
 
     #[tokio::test]
     async fn resumed_receive_expires_before_reading_a_buffered_ping_or_update() {
-        use std::sync::Arc;
-        use std::task::{Context, Wake, Waker};
-
         struct Readable(tokio::sync::Notify);
 
         impl Wake for Readable {
@@ -1085,11 +1060,7 @@ mod tests {
             assert!(feed.recover(&error, |cap| cap));
             assert_eq!(feed.retry, Duration::from_secs(61));
         };
-        timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 
     #[tokio::test]
@@ -1101,20 +1072,14 @@ mod tests {
             assert_eq!(frames.next().await, Some(Err(Error::Disconnected(None))));
             assert_eq!(frames.next().await, None);
         };
-        timeout(Duration::from_secs(3), async {
-            tokio::join!(reject_upgrade(&listener, 503, u64::MAX), client)
-        })
-        .await
-        .unwrap();
+        run(reject_upgrade(&listener, 503, u64::MAX), client).await;
     }
 
     #[tokio::test]
     async fn wrong_auth_rid_stops_before_subscribing_without_echoing_secrets() {
         let (listener, feed) = local(Channels::Spot(Provider::Binance), Some("fixture-key")).await;
         let server = async {
-            let mut peer = accept_async(listener.accept().await.unwrap().0)
-                .await
-                .unwrap();
+            let mut peer = accept_peer(&listener).await;
             assert_eq!(
                 read_request(&mut peer).await,
                 json!({"op":"auth","rid":"auth","auth":credentials()})
@@ -1128,11 +1093,7 @@ mod tests {
             assert_eq!(frames.next().await, Some(Err(Error::Protocol(None))));
             assert!(frames.next().await.is_none());
         };
-        timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 
     #[tokio::test]
@@ -1141,9 +1102,7 @@ mod tests {
             local(Channels::SpotAndTwap60(Provider::Pyth), Some("fixture-key")).await;
         let server = async {
             for connection in 1..=3 {
-                let mut peer = accept_async(listener.accept().await.unwrap().0)
-                    .await
-                    .unwrap();
+                let mut peer = accept_peer(&listener).await;
                 let mut auth = json!({"op":"auth","rid":"auth","auth":credentials()});
                 if connection == 1 {
                     auth["chainlink_api_key"] = json!("fixture-key");
@@ -1240,10 +1199,6 @@ mod tests {
                 feed.retry = Duration::ZERO;
             }
         };
-        timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 }

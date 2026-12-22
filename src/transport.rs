@@ -28,33 +28,33 @@ type WsStream =
 
 // Never retain a server's response body, reason phrase, headers or the request URL.
 fn handshake_error(error: WsError) -> PolyfillError {
-    if let WsError::Http(response) = &error {
-        let status = response.status().as_u16();
-        let message = format!("WebSocket upgrade rejected (HTTP {status})");
-        return match status {
-            401 => PolyfillError::Auth {
-                message,
-                kind: AuthErrorKind::InvalidCredentials,
-            },
-            403 => PolyfillError::Auth {
-                message,
-                kind: AuthErrorKind::InsufficientPermissions,
-            },
-            429 | 503 => PolyfillError::RateLimit {
-                message,
-                retry_after: response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| parse_retry_after(value, SystemTime::now())),
-            },
-            _ => PolyfillError::stream(message, StreamErrorKind::ConnectionFailed),
-        };
+    let WsError::Http(response) = error else {
+        return PolyfillError::stream(
+            "WebSocket connection failed",
+            StreamErrorKind::ConnectionFailed,
+        );
+    };
+    let status = response.status().as_u16();
+    let message = format!("WebSocket upgrade rejected (HTTP {status})");
+    match status {
+        401 => PolyfillError::Auth {
+            message,
+            kind: AuthErrorKind::InvalidCredentials,
+        },
+        403 => PolyfillError::Auth {
+            message,
+            kind: AuthErrorKind::InsufficientPermissions,
+        },
+        429 | 503 => PolyfillError::RateLimit {
+            message,
+            retry_after: response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| parse_retry_after(value, SystemTime::now())),
+        },
+        _ => PolyfillError::stream(message, StreamErrorKind::ConnectionFailed),
     }
-    PolyfillError::stream(
-        "WebSocket connection failed",
-        StreamErrorKind::ConnectionFailed,
-    )
 }
 
 #[derive(Debug)]
@@ -283,27 +283,15 @@ impl WsTransport {
     /// - `None` on EOF or no connection
     pub async fn recv(&mut self) -> Option<Result<RawMessage>> {
         while !self.is_closing() {
-            let connection = self.connection.as_mut()?;
-            match connection.next().await {
-                Some(Ok(WsMessage::Text(text))) => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    self.stats.messages_received += 1;
-                    self.stats.last_message_time = Some(Utc::now());
-                    self.reset_activity();
-                    return Some(Ok(RawMessage::Text(text)));
-                },
-                Some(Ok(WsMessage::Binary(data))) => {
-                    self.stats.messages_received += 1;
-                    self.stats.last_message_time = Some(Utc::now());
-                    self.reset_activity();
-                    return Some(Ok(RawMessage::Binary(data)));
-                },
+            let message = match self.connection.as_mut()?.next().await {
+                Some(Ok(WsMessage::Text(text))) if text.is_empty() => continue,
+                Some(Ok(WsMessage::Text(text))) => RawMessage::Text(text),
+                Some(Ok(WsMessage::Binary(data))) => RawMessage::Binary(data),
                 Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {
                     // Tungstenite queues a matching pong and flushes it on the next read.
                     debug!("Received WebSocket heartbeat");
                     self.reset_activity();
+                    continue;
                 },
                 Some(Ok(WsMessage::Close(frame))) => {
                     let (code, reason) = match frame {
@@ -311,10 +299,9 @@ impl WsTransport {
                         None => (None, String::new()),
                     };
                     self.pending_close = Some(PendingClose::new(SocketClose { code, reason }));
+                    break;
                 },
-                Some(Ok(WsMessage::Frame(_))) => {
-                    continue;
-                },
+                Some(Ok(WsMessage::Frame(_))) => continue,
                 Some(Err(e)) => {
                     self.stats.errors += 1;
                     return Some(Err(e.into()));
@@ -323,7 +310,11 @@ impl WsTransport {
                     self.connection = None;
                     return None;
                 },
-            }
+            };
+            self.stats.messages_received += 1;
+            self.stats.last_message_time = Some(Utc::now());
+            self.reset_activity();
+            return Some(Ok(message));
         }
         self.finish_close()
             .await
@@ -438,10 +429,13 @@ impl WsTransport {
 pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::future::{pending, ready};
     use std::sync::Once;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::tungstenite::http::Response;
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    use tokio_tungstenite::{accept_async, WebSocketStream};
 
     thread_local! {
         static TRACED: Cell<Option<&'static str>> = const { Cell::new(None) };
@@ -509,8 +503,6 @@ pub(crate) mod tests {
     /// Queue the acknowledgement for `peer` on a connected test transport. Poll the
     /// stream immediately, before yielding, to cancel a receive mid-flush.
     pub(crate) async fn backpressure_close(transport: &mut WsTransport, peer: SocketClose) {
-        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-
         let frame = peer.code.map(|code| CloseFrame {
             code: code.into(),
             reason: peer.reason.clone().into(),
@@ -522,6 +514,23 @@ pub(crate) mod tests {
         exhaust_budget().await;
         socket.start_send_unpin(WsMessage::Close(frame)).unwrap();
         transport.pending_close = Some(PendingClose::new(peer));
+    }
+
+    /// Accept one local WebSocket connection.
+    pub(crate) async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+        let (socket, _) = listener.accept().await.unwrap();
+        accept_async(socket).await.unwrap()
+    }
+
+    /// Run both sides to completion within three seconds and return the client's result.
+    pub(crate) async fn run<T>(
+        server: impl Future<Output = ()>,
+        client: impl Future<Output = T>,
+    ) -> T {
+        let both = async { tokio::join!(server, client).1 };
+        tokio::time::timeout(Duration::from_secs(3), both)
+            .await
+            .unwrap()
     }
 
     /// Reject one local WebSocket upgrade with `status` and a Retry-After in seconds.
@@ -540,8 +549,6 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancelled_or_failed_acknowledgement_preserves_the_close_and_original_deadline() {
-        use std::future::{pending, ready};
-
         let peer = SocketClose {
             code: Some(4001),
             reason: "denied".into(),
@@ -588,13 +595,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn peer_close_is_acknowledged_and_delivered_once() {
-        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()));
         let server = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut peer = accept(&listener).await;
             let frame = CloseFrame {
                 code: CloseCode::Again,
                 reason: "retry later".into(),
@@ -615,11 +619,7 @@ pub(crate) mod tests {
             assert!(!transport.is_connected());
             assert!(transport.recv().await.is_none());
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 
     #[tokio::test]
@@ -630,11 +630,7 @@ pub(crate) mod tests {
                 max_retries: 1,
                 ..ReconnectConfig::default()
             });
-        let (_, result) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(reject_upgrade(&listener, 429, 60), transport.reconnect())
-        })
-        .await
-        .unwrap();
+        let result = run(reject_upgrade(&listener, 429, 60), transport.reconnect()).await;
         assert!(matches!(
             result,
             Err(PolyfillError::RateLimit {
@@ -648,14 +644,8 @@ pub(crate) mod tests {
     async fn reconnect_returns_rate_limit_when_the_deadline_cannot_be_represented() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()));
-        let (_, result) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(
-                reject_upgrade(&listener, 429, u64::MAX),
-                transport.reconnect()
-            )
-        })
-        .await
-        .unwrap();
+        let server = reject_upgrade(&listener, 429, u64::MAX);
+        let result = run(server, transport.reconnect()).await;
         assert!(matches!(
             result,
             Err(PolyfillError::RateLimit {
@@ -688,11 +678,7 @@ pub(crate) mod tests {
                 }
             ));
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client)
-        })
-        .await
-        .unwrap();
+        run(server, client).await;
     }
 
     #[test]

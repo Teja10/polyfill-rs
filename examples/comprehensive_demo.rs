@@ -31,7 +31,6 @@ use polyfill_rs::{
     OrderArgs,
     OrderType,
 
-    PolyfillClient,
     Side,
 };
 
@@ -42,12 +41,9 @@ use tokio::time::sleep;
 use tracing::{error, info};
 
 /// Comprehensive demo showcasing all polyfill-rs functionality
-#[allow(dead_code)]
 pub struct PolyfillDemo {
     /// Basic HTTP client
     client: ClobClient,
-    /// Advanced client with configuration
-    advanced_client: PolyfillClient,
     /// Order book manager
     book_manager: OrderBookManager,
     /// Fill engine for trade execution
@@ -90,8 +86,6 @@ impl PolyfillDemo {
         // Create basic client
         let client = ClobClient::new("https://clob.polymarket.com");
 
-        let advanced_client = PolyfillClient::new("https://clob.polymarket.com");
-
         // Create order book manager
         let book_manager = OrderBookManager::new(100);
 
@@ -110,7 +104,6 @@ impl PolyfillDemo {
 
         Ok(Self {
             client,
-            advanced_client,
             book_manager,
             fill_engine,
             fill_processor,
