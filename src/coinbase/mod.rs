@@ -21,7 +21,9 @@
 //! Do not stop at the first `Err`. A lost connection yields one
 //! `StreamErrorKind::ConnectionLost`: record the gap, discard any prior quote and poll again to
 //! reconnect. Any other error is final. `None` means the stream has ended, so a loop that
-//! handles every `Err` as a gap and stops at `None` is always correct.
+//! handles every `Err` as a gap and stops at `None` is always correct. If your own `connect` or
+//! `subscribe_batch` call is refused with a Retry-After, polling returns `None` until you wait
+//! and call it again.
 //! `ReconnectConfig::max_retries` limits the attempts after each loss, and how many of them in a
 //! row the server may answer by rejecting the subscription.
 //!

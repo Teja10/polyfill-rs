@@ -329,8 +329,9 @@ impl WsTransport {
     }
 
     /// Replace the socket, making up to `max_retries` attempts. Call this after any connection
-    /// failure, then resubscribe. A refused upgrade is retried whatever its status: the request
-    /// sends no credentials, so a 401 or 403 does not reject any.
+    /// failure, then resubscribe. A refused upgrade is retried whatever its status, because the
+    /// request sends no credentials of its own. If your URL carries a token, stop at a 401 or 403
+    /// from [`Self::connect`] instead of calling this.
     ///
     /// Each attempt first waits for the longer of the backoff and the server's Retry-After, even
     /// if an earlier `connect` or `reconnect` received it. The backoff starts at zero, then goes

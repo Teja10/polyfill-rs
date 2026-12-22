@@ -316,8 +316,9 @@ mod tests {
         assert_eq!(rules.route, Route::V2);
 
         market.version = Some("v1".into());
-        assert!(market.order_rules("0xcondition", "0xno").is_err());
-        market.neg_risk = Some(true);
+        let rules = market.order_rules("0xcondition", "0xno").unwrap();
+        assert_eq!(rules.route, Route::Ctf { neg_risk: false });
+        market.neg_risk = true;
         let rules = market.order_rules("0xcondition", "0xno").unwrap();
         assert_eq!(rules.route, Route::Ctf { neg_risk: true });
     }

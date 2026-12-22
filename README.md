@@ -72,7 +72,8 @@ The order API changed, so code written for 0.2 or for `polymarket-rs-client` nee
 | `error_code` in `Api`, `field` in `Validation`, all fields of `Timeout` | Removed |
 | `PolyfillClient`, `ApiCreds`, `polyfill_rs::client::Market` and other types there | `ClobClient`, `ApiCredentials`, `polyfill_rs::Market` |
 | `start_keepalive`, `prewarm_connections`, `prewarm_order_submission` | Removed; reuse one client |
-| `math::{mid_price, notional, round_to_tick, spread_pct}` | The `_fast` version of each, which takes integer ticks |
+| `math::{mid_price, notional, round_to_tick, spread_pct}` | The `_fast` version of each, which takes integer ticks. `spread_pct_fast` returns basis points, not percent |
+| `ClobMarketDetails::{rewards, maker_base_fee, taker_base_fee}`, `ClobRewards` | Removed: the exchange omits or varies them. `neg_risk` is now a `bool` |
 | `utils::{address, crypto, rate_limit, url}`, `BookAnalytics::volatility` | Removed |
 
 ## Usage Examples
@@ -485,13 +486,15 @@ The book keeps deeper levels, so they reappear when better ones are removed. A l
 
 `WsTransport::reconnect` retries up to `ReconnectConfig::max_retries` times and keeps its
 backoff between calls, so a server that accepts and then closes is not retried in a tight loop.
-The first retry is immediate; the delay resets after a connection outlives `heartbeat_timeout`.
+The first retry is immediate unless the server sent a Retry-After; the delay resets after a
+connection outlives `heartbeat_timeout`.
 Discard old book state before processing snapshots from a new connection.
 `SocketClose::disposition` maps a peer close to retry, resolved or review.
 
 `CoinbaseStream` reconnects and resubscribes by itself. Each loss yields one `ConnectionLost`
 error and clears its books: record the gap and keep polling. Any other error is final, and the
-next poll returns `None`.
+next poll returns `None`. If your own `connect` or `subscribe_batch` call is refused with a
+Retry-After, polling returns `None` until you wait and call it again.
 
 ### Memory Usage
 

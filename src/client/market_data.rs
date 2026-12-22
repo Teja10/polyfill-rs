@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(market.minimum_tick_size, Decimal::new(1, 3));
         assert_eq!(market.version.as_deref(), Some("v2"));
         assert!(market.is_taker_order_delay_enabled);
-        assert_eq!(market.neg_risk, None);
+        assert!(!market.neg_risk);
         assert_eq!(market.game_start_time, None);
         assert_eq!(market.is_blockaid_check_enabled, None);
         assert_eq!(market.minimum_order_age_seconds, None);
@@ -663,7 +663,6 @@ mod tests {
         let market = result.unwrap();
         assert_eq!(market.condition_id, "0xcondition-free");
         let encoded = serde_json::to_value(&market).unwrap();
-        assert!(encoded.get("nr").is_none());
         assert!(encoded.get("v").is_none());
         assert_eq!(market.tokens.len(), 2);
         assert_eq!(market.tokens[0].token_id, "0xfreeyes");
@@ -680,7 +679,7 @@ mod tests {
         assert_eq!(schedule.fee_exponent, 0);
         assert!(!schedule.taker_only);
         assert_eq!(market.game_start_time, None);
-        assert_eq!(market.neg_risk, None);
+        assert!(!market.neg_risk);
         assert_eq!(market.rfq_enabled, Some(false));
         assert_eq!(market.is_blockaid_check_enabled, Some(true));
         assert_eq!(market.minimum_order_age_seconds, Some(0));
@@ -695,11 +694,13 @@ mod tests {
         body.as_object_mut().unwrap().remove("fd");
         let market = ClobMarketDetails::deserialize(&body).unwrap();
         assert_eq!(market.fee_details, None);
+        body["fd"] = serde_json::json!({"r": 0.05, "e": 1});
+        let market = ClobMarketDetails::deserialize(&body).unwrap();
+        assert!(!market.fee_details.unwrap().taker_only);
         for invalid in [
             serde_json::json!({"r": "invalid", "e": 1, "to": true}),
             serde_json::json!({"r": 0.05, "e": 1.5, "to": true}),
             serde_json::json!({"e": 1, "to": true}),
-            serde_json::json!({"r": 0.05, "e": 1}),
         ] {
             body["fd"] = invalid;
             assert!(ClobMarketDetails::deserialize(&body).is_err());

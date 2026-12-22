@@ -87,7 +87,6 @@ pub use crate::types::{
     ClobFeeDetails,
     ClobMarketDetails,
     ClobRewardRate,
-    ClobRewards,
     ClobToken,
     CloseDisposition,
     // Exchange enum for multi-venue orderbook management

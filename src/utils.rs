@@ -101,7 +101,7 @@ pub mod math {
     /// Returns the result in the same scale as our quantities.
     /// This avoids the expensive Decimal multiplication.
     ///
-    /// Example: notional_fast(6543, 1000000) = 6543000000 (representing $654.30)
+    /// Example: notional_fast(6543, 1000000) = 654300 (representing $65.43)
     #[inline]
     pub fn notional_fast(price_ticks: Price, size_units: Qty) -> i64 {
         // Convert price to i64 to avoid overflow

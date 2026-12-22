@@ -887,29 +887,23 @@ pub struct ClobMarketDetails {
     pub condition_id: String,
     #[serde(rename = "gst")]
     pub game_start_time: Option<String>,
-    #[serde(rename = "r")]
-    pub rewards: ClobRewards,
     #[serde(rename = "t")]
     pub tokens: Vec<ClobToken>,
     #[serde(rename = "mos", with = "market_decimal")]
     pub minimum_order_size: Decimal,
     #[serde(rename = "mts", with = "market_decimal")]
     pub minimum_tick_size: Decimal,
-    #[serde(rename = "mbf", with = "market_decimal")]
-    pub maker_base_fee: Decimal,
-    #[serde(rename = "tbf", with = "market_decimal")]
-    pub taker_base_fee: Decimal,
     #[serde(rename = "rfqe")]
     pub rfq_enabled: Option<bool>,
     /// Whether matching taker orders wait first. The exchange omits it when false.
     #[serde(rename = "itode", default)]
     pub is_taker_order_delay_enabled: bool,
-    /// CTF exchange selector; omission does not imply the standard exchange.
-    #[serde(rename = "nr", skip_serializing_if = "Option::is_none")]
-    pub neg_risk: Option<bool>,
+    /// Whether the market settles on the negative-risk exchange. The exchange omits it when false.
+    #[serde(rename = "nr", default)]
+    pub neg_risk: bool,
     #[serde(rename = "ibce")]
     pub is_blockaid_check_enabled: Option<bool>,
-    /// The exchange omits it when the market charges no fees. A present schedule must be complete.
+    /// The exchange omits it when the market charges no fees.
     #[serde(rename = "fd", skip_serializing_if = "Option::is_none")]
     pub fee_details: Option<ClobFeeDetails>,
     #[serde(rename = "oas")]
@@ -922,8 +916,7 @@ impl ClobMarketDetails {
     ///
     /// # Errors
     ///
-    /// Rejects mismatched markets or tokens, missing or unknown versions, and CTF
-    /// markets without an explicit negative-risk flag.
+    /// Rejects mismatched markets or tokens, and missing or unknown versions.
     pub fn order_rules(&self, condition_id: &str, token_id: &str) -> Result<OrderRules> {
         if self.condition_id != condition_id {
             return Err(PolyfillError::validation(
@@ -940,7 +933,7 @@ impl ClobMarketDetails {
             .as_deref()
             .ok_or_else(|| PolyfillError::validation("Market info missing protocol version `v`"))?;
         Ok(OrderRules {
-            route: Route::from_version(version, self.neg_risk)?,
+            route: Route::from_version(version, Some(self.neg_risk))?,
             tick_size: self.minimum_tick_size,
             minimum_order_size: self.minimum_order_size,
             builder: B256::ZERO,
@@ -954,19 +947,6 @@ pub struct ClobToken {
     pub token_id: String,
     #[serde(rename = "o")]
     pub outcome: String,
-}
-
-/// Reward eligibility thresholds from the CLOB market.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClobRewards {
-    #[serde(rename = "mi", with = "market_decimal")]
-    pub min_size: Decimal,
-    #[serde(rename = "ma", with = "market_decimal")]
-    pub max_spread: Decimal,
-    #[serde(rename = "e")]
-    pub event_start_date: Option<String>,
-    #[serde(rename = "moas", with = "market_decimal")]
-    pub max_order_amount_spread: Decimal,
 }
 
 /// CLOB reward rate for a single asset.
@@ -984,7 +964,8 @@ pub struct ClobFeeDetails {
     pub fee_rate: Decimal,
     #[serde(rename = "e")]
     pub fee_exponent: u32,
-    #[serde(rename = "to")]
+    /// Whether only takers pay. The exchange omits it when false.
+    #[serde(rename = "to", default)]
     pub taker_only: bool,
 }
 
@@ -1434,20 +1415,49 @@ mod tests {
     }
 
     #[test]
-    fn market_decimals_round_trip_quoted_ticks_and_exact_rewards() {
+    fn live_market_replies_give_order_rules() {
+        // Trimmed from public replies on 2026-12-22. Rewards vary by market and are not read.
+        let market = |fields: &str| -> ClobMarketDetails {
+            serde_json::from_str(&format!(
+                r#"{{"t":[{{"t":"1","o":"Yes"}},{{"t":"2","o":"No"}}],"c":"0xc","mos":5,
+                    "mts":0.001,"ao":true,"aot":"2025-11-05T21:56:57Z",{fields}}}"#
+            ))
+            .unwrap()
+        };
+        for (fields, route) in [
+            (
+                r#""r":{"mi":20,"ma":6.5,"moas":4},"v":"v1""#,
+                Route::Ctf { neg_risk: false },
+            ),
+            (
+                r#""r":{"moas":4},"nr":true,"v":"v1""#,
+                Route::Ctf { neg_risk: true },
+            ),
+            (
+                r#""r":{"e":true,"mi":50,"ma":4.5,"moas":30},"mbf":1000,"tbf":1000,
+                    "fd":{"r":0.05,"e":1,"to":true},"v":"v2""#,
+                Route::V2,
+            ),
+        ] {
+            let rules = market(fields).order_rules("0xc", "1").unwrap();
+            assert_eq!(rules.route, route, "{fields}");
+            assert_eq!(rules.tick_size, Decimal::new(1, 3));
+        }
+    }
+
+    #[test]
+    fn market_decimals_round_trip_quoted_ticks_and_exact_sizes() {
         let body = include_str!("../tests/fixtures/clob_market_info_fee_enabled.json")
             .replace("0.001", r#""0.001""#)
-            .replace("3.5", "3.50000000000000000001")
-            .replace("10.0", "1e-28");
+            .replace(r#""mos": 5"#, r#""mos": 3.50000000000000000001"#);
         let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
         let encoded = serde_json::to_string(&market).unwrap();
         let decoded: ClobMarketDetails = serde_json::from_str(&encoded).unwrap();
 
         let rules = decoded.order_rules("0xcondition", "0xyes").unwrap();
         assert_eq!(rules.tick_size, Decimal::new(1, 3));
-        assert_eq!(decoded.rewards.min_size, Decimal::new(1, 28));
         assert_eq!(
-            decoded.rewards.max_spread,
+            rules.minimum_order_size,
             Decimal::from_str_exact("3.50000000000000000001").unwrap()
         );
     }
