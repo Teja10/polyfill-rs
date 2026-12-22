@@ -1,11 +1,12 @@
 //! API credential creation, derivation and revocation.
 
-use super::{ApiCreds, ClobClient};
+use super::ClobClient;
 use crate::auth::create_l1_headers;
 use crate::errors::{PolyfillError, Result};
-use crate::types::ApiKeysResponse;
+use crate::types::ApiCredentials;
 use alloy_primitives::U256;
 use reqwest::Method;
+use serde::Deserialize;
 
 /// Return a successful `response`, or an error without its body, which can echo keys other than
 /// the one used for this request.
@@ -22,12 +23,12 @@ fn credential_response(
 
 impl ClobClient {
     /// Set API credentials
-    pub fn set_api_creds(&mut self, api_creds: ApiCreds) {
+    pub fn set_api_creds(&mut self, api_creds: ApiCredentials) {
         self.api_creds = Some(api_creds);
     }
 
     /// Get API credentials (if set)
-    pub fn get_api_creds(&self) -> Option<&ApiCreds> {
+    pub fn get_api_creds(&self) -> Option<&ApiCredentials> {
         self.api_creds.as_ref()
     }
 
@@ -41,7 +42,7 @@ impl ClobClient {
     }
 
     /// Create credentials for the selected nonce, returning an error on any rejection.
-    pub async fn create_api_key(&self) -> Result<ApiCreds> {
+    pub async fn create_api_key(&self) -> Result<ApiCredentials> {
         self.request_api_key(Method::POST, "/auth/api-key", "Failed to create API key")
             .await
     }
@@ -51,7 +52,7 @@ impl ClobClient {
         method: Method,
         endpoint: &str,
         failure: &'static str,
-    ) -> Result<ApiCreds> {
+    ) -> Result<ApiCredentials> {
         let headers = create_l1_headers(self.order_builder()?.signer(), self.credential_nonce)?;
         let url = self.endpoint_url(endpoint)?;
         let request = self.create_request_with_headers(method, url, headers);
@@ -60,7 +61,7 @@ impl ClobClient {
     }
 
     /// Derive credentials for the selected nonce; rejects missing auth and failed requests.
-    pub async fn derive_api_key(&self) -> Result<ApiCreds> {
+    pub async fn derive_api_key(&self) -> Result<ApiCredentials> {
         self.request_api_key(
             Method::GET,
             "/auth/derive-api-key",
@@ -76,7 +77,7 @@ impl ClobClient {
     ///
     /// Returns any other creation error without deriving. If deriving fails too, the error is
     /// that failure with the status of the refused creation added to its message.
-    pub async fn create_or_derive_api_key(&self) -> Result<ApiCreds> {
+    pub async fn create_or_derive_api_key(&self) -> Result<ApiCredentials> {
         let status = match self.create_api_key().await {
             Err(PolyfillError::Api {
                 status: status @ (400 | 409),
@@ -107,9 +108,14 @@ impl ClobClient {
 
     /// Get all API keys for the authenticated user
     pub async fn get_api_keys(&self) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(rename = "apiKeys")]
+            api_keys: Vec<String>,
+        }
         let req = self.signed_request(Method::GET, "/auth/api-keys", None)?;
         let response = credential_response(req.send().await?, "Failed to get API keys")?;
-        Ok(response.json::<ApiKeysResponse>().await?.api_keys)
+        Ok(response.json::<Reply>().await?.api_keys)
     }
 
     /// Delete the current API key

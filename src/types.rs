@@ -230,21 +230,6 @@ impl OrderType {
     }
 }
 
-/// Order status in the system
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum OrderStatus {
-    #[serde(rename = "LIVE")]
-    Live,
-    #[serde(rename = "CANCELLED")]
-    Cancelled,
-    #[serde(rename = "FILLED")]
-    Filled,
-    #[serde(rename = "PARTIAL")]
-    Partial,
-    #[serde(rename = "EXPIRED")]
-    Expired,
-}
-
 /// Order book level (price/size pair) - EXTERNAL API VERSION
 ///
 /// This is what we expose to users and serialize to JSON.
@@ -370,24 +355,6 @@ pub struct MarketOrderRequest {
     pub side: Side,
     pub amount: Decimal, // USD amount for buys, token amount for sells
     pub slippage_tolerance: Option<Decimal>,
-    pub client_id: Option<String>,
-}
-
-/// Order state in the system
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Order {
-    pub id: String,
-    pub token_id: String,
-    pub side: Side,
-    pub price: Decimal,
-    pub original_size: Decimal,
-    pub filled_size: Decimal,
-    pub remaining_size: Decimal,
-    pub status: OrderStatus,
-    pub order_type: OrderType,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub expiration: Option<DateTime<Utc>>,
     pub client_id: Option<String>,
 }
 
@@ -1274,13 +1241,6 @@ pub enum BalanceAsset {
     V2(alloy_primitives::U256),
 }
 
-// Additional types for API compatibility with reference implementation
-#[derive(Debug, Deserialize)]
-pub struct ApiKeysResponse {
-    #[serde(rename = "apiKeys")]
-    pub api_keys: Vec<String>,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct MidpointResponse {
     #[serde(with = "rust_decimal::serde::float")]
@@ -1409,8 +1369,6 @@ pub struct Rewards {
 
 /// Result type used throughout the client
 pub type Result<T> = std::result::Result<T, crate::errors::PolyfillError>;
-
-pub type ApiCreds = ApiCredentials;
 
 #[cfg(test)]
 mod tests {

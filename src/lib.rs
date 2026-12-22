@@ -79,8 +79,6 @@ pub fn init() {
 pub use crate::orders::{TradingApproval, Wallet};
 pub use crate::types::{
     ApiCredentials,
-    // Additional compatibility types
-    ApiKeysResponse,
     BalanceAsset,
     BookParams,
     CancelOutcome,
@@ -102,14 +100,12 @@ pub use crate::types::{
     NegRiskResponse,
     OpenOrder,
     OpenOrderParams,
-    Order,
     OrderArgs,
     OrderBook,
     OrderBookSummary,
     OrderDelta,
     OrderRequest,
     OrderRules,
-    OrderStatus,
     OrderSummary,
     OrderType,
     PlacementStatus,
@@ -130,7 +126,7 @@ pub use crate::types::{
 };
 
 // Re-export client
-pub use crate::client::{ClobClient, PolyfillClient};
+pub use crate::client::ClobClient;
 
 // Re-export error types
 pub use crate::errors::{PolyfillError, Result};

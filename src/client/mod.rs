@@ -14,6 +14,7 @@ use crate::http_config::{
     create_colocated_client, create_internet_client, create_optimized_client,
 };
 use crate::orders::OrderBuilder;
+use crate::types::ApiCredentials;
 use crate::Wallet;
 use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
@@ -28,7 +29,7 @@ const FIRST_PAGE: &str = "MA==";
 
 async fn checked_response(
     response: reqwest::Response,
-    auth: Option<(&ApiCreds, &HeaderValue)>,
+    auth: Option<(&ApiCredentials, &HeaderValue)>,
 ) -> Result<reqwest::Response> {
     let status = response.status();
     if status.is_success() {
@@ -51,7 +52,7 @@ async fn checked_response(
 }
 
 /// Hide credentials, the request `signature` and order signatures echoed in `message`.
-fn redact_error(message: &mut String, creds: &ApiCreds, signature: &HeaderValue) {
+fn redact_error(message: &mut String, creds: &ApiCredentials, signature: &HeaderValue) {
     const REDACTED: &str = "[redacted]";
 
     let signature = signature
@@ -73,15 +74,12 @@ fn redact_error(message: &mut String, creds: &ApiCreds, signature: &HeaderValue)
     }
 }
 
-// Re-export types for compatibility
-pub use crate::types::{ApiCredentials as ApiCreds, OrderType, Side};
-
 /// Main client for interacting with Polymarket API
 pub struct ClobClient {
     http_client: Client,
     pub base_url: String,
     credential_nonce: U256,
-    api_creds: Option<ApiCreds>,
+    api_creds: Option<ApiCredentials>,
     order_builder: Option<OrderBuilder>,
 }
 
@@ -149,7 +147,7 @@ impl ClobClient {
         host: &str,
         private_key: &str,
         wallet: Wallet,
-        api_creds: ApiCreds,
+        api_creds: ApiCredentials,
     ) -> Result<Self> {
         let mut client = Self::with_l1_headers(host, private_key, wallet)?;
         client.set_api_creds(api_creds);
@@ -166,7 +164,7 @@ impl ClobClient {
             .ok_or_else(|| PolyfillError::auth("Signer not set"))
     }
 
-    fn l2_auth(&self) -> Result<(&OrderBuilder, &ApiCreds)> {
+    fn l2_auth(&self) -> Result<(&OrderBuilder, &ApiCredentials)> {
         let builder = self.order_builder()?;
         let creds = self
             .api_creds
@@ -265,16 +263,6 @@ impl ClobClient {
         Ok(self.send_signed(request).await?.json().await?)
     }
 }
-
-// Re-export types from the canonical location in types.rs
-pub use crate::types::{
-    ClobFeeDetails, ClobMarketDetails, ClobRewardRate, ClobRewards, ClobToken, Market,
-    MarketOrderArgs, MarketsResponse, MidpointResponse, NegRiskResponse, OrderBookSummary,
-    OrderSummary, PriceResponse, Rewards, SpreadResponse, TickSizeResponse, Token,
-};
-
-// Re-export for compatibility
-pub type PolyfillClient = ClobClient;
 
 #[cfg(test)]
 mod tests {
