@@ -74,8 +74,9 @@ async fn checked_response(
 /// Decide what the reply to `POST /order` proves about the order signed as `id`.
 ///
 /// The `success`, `orderID` and `errorMsg` fields and the three placement statuses follow
-/// <https://docs.polymarket.com/api-reference/trade/post-a-new-order>. Refusals carry `error`
-/// instead: <https://docs.polymarket.com/resources/error-codes>.
+/// <https://docs.polymarket.com/api-reference/trade/post-a-new-order>. HTTP errors carry `error`
+/// instead: <https://docs.polymarket.com/resources/error-codes>. A status missing from those
+/// pages, such as `unmatched`, proves nothing.
 fn classify_submission(id: &str, status: u16, body: &[u8]) -> Submission {
     #[derive(Deserialize)]
     struct Reply {
@@ -2223,8 +2224,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn market_buy_requires_matching_book_and_fresh_price_within_cap() {
-        use Route::V2;
-
+        const V2: Route = Route::V2;
         const CTF: Route = Route::Ctf { neg_risk: false };
         let args = crate::MarketOrderArgs {
             token_id: "123".into(),
@@ -2269,24 +2269,22 @@ mod tests {
 
     #[test]
     fn submission_outcome_follows_status_then_id() {
-        use PlacementStatus::{Delayed, Live, Matched};
-
         // None marks an unknown outcome and Err a refusal with its reason.
         for (status, body, expected) in [
             (
                 200,
                 r#"{"success":true,"orderID":"id","status":"live","errorMsg":""}"#,
-                Some(Ok(Live)),
+                Some(Ok(PlacementStatus::Live)),
             ),
             (
                 201,
                 r#"{"orderID":"id","status":"matched"}"#,
-                Some(Ok(Matched)),
+                Some(Ok(PlacementStatus::Matched)),
             ),
             (
                 200,
                 r#"{"orderID":"id","status":"delayed"}"#,
-                Some(Ok(Delayed)),
+                Some(Ok(PlacementStatus::Delayed)),
             ),
             (200, r#"{"orderID":"id","status":"unmatched"}"#, None),
             (200, r#"{"orderID":"id"}"#, None),
