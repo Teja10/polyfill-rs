@@ -26,9 +26,6 @@ pub struct OrderBook {
     /// Token ID this book represents (like "123456" for a specific prediction market outcome)
     pub token_id: String,
 
-    /// Hash of token_id for fast lookups (avoids string comparisons in hot path)
-    pub token_id_hash: u64,
-
     /// Current sequence number for ordering updates
     /// This helps us ignore old/duplicate updates that arrive out of order
     pub sequence: u64,
@@ -61,35 +58,19 @@ pub struct OrderBook {
     /// We store this in ticks for fast validation without conversion
     tick_size_ticks: Option<Price>,
 
-    /// Maximum depth to maintain (how many price levels to keep)
+    /// How many of the best levels per side `bids`, `asks` and `snapshot` return at most.
     ///
-    /// We don't need to track every single price level, just the best ones because:
-    /// - Trading reality 90% of volume happens in the top 5-10 price levels
-    /// - Execution priority: Orders get filled from best price first, so deep levels often don't matter
-    /// - Market efficiency: If you're buying and best ask is $0.67, you'll never pay $0.95
-    /// - Risk management: Large orders that would hit deep levels are usually broken up
-    /// - Data freshness: Deep levels often have stale orders from hours/days ago
-    ///
-    /// Typical values: 10-50 for retail, 100-500 for institutional HFT systems
-    max_depth: usize,
+    /// This limits reads, not storage. Feeds never resend an unchanged level, so a deeper level
+    /// must be kept in order to reappear when the better ones are removed.
+    pub(crate) max_depth: usize,
 }
 
 impl OrderBook {
     /// Create a new order book
     /// Just sets up empty bid/ask maps and basic metadata
     pub fn new(token_id: String, max_depth: usize) -> Self {
-        // Hash the token_id once for fast lookups later
-        let token_id_hash = {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            token_id.hash(&mut hasher);
-            hasher.finish()
-        };
-
         Self {
             token_id,
-            token_id_hash,
             sequence: 0, // Start at 0, will increment as we get updates
             timestamp: Utc::now(),
             bids: BTreeMap::new(), // Empty to start - using Price/Qty types
@@ -241,13 +222,18 @@ impl OrderBook {
         math::mid_price_fast(best_bid_ticks, best_ask_ticks)
     }
 
-    /// Get all bids up to a certain depth (top N price levels)
+    /// Cap a requested depth at `max_depth`, which is also the default.
+    fn read_depth(&self, depth: Option<usize>) -> usize {
+        depth.map_or(self.max_depth, |depth| depth.min(self.max_depth))
+    }
+
+    /// Get the best bids, at most `depth` and never more than the book's maximum depth
     /// Returns them in descending price order (best bids first)
     ///
     /// PERFORMANCE: Converts from internal fixed-point to external Decimal format
     /// Only call this when you need to return data to external APIs
     pub fn bids(&self, depth: Option<usize>) -> Vec<BookLevel> {
-        let depth = depth.unwrap_or(self.max_depth);
+        let depth = self.read_depth(depth);
         self.bids
             .iter()
             .rev() // Reverse because we want highest prices first
@@ -259,13 +245,13 @@ impl OrderBook {
             .collect()
     }
 
-    /// Get all asks up to a certain depth (top N price levels)
+    /// Get the best asks, at most `depth` and never more than the book's maximum depth
     /// Returns them in ascending price order (best asks first)
     ///
     /// PERFORMANCE: Converts from internal fixed-point to external Decimal format
     /// Only call this when you need to return data to external APIs
     pub fn asks(&self, depth: Option<usize>) -> Vec<BookLevel> {
-        let depth = depth.unwrap_or(self.max_depth);
+        let depth = self.read_depth(depth);
         self.asks
             .iter() // Already in ascending order, so no need to reverse
             .take(depth) // Only take the top N levels
@@ -276,10 +262,10 @@ impl OrderBook {
             .collect()
     }
 
-    /// Get all bids in fast internal format
+    /// Same levels as [`Self::bids`] in fast internal format
     /// Use this for internal calculations to avoid conversion overhead
     pub fn bids_fast(&self, depth: Option<usize>) -> Vec<FastBookLevel> {
-        let depth = depth.unwrap_or(self.max_depth);
+        let depth = self.read_depth(depth);
         self.bids
             .iter()
             .rev() // Reverse because we want highest prices first
@@ -288,10 +274,10 @@ impl OrderBook {
             .collect()
     }
 
-    /// Get all asks in fast internal format (PERFORMANCE OPTIMIZED)
+    /// Same levels as [`Self::asks`] in fast internal format
     /// Use this for internal calculations to avoid conversion overhead
     pub fn asks_fast(&self, depth: Option<usize>) -> Vec<FastBookLevel> {
-        let depth = depth.unwrap_or(self.max_depth);
+        let depth = self.read_depth(depth);
         self.asks
             .iter() // Already in ascending order, so no need to reverse
             .take(depth) // Only take the top N levels
@@ -306,8 +292,8 @@ impl OrderBook {
         crate::types::OrderBook {
             token_id: self.token_id.clone(),
             timestamp: self.timestamp,
-            bids: self.bids(None), // Get all bids (up to max_depth)
-            asks: self.asks(None), // Get all asks (up to max_depth)
+            bids: self.bids(None),
+            asks: self.asks(None),
             sequence: self.sequence,
         }
     }
@@ -328,7 +314,6 @@ impl OrderBook {
         self.asks = asks;
         self.sequence = snapshot.sequence;
         self.timestamp = snapshot.timestamp;
-        self.trim_depth();
         Ok(())
     }
 
@@ -382,43 +367,18 @@ impl OrderBook {
     pub fn apply_level(&mut self, side: Side, price: Decimal, size: Decimal) -> Result<()> {
         let level = self.validated_level(&BookLevel { price, size })?;
         self.apply_level_fast(side, level.price, level.size);
-        self.trim_depth();
         Ok(())
     }
 
-    /// Apply a delta update to the book (LEGACY VERSION - for external API compatibility)
-    /// A "delta" is an incremental change - like "add 100 tokens at $0.65" or "remove all at $0.70"
-    ///
-    /// This method converts the external Decimal delta to our internal fixed-point format
-    /// and then calls the fast version. Use apply_delta_fast() directly when possible.
-    pub fn apply_delta(&mut self, delta: OrderDelta) -> Result<()> {
-        // Convert to fast internal format with tick alignment validation
-        let tick_size_decimal = self.tick_size_ticks.map(price_to_decimal);
-        let fast_delta = FastOrderDelta::from_order_delta(&delta, tick_size_decimal)
-            .map_err(|e| PolyfillError::validation(format!("Invalid delta: {}", e)))?;
-
-        // Use the fast internal version
-        self.apply_delta_fast(fast_delta)
-    }
-
-    /// Apply a delta update to the book
-    ///
-    /// This is the high-performance version that works directly with fixed-point data.
-    /// It includes tick alignment validation and is much faster than the Decimal version.
-    ///
-    /// Performance improvement: ~50x faster than the old Decimal version!
-    /// - No Decimal conversions in the hot path
-    /// - Integer comparisons instead of Decimal comparisons
-    /// - No memory allocations for price/size operations
+    /// Apply `delta` to its price level, then advance the book's sequence and timestamp.
+    /// A delta that is not newer than the book is ignored.
     ///
     /// # Errors
-    /// Rejects negative sizes, token mismatches and tick misalignment without changing the book.
-    pub fn apply_delta_fast(&mut self, delta: FastOrderDelta) -> Result<()> {
-        if delta.size < 0 {
-            return Err(PolyfillError::validation("negative book level size"));
+    /// Leaves the book unchanged on a token mismatch or any [`Self::apply_level`] error.
+    pub fn apply_delta(&mut self, delta: OrderDelta) -> Result<()> {
+        if delta.token_id != self.token_id {
+            return Err(PolyfillError::validation("Token ID mismatch"));
         }
-        // Validate sequence ordering - ignore old updates that arrive late
-        // This is crucial for maintaining data integrity in real-time systems
         if delta.sequence <= self.sequence {
             trace!(
                 "Ignoring stale delta: {} <= {}",
@@ -427,109 +387,36 @@ impl OrderBook {
             );
             return Ok(());
         }
-
-        // Validate token ID hash matches (fast string comparison avoidance)
-        if delta.token_id_hash != self.token_id_hash {
-            return Err(PolyfillError::validation("Token ID mismatch"));
-        }
-
-        self.validate_tick_alignment(delta.price)?;
-
-        // Update our tracking info
+        self.apply_level(delta.side, delta.price, delta.size)?;
         self.sequence = delta.sequence;
         self.timestamp = delta.timestamp;
-
-        // Apply the actual change to the appropriate side (FAST VERSION)
-        match delta.side {
-            Side::BUY => self.apply_bid_delta_fast(delta.price, delta.size),
-            Side::SELL => self.apply_ask_delta_fast(delta.price, delta.size),
-        }
-
-        // Keep the book from getting too deep (memory management)
-        self.trim_depth();
-
         debug!(
-            "Applied fast delta: {} {} @ {} ticks (seq: {})",
+            "Applied delta: {} {} @ {} (seq: {})",
             delta.side.as_str(),
             delta.size,
             delta.price,
             delta.sequence
         );
-
         Ok(())
     }
 
-    /// Apply a bid-side delta (someone wants to buy) - LEGACY VERSION
-    /// If size is 0, it means "remove this price level entirely"
-    /// Otherwise, set the total size at this price level
-    ///
-    /// This converts to fixed-point and calls the fast version
-    #[allow(dead_code)]
-    fn apply_bid_delta(&mut self, price: Decimal, size: Decimal) {
-        // Convert to fixed-point (this should be rare since we use fast path)
-        let price_ticks = decimal_to_price(price).unwrap_or(0);
-        let size_units = decimal_to_qty(size).unwrap_or(0);
-        self.apply_bid_delta_fast(price_ticks, size_units);
-    }
-
-    /// Apply an ask-side delta (someone wants to sell) - LEGACY VERSION
-    /// Same logic as bids - size of 0 means remove the price level
-    ///
-    /// This converts to fixed-point and calls the fast version
-    #[allow(dead_code)]
-    fn apply_ask_delta(&mut self, price: Decimal, size: Decimal) {
-        // Convert to fixed-point (this should be rare since we use fast path)
-        let price_ticks = decimal_to_price(price).unwrap_or(0);
-        let size_units = decimal_to_qty(size).unwrap_or(0);
-        self.apply_ask_delta_fast(price_ticks, size_units);
-    }
-
-    /// Apply a bid-side delta (someone wants to buy) - FAST VERSION
-    ///
-    /// This is the high-performance version that works directly with fixed-point.
-    /// Much faster than the Decimal version - pure integer operations.
-    fn apply_bid_delta_fast(&mut self, price_ticks: Price, size_units: Qty) {
-        // BEFORE (slow, ~100ns + allocation):
-        // if size.is_zero() {
-        //     self.bids.remove(&price);
-        // } else {
-        //     self.bids.insert(price, size);
-        // }
-
-        // AFTER (fast, ~5ns, no allocation):
-        if size_units == 0 {
-            self.bids.remove(&price_ticks); // No more buyers at this price
-        } else {
-            self.bids.insert(price_ticks, size_units); // Update total size at this price
+    fn side_mut(&mut self, side: Side) -> &mut BTreeMap<Price, Qty> {
+        match side {
+            Side::BUY => &mut self.bids,
+            Side::SELL => &mut self.asks,
         }
     }
 
-    /// Apply an ask-side delta (someone wants to sell) - FAST VERSION
-    ///
-    /// This is the high-performance version that works directly with fixed-point.
-    /// Much faster than the Decimal version - pure integer operations.
-    fn apply_ask_delta_fast(&mut self, price_ticks: Price, size_units: Qty) {
-        // BEFORE (slow, ~100ns + allocation):
-        // if size.is_zero() {
-        //     self.asks.remove(&price);
-        // } else {
-        //     self.asks.insert(price, size);
-        // }
-
-        // AFTER (fast, ~5ns, no allocation):
-        if size_units == 0 {
-            self.asks.remove(&price_ticks); // No more sellers at this price
-        } else {
-            self.asks.insert(price_ticks, size_units); // Update total size at this price
-        }
-    }
-
-    /// Discard projected levels for a rebuild at `max_depth` without changing freshness.
+    /// Add `change` to the size at `price`, removing the level when it reaches zero. Lets a
+    /// feed with finer prices combine several of them in one level.
     #[cfg(feature = "stream")]
-    pub(crate) fn reset_projection(&mut self, max_depth: usize) {
-        self.bids.clear();
-        self.asks.clear();
-        self.max_depth = max_depth;
+    pub(crate) fn adjust_level(&mut self, side: Side, price: Price, change: Qty) {
+        let levels = self.side_mut(side);
+        let size = levels.entry(price).or_default();
+        *size += change;
+        if *size == 0 {
+            levels.remove(&price);
+        }
     }
 
     /// Clear all bids and asks from the book
@@ -548,40 +435,11 @@ impl OrderBook {
     ///
     /// PERFORMANCE: Pure integer operations, no allocations
     pub fn apply_level_fast(&mut self, side: Side, price: Price, size: Qty) {
-        match side {
-            Side::BUY => self.apply_bid_delta_fast(price, size),
-            Side::SELL => self.apply_ask_delta_fast(price, size),
-        }
-    }
-
-    /// Trim the book to maintain depth limits
-    /// We don't want to track every single price level - just the best ones
-    ///
-    /// Why limit depth? Several reasons:
-    /// 1. Memory efficiency: A popular market might have thousands of price levels,
-    ///    but only the top 10-50 levels are actually tradeable with reasonable size
-    /// 2. Performance: Fewer levels = faster iteration when calculating market impact
-    /// 3. Relevance: Deep levels (like bids at $0.01 when best bid is $0.65) are
-    ///    mostly noise and will never get hit in normal trading
-    /// 4. Stale data: Deep levels often contain old orders that haven't been cancelled
-    /// 5. Network bandwidth: Less data to send when streaming updates
-    fn trim_depth(&mut self) {
-        // For bids, remove the LOWEST prices (worst bids) if we have too many
-        // Example: If best bid is $0.65, we don't care about bids at $0.10
-        if self.bids.len() > self.max_depth {
-            let to_remove = self.bids.len() - self.max_depth;
-            for _ in 0..to_remove {
-                self.bids.pop_first(); // Remove lowest bid prices (furthest from market)
-            }
-        }
-
-        // For asks, remove the HIGHEST prices (worst asks) if we have too many
-        // Example: If best ask is $0.67, we don't care about asks at $0.95
-        if self.asks.len() > self.max_depth {
-            let to_remove = self.asks.len() - self.max_depth;
-            for _ in 0..to_remove {
-                self.asks.pop_last(); // Remove highest ask prices (furthest from market)
-            }
+        let levels = self.side_mut(side);
+        if size == 0 {
+            levels.remove(&price);
+        } else {
+            levels.insert(price, size);
         }
     }
 
@@ -744,13 +602,6 @@ pub struct MarketImpact {
 /// Thread-safe order book manager
 /// This manages multiple order books (one per token) and handles concurrent access
 /// Multiple threads can read/write different books simultaneously
-///
-/// The depth limiting becomes even more critical here because we might be tracking
-/// hundreds or thousands of different tokens simultaneously. If each book had
-/// unlimited depth, we could easily use gigabytes of RAM for mostly useless data.
-///
-/// Example: 1000 tokens × 1000 price levels × 32 bytes per level = 32MB just for prices
-/// With depth limiting: 1000 tokens × 50 levels × 32 bytes = 1.6MB (20x less memory)
 #[derive(Debug)]
 pub struct OrderBookManager {
     /// Books keyed by (Exchange, symbol). For Polymarket the symbol is a token_id,
@@ -760,7 +611,7 @@ pub struct OrderBookManager {
 }
 
 impl OrderBookManager {
-    /// Create a new order book manager
+    /// Create a new order book manager whose books return at most `max_depth` levels per side
     pub fn new(max_depth: usize) -> Self {
         Self {
             books: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -788,44 +639,6 @@ impl OrderBookManager {
             .write()
             .await
             .insert((exchange, symbol.to_string()), book);
-    }
-
-    /// Atomically replace the book for `symbol` on `exchange` with `snapshot`, using the
-    /// manager's depth limit and the book's configured tick size.
-    ///
-    /// # Errors
-    /// Leaves the entry untouched if either token ID differs from `symbol`, the tick size
-    /// changes during validation, or [`OrderBook::apply_snapshot`] rejects the snapshot.
-    pub async fn set_snapshot(
-        &self,
-        exchange: Exchange,
-        symbol: &str,
-        snapshot: &crate::types::OrderBook,
-    ) -> Result<()> {
-        let key = (exchange, symbol.to_string());
-        let configured_tick = |book: Option<&OrderBook>| match book {
-            Some(book) if book.token_id != symbol => {
-                Err(PolyfillError::validation("snapshot token_id mismatch"))
-            },
-            Some(book) => Ok(book.tick_size_ticks),
-            None => Ok(None),
-        };
-
-        let mut replacement = OrderBook::new(symbol.to_string(), self.max_depth);
-        replacement.tick_size_ticks = configured_tick(self.books.read().await.get(&key))?;
-        replacement.apply_snapshot(snapshot)?;
-
-        // Validate and trim without holding the manager lock, then publish only if still valid.
-        let _previous = {
-            let mut books = self.books.write().await;
-            if configured_tick(books.get(&key))? != replacement.tick_size_ticks {
-                return Err(PolyfillError::validation(
-                    "tick size changed during snapshot validation",
-                ));
-            }
-            books.insert(key, replacement)
-        };
-        Ok(())
     }
 
     /// Update a book with a delta.
@@ -900,6 +713,8 @@ impl OrderBookManager {
 
 /// Order book analytics and statistics
 /// Provides a summary view of the book's health and characteristics
+///
+/// Counts and total sizes cover every level held, including those beyond the maximum depth.
 #[derive(Debug, Clone)]
 pub struct BookAnalytics {
     pub token_id: String,
@@ -953,9 +768,8 @@ impl OrderBook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
-    use std::str::FromStr;
-    use std::time::Duration; // Convenient macro for creating Decimal literals
+    use rust_decimal_macros::dec; // Convenient macro for creating Decimal literals
+    use std::time::Duration;
 
     #[test]
     fn test_order_book_creation() {
@@ -988,31 +802,6 @@ mod tests {
     }
 
     #[test]
-    fn negative_fast_delta_preserves_last_valid_bid() {
-        let mut book = OrderBook::new("test_token".to_string(), 10);
-        let bid = FastOrderDelta {
-            token_id_hash: book.token_id_hash,
-            timestamp: chrono::DateTime::UNIX_EPOCH,
-            side: Side::BUY,
-            price: 5000,
-            size: 10000,
-            sequence: 1,
-        };
-        book.apply_delta_fast(bid).unwrap();
-
-        let invalid = FastOrderDelta {
-            timestamp: bid.timestamp + Duration::from_secs(1),
-            size: -1,
-            sequence: 2,
-            ..bid
-        };
-        assert!(book.apply_delta_fast(invalid).is_err());
-        assert_eq!(book.bids.get(&bid.price), Some(&bid.size));
-        assert_eq!(book.sequence, bid.sequence);
-        assert_eq!(book.timestamp, bid.timestamp);
-    }
-
-    #[test]
     fn tiny_negative_decimal_delta_does_not_delete_last_valid_ask() {
         let mut book = OrderBook::new("test_token".to_string(), 10);
         let mut ask = OrderDelta {
@@ -1028,7 +817,6 @@ mod tests {
         ask.timestamp += Duration::from_secs(1);
         ask.size = dec!(-0.00001);
         ask.sequence = 2;
-        assert!(FastOrderDelta::from_order_delta(&ask, None).is_err());
         assert!(book.apply_delta(ask).is_err());
         assert_eq!(book.best_ask().unwrap().size, dec!(1));
         assert_eq!(book.sequence, 1);
@@ -1091,112 +879,44 @@ mod tests {
         assert!(impact.average_price < dec!(0.51)); // But not as bad as second level
     }
 
-    #[test]
-    fn test_apply_bid_delta_legacy() {
-        let mut book = OrderBook::new("test_token".to_string(), 10);
-
-        // Test adding a bid
-        book.apply_bid_delta(
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("100.0").unwrap(),
-        );
-
-        let best_bid = book.best_bid();
-        assert!(best_bid.is_some());
-        let bid = best_bid.unwrap();
-        assert_eq!(bid.price, Decimal::from_str("0.75").unwrap());
-        assert_eq!(bid.size, Decimal::from_str("100.0").unwrap());
-
-        // Test updating the bid
-        book.apply_bid_delta(
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("150.0").unwrap(),
-        );
-        let updated_bid = book.best_bid().unwrap();
-        assert_eq!(updated_bid.size, Decimal::from_str("150.0").unwrap());
-
-        // Test removing the bid
-        book.apply_bid_delta(Decimal::from_str("0.75").unwrap(), Decimal::ZERO);
-        assert!(book.best_bid().is_none());
-    }
-
-    #[test]
-    fn test_apply_ask_delta_legacy() {
-        let mut book = OrderBook::new("test_token".to_string(), 10);
-
-        // Test adding an ask
-        book.apply_ask_delta(
-            Decimal::from_str("0.76").unwrap(),
-            Decimal::from_str("50.0").unwrap(),
-        );
-
-        let best_ask = book.best_ask();
-        assert!(best_ask.is_some());
-        let ask = best_ask.unwrap();
-        assert_eq!(ask.price, Decimal::from_str("0.76").unwrap());
-        assert_eq!(ask.size, Decimal::from_str("50.0").unwrap());
-
-        // Test updating the ask
-        book.apply_ask_delta(
-            Decimal::from_str("0.76").unwrap(),
-            Decimal::from_str("75.0").unwrap(),
-        );
-        let updated_ask = book.best_ask().unwrap();
-        assert_eq!(updated_ask.size, Decimal::from_str("75.0").unwrap());
-
-        // Test removing the ask
-        book.apply_ask_delta(Decimal::from_str("0.76").unwrap(), Decimal::ZERO);
-        assert!(book.best_ask().is_none());
+    fn apply_levels(book: &mut OrderBook, levels: &[(Side, Decimal, Decimal)]) {
+        for &(side, price, size) in levels {
+            book.apply_level(side, price, size).unwrap();
+        }
     }
 
     #[test]
     fn test_liquidity_analysis() {
         let mut book = OrderBook::new("test_token".to_string(), 10);
-
-        // Build order book using legacy methods
-        book.apply_bid_delta(
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("100.0").unwrap(),
-        );
-        book.apply_bid_delta(
-            Decimal::from_str("0.74").unwrap(),
-            Decimal::from_str("50.0").unwrap(),
-        );
-        book.apply_ask_delta(
-            Decimal::from_str("0.76").unwrap(),
-            Decimal::from_str("80.0").unwrap(),
-        );
-        book.apply_ask_delta(
-            Decimal::from_str("0.77").unwrap(),
-            Decimal::from_str("120.0").unwrap(),
+        apply_levels(
+            &mut book,
+            &[
+                (Side::BUY, dec!(0.75), dec!(100)),
+                (Side::BUY, dec!(0.74), dec!(50)),
+                (Side::SELL, dec!(0.76), dec!(80)),
+                (Side::SELL, dec!(0.77), dec!(120)),
+            ],
         );
 
         // Test liquidity at specific price - when buying, we look at ask liquidity
-        let buy_liquidity = book.liquidity_at_price(Decimal::from_str("0.76").unwrap(), Side::BUY);
-        assert_eq!(buy_liquidity, Decimal::from_str("80.0").unwrap());
+        assert_eq!(book.liquidity_at_price(dec!(0.76), Side::BUY), dec!(80));
 
         // Test liquidity at specific price - when selling, we look at bid liquidity
-        let sell_liquidity =
-            book.liquidity_at_price(Decimal::from_str("0.75").unwrap(), Side::SELL);
-        assert_eq!(sell_liquidity, Decimal::from_str("100.0").unwrap());
+        assert_eq!(book.liquidity_at_price(dec!(0.75), Side::SELL), dec!(100));
 
         // Test liquidity in range - when buying, we look at ask liquidity in range
-        let buy_range_liquidity = book.liquidity_in_range(
-            Decimal::from_str("0.74").unwrap(),
-            Decimal::from_str("0.77").unwrap(),
-            Side::BUY,
-        );
         // Should include ask liquidity: 80 (0.76 ask) + 120 (0.77 ask) = 200
-        assert_eq!(buy_range_liquidity, Decimal::from_str("200.0").unwrap());
+        assert_eq!(
+            book.liquidity_in_range(dec!(0.74), dec!(0.77), Side::BUY),
+            dec!(200)
+        );
 
         // Test liquidity in range - when selling, we look at bid liquidity in range
-        let sell_range_liquidity = book.liquidity_in_range(
-            Decimal::from_str("0.74").unwrap(),
-            Decimal::from_str("0.77").unwrap(),
-            Side::SELL,
-        );
         // Should include bid liquidity: 50 (0.74 bid) + 100 (0.75 bid) = 150
-        assert_eq!(sell_range_liquidity, Decimal::from_str("150.0").unwrap());
+        assert_eq!(
+            book.liquidity_in_range(dec!(0.74), dec!(0.77), Side::SELL),
+            dec!(150)
+        );
     }
 
     #[test]
@@ -1207,21 +927,17 @@ mod tests {
         assert!(book.is_valid());
 
         // Add normal levels
-        book.apply_bid_delta(
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("100.0").unwrap(),
-        );
-        book.apply_ask_delta(
-            Decimal::from_str("0.76").unwrap(),
-            Decimal::from_str("80.0").unwrap(),
+        apply_levels(
+            &mut book,
+            &[
+                (Side::BUY, dec!(0.75), dec!(100)),
+                (Side::SELL, dec!(0.76), dec!(80)),
+            ],
         );
         assert!(book.is_valid());
 
         // Create crossed book (invalid) - bid higher than ask
-        book.apply_bid_delta(
-            Decimal::from_str("0.77").unwrap(),
-            Decimal::from_str("50.0").unwrap(),
-        );
+        apply_levels(&mut book, &[(Side::BUY, dec!(0.77), dec!(50))]);
         assert!(!book.is_valid());
     }
 
@@ -1233,10 +949,7 @@ mod tests {
         assert!(!book.is_stale(Duration::from_secs(60))); // 60 second threshold
 
         // Add some data
-        book.apply_bid_delta(
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("100.0").unwrap(),
-        );
+        apply_levels(&mut book, &[(Side::BUY, dec!(0.75), dec!(100))]);
         assert!(!book.is_stale(Duration::from_secs(60)));
 
         // Note: We can't easily test actual staleness without manipulating time,
@@ -1244,66 +957,40 @@ mod tests {
     }
 
     #[test]
-    fn test_depth_management() {
-        let mut book = OrderBook::new("test_token".to_string(), 3); // Only 3 levels
-
-        // Add multiple levels
-        book.apply_bid_delta(
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("100.0").unwrap(),
-        );
-        book.apply_bid_delta(
-            Decimal::from_str("0.74").unwrap(),
-            Decimal::from_str("50.0").unwrap(),
-        );
-        book.apply_bid_delta(
-            Decimal::from_str("0.73").unwrap(),
-            Decimal::from_str("20.0").unwrap(),
+    fn test_reads_return_at_most_max_depth_levels() {
+        let mut book = OrderBook::new("test_token".to_string(), 2);
+        apply_levels(
+            &mut book,
+            &[
+                (Side::BUY, dec!(0.75), dec!(100)),
+                (Side::BUY, dec!(0.74), dec!(50)),
+                (Side::BUY, dec!(0.73), dec!(20)),
+                (Side::SELL, dec!(0.76), dec!(80)),
+                (Side::SELL, dec!(0.77), dec!(40)),
+                (Side::SELL, dec!(0.78), dec!(30)),
+            ],
         );
 
-        book.apply_ask_delta(
-            Decimal::from_str("0.76").unwrap(),
-            Decimal::from_str("80.0").unwrap(),
-        );
-        book.apply_ask_delta(
-            Decimal::from_str("0.77").unwrap(),
-            Decimal::from_str("40.0").unwrap(),
-        );
-        book.apply_ask_delta(
-            Decimal::from_str("0.78").unwrap(),
-            Decimal::from_str("30.0").unwrap(),
-        );
-
-        // Should have levels on each side
-        let bids = book.bids(Some(3));
-        let asks = book.asks(Some(3));
-
-        assert!(bids.len() <= 3);
-        assert!(asks.len() <= 3);
-
-        // Best levels should be there
-        assert_eq!(
-            book.best_bid().unwrap().price,
-            Decimal::from_str("0.75").unwrap()
-        );
-        assert_eq!(
-            book.best_ask().unwrap().price,
-            Decimal::from_str("0.76").unwrap()
-        );
+        for (depth, expected) in [(None, 2), (Some(3), 2), (Some(1), 1)] {
+            let ticks = |levels: Vec<FastBookLevel>| -> Vec<Price> {
+                levels.iter().map(|level| level.price).collect()
+            };
+            assert_eq!(ticks(book.bids_fast(depth)), [7500, 7400][..expected]);
+            assert_eq!(ticks(book.asks_fast(depth)), [7600, 7700][..expected]);
+            assert_eq!(book.bids(depth).len(), expected);
+            assert_eq!(book.asks(depth).len(), expected);
+        }
     }
 
     #[test]
     fn test_fast_operations() {
         let mut book = OrderBook::new("test_token".to_string(), 10);
-
-        // Test using legacy methods which call fast operations internally
-        book.apply_bid_delta(
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("100.0").unwrap(),
-        );
-        book.apply_ask_delta(
-            Decimal::from_str("0.76").unwrap(),
-            Decimal::from_str("80.0").unwrap(),
+        apply_levels(
+            &mut book,
+            &[
+                (Side::BUY, dec!(0.75), dec!(100)),
+                (Side::SELL, dec!(0.76), dec!(80)),
+            ],
         );
 
         let best_bid_fast = book.best_bid_fast();
@@ -1318,164 +1005,6 @@ mod tests {
 
         assert!(spread_fast.is_some()); // Should have a spread
         assert!(mid_fast.is_some()); // Should have a mid price
-    }
-
-    #[tokio::test]
-    async fn test_manager_snapshot_uses_manager_depth_only_on_success() {
-        let manager = OrderBookManager::new(1);
-        let exchange = Exchange::Polymarket;
-        let symbol = "test_token";
-        let mut book = OrderBook::new(symbol.to_string(), 10);
-        book.set_tick_size_ticks(100);
-        book.apply_level_fast(Side::BUY, 4000, 10000);
-        book.apply_level_fast(Side::BUY, 4500, 20000);
-        book.apply_level_fast(Side::SELL, 5500, 30000);
-        book.apply_level_fast(Side::SELL, 6000, 40000);
-        let mut snapshot = book.snapshot();
-        let token_id_hash = book.token_id_hash;
-        manager.set_book(exchange, symbol, book).await;
-
-        // Even a level outside the retained depth must pass tick validation.
-        snapshot.asks[1].price = dec!(0.605);
-        assert!(manager
-            .set_snapshot(exchange, symbol, &snapshot)
-            .await
-            .is_err());
-        let unchanged = manager.get_or_create_book(exchange, symbol).await;
-        assert_eq!(unchanged.token_id, symbol);
-        assert_eq!(unchanged.token_id_hash, token_id_hash);
-        assert_eq!(unchanged.max_depth, 10);
-        assert_eq!(unchanged.bids.len(), 2);
-        assert_eq!(unchanged.asks.len(), 2);
-
-        snapshot.asks[1].price = dec!(0.6);
-        manager
-            .set_snapshot(exchange, symbol, &snapshot)
-            .await
-            .unwrap();
-        let stored = manager.get_or_create_book(exchange, symbol).await;
-        assert_eq!(stored.tick_size_ticks, Some(100));
-        assert_eq!(stored.max_depth, 1);
-        assert_eq!(stored.bids, BTreeMap::from([(4500, 20000)]));
-        assert_eq!(stored.asks, BTreeMap::from([(5500, 30000)]));
-    }
-
-    #[tokio::test]
-    async fn test_manager_rejects_snapshot_if_tick_changes_before_commit() {
-        let manager = OrderBookManager::new(1);
-        let exchange = Exchange::Polymarket;
-        let symbol = "test_token";
-        let mut book = OrderBook::new(symbol.to_string(), 10);
-        let mut snapshot = book.snapshot();
-        snapshot.bids.push(BookLevel {
-            price: dec!(0.405),
-            size: Decimal::ONE,
-        });
-        book.set_tick_size_ticks(100);
-
-        // Tokio queues locks in FIFO order: read the old tick, install the new book, then commit.
-        let gate = manager.books.write().await;
-        let update = manager.set_snapshot(exchange, symbol, &snapshot);
-        let install = manager.set_book(exchange, symbol, book);
-        tokio::pin!(update, install);
-        assert!(futures::poll!(&mut update).is_pending());
-        assert!(futures::poll!(&mut install).is_pending());
-        drop(gate);
-        assert!(futures::poll!(&mut update).is_pending());
-        assert!(futures::poll!(&mut install).is_ready());
-        assert!(update.await.is_err());
-
-        let stored = manager.get_or_create_book(exchange, symbol).await;
-        assert_eq!(stored.tick_size_ticks, Some(100));
-        assert!(stored.bids.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_manager_snapshot_failure_preserves_book_and_tick() {
-        let manager = OrderBookManager::new(10);
-        let exchange = Exchange::Polymarket;
-        let symbol = "test_token";
-        let mut book = OrderBook::new(symbol.to_string(), 10);
-        book.set_tick_size(dec!(0.01)).unwrap();
-        let mut snapshot = book.snapshot();
-        manager.set_book(exchange, symbol, book).await;
-
-        snapshot.sequence = 7;
-        snapshot.bids.push(BookLevel {
-            price: dec!(0.4),
-            size: dec!(1),
-        });
-        snapshot.asks.push(BookLevel {
-            price: dec!(0.6),
-            size: dec!(2),
-        });
-        manager
-            .set_snapshot(exchange, symbol, &snapshot)
-            .await
-            .unwrap();
-        let before = manager.get_or_create_book(exchange, symbol).await;
-        assert_eq!(before.sequence, 7);
-        assert_eq!(
-            before.best_bid_fast(),
-            Some(FastBookLevel::new(4000, 10000))
-        );
-        assert_eq!(
-            before.best_ask_fast(),
-            Some(FastBookLevel::new(6000, 20000))
-        );
-
-        snapshot.sequence += 1;
-        snapshot.timestamp += chrono::Duration::seconds(1);
-        snapshot.bids[0].price = dec!(0.45);
-        snapshot.asks[0].price = dec!(0.55);
-        for (price, size) in [
-            (dec!(0.65), Decimal::MAX),
-            (dec!(0.55004), Decimal::ONE),
-            (dec!(0.555), Decimal::ONE),
-        ] {
-            snapshot.asks.push(BookLevel { price, size });
-            assert!(manager
-                .set_snapshot(exchange, symbol, &snapshot)
-                .await
-                .is_err());
-            let after = manager.get_or_create_book(exchange, symbol).await;
-            assert_eq!(after.bids, before.bids);
-            assert_eq!(after.asks, before.asks);
-            assert_eq!(after.sequence, before.sequence);
-            assert_eq!(after.timestamp, before.timestamp);
-            assert_eq!(after.tick_size_ticks, Some(100));
-            snapshot.asks.pop();
-        }
-    }
-
-    #[tokio::test]
-    async fn test_manager_rejects_invalid_initial_snapshot_without_inserting() {
-        let manager = OrderBookManager::new(10);
-        let exchange = Exchange::Polymarket;
-        let symbol = "test_token";
-        let mut snapshot = OrderBook::new(symbol.to_string(), 10).snapshot();
-        assert!(manager
-            .set_snapshot(exchange, "other", &snapshot)
-            .await
-            .is_err());
-
-        snapshot.asks.push(BookLevel {
-            price: dec!(0.6),
-            size: Decimal::MAX,
-        });
-        assert!(manager
-            .set_snapshot(exchange, symbol, &snapshot)
-            .await
-            .is_err());
-        assert!(manager.get_all_books().await.is_empty());
-
-        snapshot.asks[0].size = Decimal::ONE;
-        manager
-            .set_snapshot(exchange, symbol, &snapshot)
-            .await
-            .unwrap();
-        let stored = manager.get_book(exchange, symbol).await.unwrap();
-        assert_eq!(stored.asks[0].size, Decimal::ONE);
     }
 
     #[test]
@@ -1622,29 +1151,30 @@ mod tests {
 
     #[test]
     fn test_apply_level_insert_replace_and_remove() {
-        let mut book = OrderBook::new("test_token".to_string(), 10);
-        book.sequence = 23;
-        let timestamp = book.timestamp;
+        for side in [Side::BUY, Side::SELL] {
+            let mut book = OrderBook::new("test_token".to_string(), 10);
+            book.sequence = 23;
+            let timestamp = book.timestamp;
+            let levels = |book: &OrderBook| match side {
+                Side::BUY => book.bids_fast(None),
+                Side::SELL => book.asks_fast(None),
+            };
 
-        book.apply_level(Side::BUY, dec!(0.50004), dec!(10))
-            .unwrap();
-        assert_eq!(book.best_bid().unwrap().price, dec!(0.5));
-        assert_eq!(book.best_bid().unwrap().size, dec!(10));
+            for (size, expected) in [(dec!(10), 100_000), (dec!(20), 200_000)] {
+                book.apply_level(side, dec!(0.50004), size).unwrap();
+                assert_eq!(levels(&book), [FastBookLevel::new(5000, expected)]);
+            }
 
-        book.apply_level(Side::BUY, dec!(0.50004), dec!(20))
-            .unwrap();
-        assert_eq!(book.bids(None).len(), 1);
-        assert_eq!(book.best_bid().unwrap().size, dec!(20));
-
-        book.apply_level(Side::BUY, dec!(0.50004), Decimal::ZERO)
-            .unwrap();
-        assert!(book.best_bid().is_none());
-        assert_eq!(book.timestamp, timestamp);
-        assert_eq!(book.sequence, 23);
+            book.apply_level(side, dec!(0.50004), Decimal::ZERO)
+                .unwrap();
+            assert!(levels(&book).is_empty());
+            assert_eq!(book.timestamp, timestamp);
+            assert_eq!(book.sequence, 23);
+        }
     }
 
     #[test]
-    fn test_apply_level_discards_levels_beyond_max_depth() {
+    fn test_removing_a_better_level_reveals_a_deeper_one() {
         let mut book = OrderBook::new("test_token".to_string(), 50);
         book.sequence = 23;
         let timestamp = book.timestamp;
@@ -1653,11 +1183,13 @@ mod tests {
                 .unwrap();
         }
 
+        assert_eq!(book.snapshot().bids.last().unwrap().price, dec!(0.9951));
+
         book.apply_level(Side::BUY, dec!(1), Decimal::ZERO).unwrap();
 
         let snapshot = book.snapshot();
-        assert_eq!(snapshot.bids.len(), 49);
-        assert!(!snapshot.bids.iter().any(|level| level.price == dec!(0.995)));
+        assert_eq!(snapshot.bids.len(), 50);
+        assert_eq!(snapshot.bids.last().unwrap().price, dec!(0.995));
         assert_eq!(snapshot.timestamp, timestamp);
         assert_eq!(snapshot.sequence, 23);
     }
