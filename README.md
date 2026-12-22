@@ -59,8 +59,7 @@ The order API changed, so code written for 0.2 or for `polymarket-rs-client` nee
 | `OrderOptions` with optional fields | `OrderRules`, all fields required; see `ClobMarketDetails::order_rules` |
 | `create_order(&args, expiration, options).await` | `create_order(&args, &rules, now_ms)` |
 | `create_market_order(&args, options).await` | `create_market_order(&args, book, &rules, now_ms)` with a fresh `get_order_book` result |
-| `post_order`, `post_order_with_options`, `create_and_post_order` | `submit(&order, time_in_force)`, returning a `Submission` |
-| `post_orders(&[PostOrderArgs])` | `post_orders(&[(&order, time_in_force)])` |
+| `post_order`, `post_orders`, `post_order_with_options`, `create_and_post_order` | `submit(&order, time_in_force)` for each order, returning a `Submission` |
 | `SignedOrderWithHash { order, expected_order_id }` | `SignedOrder` with `id()` |
 | `cancel(id)`, `cancel_orders`, `cancel_all`, `cancel_market_orders` | `cancel(CancelScope)`, returning a `CancelResponse`; check `outcome(id)` |
 | `get_balance_allowance(params)` | `get_balance_allowance(BalanceAsset)` |
@@ -90,7 +89,7 @@ let order = client.create_order(&args, &rules, now_millis())?;
 // An error here means nothing was sent.
 match client.submit(&order, TimeInForce::Gtc { post_only: true }).await? {
     Submission::Accepted(status) => println!("{} is {status:?}", order.id()),
-    Submission::Rejected(reason) => return Err(reason.into()),
+    Submission::Rejected(error) => return Err(error.into()),
     // The order may be live. Look it up or cancel it before signing a replacement.
     Submission::Unknown(error) => eprintln!("Reconcile {}: {error}", order.id()),
 }

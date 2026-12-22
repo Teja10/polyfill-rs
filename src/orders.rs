@@ -4,9 +4,10 @@
 //! for the Polymarket CLOB, including EIP-712 signature generation.
 
 use crate::auth::sign_order_message;
-use crate::client::OrderArgs;
 use crate::errors::{OrderErrorKind, PolyfillError, Result};
-use crate::types::{MarketOrderArgs, OrderRules, OrderSummary, Route, Side, SignedOrder};
+use crate::types::{
+    MarketOrderArgs, OrderArgs, OrderRules, OrderSummary, Route, Side, SignedOrder,
+};
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{eip712_domain, Eip712Domain};

@@ -131,7 +131,7 @@ where
             println!("post response: order_id={id} status={status:?}");
             query(id).await.map(drop).context("Lookup failed")
         },
-        Submission::Rejected(reason) => Err(anyhow!("Post rejected: {reason}")),
+        Submission::Rejected(error) => Err(error).context("Post rejected"),
         Submission::Unknown(error) => Err(error).context("Post outcome unknown"),
     };
     if placed.is_ok() {
@@ -192,7 +192,7 @@ mod tests {
     async fn unaccepted_posts_cancel_only_the_signed_id_and_still_fail() {
         for submission in [
             Submission::Unknown(PolyfillError::parse("lost response", None)),
-            Submission::Rejected("insufficient balance".into()),
+            Submission::Rejected(PolyfillError::api(400, "insufficient balance")),
         ] {
             let mut target = None;
             let result = finish_order(

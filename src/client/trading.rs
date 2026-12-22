@@ -3,14 +3,17 @@
 use super::{redact_error, ClobClient};
 use crate::errors::{retry_after, PolyfillError, Result};
 use crate::types::{
-    order_body, CancelResponse, CancelScope, MarketOrderArgs, OrderBookSummary, OrderRules,
-    PlacementStatus, Side, SignedOrder, Submission, TimeInForce,
+    order_body, CancelResponse, CancelScope, MarketOrderArgs, OrderArgs, OrderBookSummary,
+    OrderRules, PlacementStatus, SignedOrder, Submission, TimeInForce,
 };
 use crate::utils::time::now_secs;
-use reqwest::{Method, RequestBuilder};
-use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use reqwest::Method;
+use serde::Deserialize;
+use serde_json::json;
+
+/// Lowercase text of the documented errors that do not prove a refusal: the exchange already has
+/// the order, an internal failure replaced the original status, or the order's state is unknown.
+const UNPROVEN_REFUSALS: [&str; 3] = ["duplicated", "context canceled", "could not process order"];
 
 /// Decide what the reply to `POST /order` proves about the order signed as `id`.
 ///
@@ -32,57 +35,33 @@ fn classify_submission(id: &str, status: u16, body: &[u8]) -> Submission {
 
     let unknown = |reason| Submission::Unknown(PolyfillError::parse(reason, None));
     let raw = || String::from_utf8_lossy(body).into_owned();
+    let refused = |reason: Option<String>| {
+        let reason = reason.filter(|text| !text.is_empty()).unwrap_or_else(raw);
+        let folded = reason.to_ascii_lowercase();
+        let error = PolyfillError::api(status, reason);
+        if UNPROVEN_REFUSALS.iter().any(|text| folded.contains(text)) {
+            Submission::Unknown(error)
+        } else {
+            Submission::Rejected(error)
+        }
+    };
     let reply = serde_json::from_slice::<Reply>(body);
     match (status, reply) {
-        (200..=299, Ok(reply)) if reply.success == Some(false) => {
-            Submission::Rejected(reply.error_msg.unwrap_or_else(raw))
-        },
         (200..=299, Ok(reply)) if reply.order_id.as_deref() == Some(id) => {
-            match reply.status.as_deref() {
-                Some("live") => Submission::Accepted(PlacementStatus::Live),
-                Some("matched") => Submission::Accepted(PlacementStatus::Matched),
-                Some("delayed") => Submission::Accepted(PlacementStatus::Delayed),
+            match (reply.success, reply.status.as_deref()) {
+                // A refusal does not name an order, so this reply contradicts itself.
+                (Some(false), _) => Submission::Unknown(PolyfillError::api(status, raw())),
+                (_, Some("live")) => Submission::Accepted(PlacementStatus::Live),
+                (_, Some("matched")) => Submission::Accepted(PlacementStatus::Matched),
+                (_, Some("delayed")) => Submission::Accepted(PlacementStatus::Delayed),
                 _ => unknown("Order response has no documented placement status"),
             }
         },
+        (200..=299, Ok(reply)) if reply.success == Some(false) => refused(reply.error_msg),
         (200..=299, _) => unknown("Order response does not name the signed order"),
-        (400..=407 | 409..=499, reply) => {
-            let reason = reply.ok().and_then(|reply| reply.error).unwrap_or_else(raw);
-            Submission::Rejected(format!("HTTP {status}: {reason}"))
-        },
+        (400..=407 | 409..=499, reply) => refused(reply.ok().and_then(|reply| reply.error)),
         // Timeouts, server errors and redirects do not say whether the order was placed.
         _ => Submission::Unknown(PolyfillError::api(status, raw())),
-    }
-}
-
-// Compatibility types
-#[derive(Debug)]
-pub struct OrderArgs {
-    pub token_id: String,
-    pub price: Decimal,
-    pub size: Decimal,
-    pub side: Side,
-}
-
-impl OrderArgs {
-    pub fn new(token_id: &str, price: Decimal, size: Decimal, side: Side) -> Self {
-        Self {
-            token_id: token_id.to_string(),
-            price,
-            size,
-            side,
-        }
-    }
-}
-
-impl Default for OrderArgs {
-    fn default() -> Self {
-        Self {
-            token_id: "".to_string(),
-            price: Decimal::ZERO,
-            size: Decimal::ZERO,
-            side: Side::BUY,
-        }
     }
 }
 
@@ -132,6 +111,9 @@ impl ClobClient {
 
     /// Submit `order` once and report what the exchange's reply proves. Never replayed.
     ///
+    /// Dropping this future after its first poll, for example when a `tokio::time::timeout`
+    /// around it expires, can leave the order live. Treat it as [`Submission::Unknown`].
+    ///
     /// # Errors
     ///
     /// An error means nothing was sent: missing credentials, an incompatible or too-near
@@ -144,7 +126,11 @@ impl ClobClient {
     ) -> Result<Submission> {
         let (_, creds) = self.l2_auth()?;
         let body = order_body(order, &creds.api_key, time_in_force, now_secs())?;
-        let request = self.order_request("/order", &body)?;
+        let request = self
+            .signed_request(Method::POST, "/order", Some(serde_json::to_vec(&body)?))?
+            .header("Accept", "application/json")
+            .header("Origin", "https://polymarket.com")
+            .header("Referer", "https://polymarket.com/");
         let (response, signature) = match self.execute_signed(request).await {
             Ok(reply) => reply,
             // Building the request and connecting both precede the first byte sent.
@@ -156,55 +142,24 @@ impl ClobClient {
         let hint = retry_after(response.headers());
         let mut submission = match response.bytes().await {
             Ok(body) => classify_submission(&order.id, status, &body),
-            // A refusal status is conclusive even if its explanation never arrives.
-            Err(error) => match classify_submission(&order.id, status, &[]) {
-                Submission::Unknown(_) => Submission::Unknown(error.into()),
-                conclusive => conclusive,
-            },
+            // Without its reason, even a refusal status proves nothing.
+            Err(error) => Submission::Unknown(error.into()),
         };
-        match &mut submission {
-            Submission::Rejected(reason) => redact_error(reason, creds, &signature),
-            Submission::Unknown(PolyfillError::Api {
-                message,
-                retry_after,
-                ..
-            }) => {
-                redact_error(message, creds, &signature);
-                *retry_after = hint;
-            },
-            Submission::Accepted(_) | Submission::Unknown(_) => {},
+        if let Submission::Rejected(PolyfillError::Api {
+            message,
+            retry_after,
+            ..
+        })
+        | Submission::Unknown(PolyfillError::Api {
+            message,
+            retry_after,
+            ..
+        }) = &mut submission
+        {
+            redact_error(message, creds, &signature);
+            *retry_after = hint;
         }
         Ok(submission)
-    }
-
-    /// Post several signed orders in one request and return the raw per-order results.
-    ///
-    /// # Errors
-    ///
-    /// A validation, authentication or connection error means nothing was sent. After any other
-    /// error the orders may be live: reconcile each by [`SignedOrder::id`] before replacing it.
-    pub async fn post_orders(&self, orders: &[(&SignedOrder, TimeInForce)]) -> Result<Value> {
-        if orders.is_empty() {
-            return Ok(Value::Array(Vec::new()));
-        }
-
-        let (_, creds) = self.l2_auth()?;
-        let now = now_secs();
-        let body = orders
-            .iter()
-            .map(|&(order, time_in_force)| order_body(order, &creds.api_key, time_in_force, now))
-            .collect::<Result<Vec<_>>>()?;
-        self.signed_json(self.order_request("/orders", &body)?)
-            .await
-    }
-
-    fn order_request(&self, endpoint: &str, body: &impl Serialize) -> Result<RequestBuilder> {
-        let bytes = serde_json::to_vec(body)?;
-        Ok(self
-            .signed_request(Method::POST, endpoint, Some(bytes))?
-            .header("Accept", "application/json")
-            .header("Origin", "https://polymarket.com")
-            .header("Referer", "https://polymarket.com/"))
     }
 
     /// Cancel exactly one scope, returning confirmed IDs and per-ID failure reasons.
@@ -233,15 +188,21 @@ impl ClobClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_submission, OrderArgs as ClientOrderArgs};
+    use super::classify_submission;
     use crate::client::tests::{create_test_client_with_auth, reconciliation_client};
-    use crate::types::{OrderRules, PlacementStatus, Route, Side, Submission, TimeInForce};
-    use crate::{ApiCredentials, CancelOutcome, CancelResponse, CancelScope, PolyfillError};
+    use crate::errors::tests::cut_reply;
+    use crate::types::{
+        OrderArgs, OrderRules, PlacementStatus, Route, Side, SignedOrder, Submission, TimeInForce,
+    };
+    use crate::{
+        ApiCredentials, CancelOutcome, CancelResponse, CancelScope, ClobClient, PolyfillError,
+    };
     use alloy_primitives::B256;
     use mockito::{Matcher, Server};
     use rust_decimal::Decimal;
     use serde_json::json;
-    use std::str::FromStr;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
 
     const NOW_MS: u64 = 1_777_000_000_123;
 
@@ -401,7 +362,8 @@ mod tests {
 
     #[test]
     fn submission_outcome_follows_status_then_id() {
-        // None marks an unknown outcome and Err a refusal with its reason.
+        // None marks an unknown outcome and Err a refusal with its reason. Every refusal is an
+        // API error with the reply's status.
         for (status, body, expected) in [
             (
                 200,
@@ -433,86 +395,131 @@ mod tests {
             ),
             (
                 200,
+                r#"{"success":false,"errorMsg":""}"#,
+                Some(Err(r#"{"success":false,"errorMsg":""}"#)),
+            ),
+            (
+                200,
+                r#"{"success":false,"orderID":"id","status":"live","errorMsg":"no"}"#,
+                None,
+            ),
+            (
+                200,
+                r#"{"success":false,"orderID":"","errorMsg":"order is invalid. Duplicated."}"#,
+                None,
+            ),
+            (
+                200,
                 r#"{"success":"false","orderID":"id","status":"live"}"#,
                 None,
             ),
             (200, "", None),
             (302, "", None),
-            (400, r#"{"error":"no"}"#, Some(Err("HTTP 400: no"))),
-            (401, "plain text", Some(Err("HTTP 401: plain text"))),
+            (400, r#"{"error":"no"}"#, Some(Err("no"))),
+            (400, r#"{"error":"order id is invalid. Duplicated."}"#, None),
+            (400, r#"{"error":"Context Canceled"}"#, None),
+            (400, "context canceled", None),
+            (422, r#"{"error":"could not process order"}"#, None),
+            (401, "plain text", Some(Err("plain text"))),
             (408, r#"{"error":"no"}"#, None),
-            (425, "", Some(Err("HTTP 425: "))),
-            (429, r#"{"error":"no"}"#, Some(Err("HTTP 429: no"))),
+            (425, "", Some(Err(""))),
+            (429, r#"{"error":"no"}"#, Some(Err("no"))),
             (500, r#"{"error":"no"}"#, None),
             (503, r#"{"orderID":"id","status":"live"}"#, None),
         ] {
             let actual = classify_submission("id", status, body.as_bytes());
             let actual = match &actual {
                 Submission::Accepted(status) => Some(Ok(*status)),
-                Submission::Rejected(reason) => Some(Err(reason.as_str())),
+                Submission::Rejected(PolyfillError::Api {
+                    status: refusal,
+                    message,
+                    ..
+                }) if *refusal == status => Some(Err(message.as_str())),
+                Submission::Rejected(error) => panic!("{status} {body}: {error:?}"),
                 Submission::Unknown(_) => None,
             };
             assert_eq!(actual, expected, "{status} {body}");
         }
     }
 
+    const POST_ONLY: TimeInForce = TimeInForce::Gtc { post_only: true };
+
+    fn limit_order(client: &ClobClient, side: Side) -> SignedOrder {
+        let args = OrderArgs::new("123", Decimal::new(5, 1), Decimal::from(5), side);
+        client
+            .create_order(&args, &rules(Route::V2), NOW_MS)
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn single_and_batch_posts_preserve_validated_order_fields() {
+    async fn refusals_keep_the_retry_hint_and_hide_credentials() {
         let mut server = Server::new_async().await;
         let client = reconciliation_client(&server.url());
-        let args = ClientOrderArgs::new("123", Decimal::new(5, 1), Decimal::from(5), Side::SELL);
-        let order = client
-            .create_order(&args, &rules(Route::V2), NOW_MS)
-            .unwrap();
+        let mock = server
+            .mock("POST", "/order")
+            .with_status(425)
+            .with_header("retry-after", "7")
+            .with_body(r#"{"error":"restarting, fixture"}"#)
+            .create_async()
+            .await;
+        let order = limit_order(&client, Side::SELL);
+        let Submission::Rejected(error) = client.submit(&order, POST_ONLY).await.unwrap() else {
+            panic!("expected a refusal");
+        };
+        assert!(error.is_retryable());
+        assert!(matches!(
+            error,
+            PolyfillError::Api { status: 425, message, retry_after: Some(delay) }
+                if message == "restarting, [redacted]" && delay == Duration::from_secs(7)
+        ));
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn refusal_without_a_readable_reason_is_unknown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = reconciliation_client(&format!("http://{}", listener.local_addr().unwrap()));
+        let order = limit_order(&client, Side::SELL);
+        let (submission, ()) =
+            tokio::join!(client.submit(&order, POST_ONLY), cut_reply(&listener, 400));
+        assert!(matches!(
+            submission,
+            Ok(Submission::Unknown(PolyfillError::Network { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn submit_posts_the_signed_fields() {
+        let mut server = Server::new_async().await;
+        let client = reconciliation_client(&server.url());
+        let order = limit_order(&client, Side::SELL);
         let mut signed = serde_json::to_value(&order).unwrap();
         signed["expiration"] = json!("0");
         let expected = json!({
             "order": signed, "owner": "fixture", "orderType": "GTC",
             "postOnly": true, "deferExec": false
         });
-        let single = server
+        let mock = server
             .mock("POST", "/order")
-            .match_body(Matcher::Json(expected.clone()))
+            .match_body(Matcher::Json(expected))
             .with_body(json!({"orderID": order.id(), "status": "live"}).to_string())
             .create_async()
             .await;
-        let batch = server
-            .mock("POST", "/orders")
-            .match_body(Matcher::Json(json!([expected])))
-            .with_body(r#"[{"orderID":"b"}]"#)
-            .create_async()
-            .await;
-        let post_only = TimeInForce::Gtc { post_only: true };
         assert!(matches!(
-            client.submit(&order, post_only).await.unwrap(),
+            client.submit(&order, POST_ONLY).await.unwrap(),
             Submission::Accepted(PlacementStatus::Live)
         ));
-        let batched = client.post_orders(&[(&order, post_only)]).await.unwrap();
-        assert_eq!(batched[0]["orderID"], "b");
-        single.assert_async().await;
-        batch.assert_async().await;
+        mock.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn invalid_single_and_mixed_batch_never_post() {
+    async fn invalid_lifetimes_never_post() {
         let mut server = Server::new_async().await;
-        let single = server.mock("POST", "/order").expect(0).create_async().await;
-        let batch = server
-            .mock("POST", "/orders")
-            .expect(0)
-            .create_async()
-            .await;
+        let mock = server.mock("POST", "/order").expect(0).create_async().await;
         let mut client = create_test_client_with_auth(&server.url());
         client.set_api_creds(ApiCredentials::default());
-        let mut args = ClientOrderArgs::new("123", Decimal::new(5, 1), Decimal::from(5), Side::BUY);
-        let buy = client
-            .create_order(&args, &rules(Route::V2), NOW_MS)
-            .unwrap();
-        args.side = Side::SELL;
-        let sell = client
-            .create_order(&args, &rules(Route::V2), NOW_MS)
-            .unwrap();
-        let post_only = TimeInForce::Gtc { post_only: true };
+        let buy = limit_order(&client, Side::BUY);
+        let sell = limit_order(&client, Side::SELL);
         let expired = TimeInForce::Gtd {
             expires_at: NOW_MS / 1000,
             post_only: false,
@@ -526,37 +533,7 @@ mod tests {
                 client.submit(order, time_in_force).await,
                 Err(PolyfillError::Validation { .. })
             ));
-            assert!(matches!(
-                client
-                    .post_orders(&[(&sell, post_only), (order, time_in_force)])
-                    .await,
-                Err(PolyfillError::Validation { .. })
-            ));
         }
-        single.assert_async().await;
-        batch.assert_async().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_order_args_creation() {
-        // Test OrderArgs creation and default values
-        let order_args = ClientOrderArgs::new(
-            "0x123",
-            Decimal::from_str("0.75").unwrap(),
-            Decimal::from_str("100.0").unwrap(),
-            Side::BUY,
-        );
-
-        assert_eq!(order_args.token_id, "0x123");
-        assert_eq!(order_args.price, Decimal::from_str("0.75").unwrap());
-        assert_eq!(order_args.size, Decimal::from_str("100.0").unwrap());
-        assert_eq!(order_args.side, Side::BUY);
-
-        // Test default
-        let default_args = ClientOrderArgs::default();
-        assert_eq!(default_args.token_id, "");
-        assert_eq!(default_args.price, Decimal::ZERO);
-        assert_eq!(default_args.size, Decimal::ZERO);
-        assert_eq!(default_args.side, Side::BUY);
+        mock.assert_async().await;
     }
 }

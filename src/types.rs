@@ -453,6 +453,40 @@ pub struct OrderRules {
     pub builder: B256,
 }
 
+/// Arguments for a limit order, which trades a number of shares at `price` or better.
+#[derive(Debug)]
+pub struct OrderArgs {
+    pub token_id: String,
+    /// USD per share, on the market's tick grid.
+    pub price: Decimal,
+    /// Shares, with at most two decimals.
+    pub size: Decimal,
+    pub side: Side,
+}
+
+impl OrderArgs {
+    /// Collect the arguments of a limit order. Signing checks them against the market's rules.
+    pub fn new(token_id: &str, price: Decimal, size: Decimal, side: Side) -> Self {
+        Self {
+            token_id: token_id.to_string(),
+            price,
+            size,
+            side,
+        }
+    }
+}
+
+impl Default for OrderArgs {
+    fn default() -> Self {
+        Self {
+            token_id: "".to_string(),
+            price: Decimal::ZERO,
+            size: Decimal::ZERO,
+            side: Side::BUY,
+        }
+    }
+}
+
 /// Arguments for a BUY that spends a USD amount immediately.
 #[derive(Debug, Clone)]
 pub struct MarketOrderArgs {
@@ -649,8 +683,10 @@ pub enum PlacementStatus {
 pub enum Submission {
     /// The exchange accepted the order under its signed ID.
     Accepted(PlacementStatus),
-    /// The exchange refused the order, for the given reason. It does not exist.
-    Rejected(String),
+    /// The exchange refused the order, so it does not exist. The error is always
+    /// [`PolyfillError::Api`] with the reply's status, reason and Retry-After; the status is a
+    /// success when only the body refuses. If the error is retryable, so is the order.
+    Rejected(PolyfillError),
     /// The order may be live. Look it up or cancel it by [`SignedOrder::id`] before signing a
     /// replacement, even if the error itself is transient.
     Unknown(PolyfillError),

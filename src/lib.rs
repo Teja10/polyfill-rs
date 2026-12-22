@@ -36,7 +36,7 @@
 //!     let order = client.create_order(&args, &rules, now_millis())?;
 //!     match client.submit(&order, TimeInForce::Gtc { post_only: true }).await? {
 //!         Submission::Accepted(status) => println!("{} is {status:?}", order.id()),
-//!         Submission::Rejected(reason) => println!("Rejected: {reason}"),
+//!         Submission::Rejected(error) => println!("Rejected: {error}"),
 //!         // The order may be live: look it up or cancel it before replacing it.
 //!         Submission::Unknown(error) => println!("Reconcile {}: {error}", order.id()),
 //!     }
@@ -109,6 +109,7 @@ pub use crate::types::{
     OpenOrder,
     OpenOrderParams,
     Order,
+    OrderArgs,
     OrderBook,
     OrderBookSummary,
     OrderDelta,
@@ -137,9 +138,6 @@ pub use crate::types::{
 
 // Re-export client
 pub use crate::client::{ClobClient, PolyfillClient};
-
-// Re-export compatibility types (for easy migration from polymarket-rs-client)
-pub use crate::client::OrderArgs;
 
 // Re-export error types
 pub use crate::errors::{PolyfillError, Result};

@@ -24,8 +24,6 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
 
-pub use trading::OrderArgs;
-
 const FIRST_PAGE: &str = "MA==";
 
 async fn checked_response(
