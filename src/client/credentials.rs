@@ -1,6 +1,6 @@
 //! API credential creation, derivation and revocation.
 
-use super::{retry_after, ApiCreds, ClobClient};
+use super::{ApiCreds, ClobClient};
 use crate::auth::create_l1_headers;
 use crate::errors::{PolyfillError, Result};
 use crate::types::ApiKeysResponse;
@@ -11,11 +11,7 @@ use serde::Deserialize;
 /// Describe a rejection by a credential endpoint without its body, which can echo keys other
 /// than the one used for this request.
 fn credential_error(response: &reqwest::Response, failure: &'static str) -> PolyfillError {
-    PolyfillError::Api {
-        status: response.status().as_u16(),
-        message: failure.into(),
-        retry_after: retry_after(response),
-    }
+    PolyfillError::rejection(response, failure)
 }
 
 fn credential_response(

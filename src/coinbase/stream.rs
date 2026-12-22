@@ -148,20 +148,22 @@ impl CoinbaseStream {
         self
     }
 
-    /// Connect to the WebSocket, returning any handshake error. Authentication
-    /// failures and responses with a retry delay stop automatic retries. Honor
-    /// the returned delay before explicitly connecting again.
+    /// Connect to the WebSocket, returning any handshake error. HTTP 401, 403
+    /// and responses with a retry delay stop automatic retries. Honor the
+    /// returned delay before explicitly connecting again.
     pub async fn connect(&mut self) -> Result<()> {
         self.invalidate();
         self.connection_state = ConnectionState::Connected;
         self.transport.connect().await.inspect_err(|error| {
             if matches!(
                 error,
-                PolyfillError::Auth { .. }
-                    | PolyfillError::RateLimit {
-                        retry_after: Some(_),
-                        ..
-                    }
+                PolyfillError::Api {
+                    status: 401 | 403,
+                    ..
+                } | PolyfillError::Api {
+                    retry_after: Some(_),
+                    ..
+                }
             ) {
                 self.connection_state = ConnectionState::Failed;
             }
@@ -661,7 +663,10 @@ mod tests {
     async fn explicit_connect_denial_does_not_start_a_reconnect_on_poll() {
         let (listener, mut stream) = local().await;
         let result = run(reject_upgrade(&listener, 401, 60), stream.subscribe_batch()).await;
-        assert!(matches!(result, Err(PolyfillError::Auth { .. })));
+        assert!(matches!(
+            result,
+            Err(PolyfillError::Api { status: 401, .. })
+        ));
         assert!(stream.next().await.is_none());
     }
 
@@ -671,7 +676,8 @@ mod tests {
         let result = run(reject_upgrade(&listener, 429, 60), stream.subscribe_batch()).await;
         assert!(matches!(
             result,
-            Err(PolyfillError::RateLimit {
+            Err(PolyfillError::Api {
+                status: 429,
                 retry_after: Some(delay),
                 ..
             }) if delay == Duration::from_secs(60)
@@ -743,7 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_reconnect_returns_the_rate_limit_and_ends() {
+    async fn exhausted_reconnect_returns_the_last_rejection_and_ends() {
         let (listener, stream) = local().await;
         let mut stream = stream.with_reconnect_config(ReconnectConfig {
             max_retries: 1,
@@ -758,7 +764,8 @@ mod tests {
         let result = run(reject_upgrade(&listener, 429, 60), stream.next()).await;
         assert!(matches!(
             result,
-            Some(Err(PolyfillError::RateLimit {
+            Some(Err(PolyfillError::Api {
+                status: 429,
                 retry_after: Some(delay),
                 ..
             })) if delay == Duration::from_secs(60)

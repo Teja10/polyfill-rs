@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::time::{sleep_until, timeout, Instant};
+use tracing::warn;
 
 use crate::errors::PolyfillError;
 use crate::{ApiCredentials, RawMessage, WsTransport};
@@ -167,7 +168,7 @@ pub enum Error {
     Disconnected(Option<u16>),
 }
 
-// Only the private initial request is serializable. Neither this type nor the socket is Debug.
+// Only the private initial request is serializable. It holds credentials, so it is not Debug.
 #[derive(Serialize)]
 struct Auth {
     op: &'static str,
@@ -404,13 +405,16 @@ impl Feed {
     async fn open(&mut self) -> Result<(), Error> {
         if let Err(error) = self.socket.handshake().await {
             match error {
-                PolyfillError::Auth { .. } => {
-                    return Err(Error::Authentication(Rejection::AuthInvalid))
-                },
-                PolyfillError::RateLimit { retry_after, .. } => {
-                    self.retry = retry_after.unwrap_or_default();
-                },
-                _ => {},
+                PolyfillError::Api {
+                    status: 401 | 403, ..
+                } => return Err(Error::Authentication(Rejection::AuthInvalid)),
+                PolyfillError::Api {
+                    status: 429 | 503,
+                    retry_after,
+                    ..
+                } => self.retry = retry_after.unwrap_or_default(),
+                // The transport already removed the URL, headers and response body.
+                error => warn!("PolyBolt connection failed: {error}"),
             }
             return Err(Error::Disconnected(None));
         }
@@ -623,7 +627,7 @@ pub fn subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::tests::{accept as accept_peer, reject_upgrade, run, WireTrace};
+    use crate::transport::tests::{accept as accept_peer, reject_upgrade, run, Logs, WireTrace};
     use futures::{SinkExt, StreamExt};
     use serde_json::Value;
     use std::sync::Arc;
@@ -1061,6 +1065,22 @@ mod tests {
             assert_eq!(feed.retry, Duration::from_secs(61));
         };
         run(server, client).await;
+    }
+
+    #[tokio::test]
+    async fn other_handshake_failures_are_logged_and_retried_without_a_hint() {
+        let (listener, mut feed) = local(Channels::Spot(Provider::Pyth), None).await;
+        let client = async {
+            let logs = Logs::capture();
+            assert_eq!(feed.open().await, Err(Error::Disconnected(None)));
+            assert_eq!(feed.retry, Duration::ZERO);
+            let text = logs.text();
+            assert!(
+                text.contains("404") && !text.contains("untrusted"),
+                "{text}"
+            );
+        };
+        run(reject_upgrade(&listener, 404, 60), client).await;
     }
 
     #[tokio::test]

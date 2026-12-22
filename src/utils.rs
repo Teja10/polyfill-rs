@@ -361,8 +361,7 @@ pub mod retry {
                 result => return result,
             };
             let hint = match &err {
-                PolyfillError::Api { retry_after, .. }
-                | PolyfillError::RateLimit { retry_after, .. } => *retry_after,
+                PolyfillError::Api { retry_after, .. } => *retry_after,
                 _ => None,
             };
             let Some(deadline) = retry_wait(config, delay, hint.unwrap_or_default())

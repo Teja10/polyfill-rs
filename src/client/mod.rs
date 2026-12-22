@@ -9,7 +9,7 @@ mod market_data;
 mod trading;
 
 use crate::auth::create_l2_headers;
-use crate::errors::{parse_retry_after, PolyfillError, Result};
+use crate::errors::{retry_after, PolyfillError, Result};
 use crate::http_config::{
     create_colocated_client, create_internet_client, create_optimized_client,
 };
@@ -17,22 +17,16 @@ use crate::orders::OrderBuilder;
 use crate::Wallet;
 use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
-use reqwest::header::{HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::Client;
 use reqwest::{Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
 
 pub use trading::OrderArgs;
 
 const FIRST_PAGE: &str = "MA==";
-
-fn retry_after(response: &reqwest::Response) -> Option<Duration> {
-    let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
-    parse_retry_after(value, SystemTime::now())
-}
 
 async fn checked_response(
     response: reqwest::Response,
@@ -42,7 +36,7 @@ async fn checked_response(
     if status.is_success() {
         return Ok(response);
     }
-    let retry_after = retry_after(&response);
+    let retry_after = retry_after(response.headers());
     // Keep the HTTP status and server hint even if the error body is truncated.
     let mut message = response
         .text()

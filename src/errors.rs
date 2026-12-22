@@ -4,6 +4,7 @@
 //! for clear error handling in trading environments where fast error recovery
 //! is critical.
 
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 
@@ -22,7 +23,8 @@ pub enum PolyfillError {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
-    /// API errors from Polymarket
+    /// An HTTP reply that did not do what was asked, from REST, the relayer, an RPC node or a
+    /// WebSocket upgrade. A `status` means the same whichever of them sent it.
     #[error("API error ({status}): {message}")]
     Api {
         status: u16,
@@ -75,13 +77,6 @@ pub enum PolyfillError {
     #[error("Timeout error: HTTP request timed out")]
     Timeout,
 
-    /// Rate limiting errors
-    #[error("Rate limit exceeded: {message}")]
-    RateLimit {
-        message: String,
-        retry_after: Option<Duration>,
-    },
-
     /// WebSocket/streaming errors
     #[error("Stream error: {message}")]
     Stream {
@@ -106,7 +101,6 @@ pub enum PolyfillError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuthErrorKind {
     InvalidCredentials,
-    InsufficientPermissions,
     SignatureError,
 }
 
@@ -141,7 +135,7 @@ impl PolyfillError {
     /// Check if this error is retryable
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Network { .. } | Self::Timeout | Self::RateLimit { .. } => true,
+            Self::Network { .. } | Self::Timeout => true,
             // Transient does not imply that replaying an unconfirmed write is safe.
             Self::Api { status, .. } => matches!(*status, 425 | 429 | 500..=599),
             Self::Stream { kind, .. } => match kind {
@@ -161,11 +155,17 @@ impl PolyfillError {
     }
 }
 
+/// Return the wait that a reply's `headers` ask for in Retry-After, measured from now.
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(value, SystemTime::now())
+}
+
 /// Parse a Retry-After header `value` (delay seconds or an HTTP date) relative to `now`.
 ///
 /// Oversized delays saturate so callers can reject them against their retry budget, and an
 /// expired date means no wait. Returns `None` for malformed values.
-pub(crate) fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
     if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
         // Digit-only values can fail to parse only on overflow.
@@ -197,6 +197,16 @@ impl PolyfillError {
             status,
             message: message.into(),
             retry_after: None,
+        }
+    }
+
+    /// Describe a refusing `response` by `message` instead of its body, which can echo
+    /// credentials.
+    pub(crate) fn rejection(response: &reqwest::Response, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: response.status().as_u16(),
+            message: message.into(),
+            retry_after: retry_after(response.headers()),
         }
     }
 
@@ -278,10 +288,11 @@ impl From<reqwest::Error> for PolyfillError {
                 status.as_u16(),
                 status.canonical_reason().unwrap_or("HTTP request failed"),
             )
-        } else if err.is_decode() {
+        } else if std::error::Error::source(&err).is_some_and(|e| e.is::<serde_json::Error>()) {
             // Serde may quote an echoed credential in the source, even without the URL.
             Self::parse("HTTP response decoding failed", None)
-        } else if err.is_connect() || err.is_request() || err.is_body() {
+        } else if err.is_connect() || err.is_request() || err.is_body() || err.is_decode() {
+            // Reqwest also reports a connection lost while reading the body as a decode error.
             Self::network("HTTP request failed", err.without_url())
         } else {
             PolyfillError::internal("Unexpected reqwest error", err)
@@ -320,8 +331,38 @@ impl From<tokio_tungstenite::tungstenite::Error> for PolyfillError {
 pub type Result<T> = std::result::Result<T, PolyfillError>;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answer one request with `status`, then close the connection in the middle of the body.
+    pub(crate) async fn cut_reply(listener: &TcpListener, status: u16) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read_exact(&mut [0; 1]).await.unwrap();
+        let reply = format!("HTTP/1.1 {status} \r\nContent-Length: 500\r\n\r\n{{");
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        // Closing with unread request bytes would reset the connection and drop the reply.
+        tokio::io::copy(&mut socket, &mut tokio::io::sink())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_lost_mid_body_is_a_retryable_network_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (error, ()) = tokio::join!(
+            async {
+                let response = reqwest::get(url).await.unwrap();
+                PolyfillError::from(response.json::<u64>().await.unwrap_err())
+            },
+            cut_reply(&listener, 200)
+        );
+        assert!(matches!(error, PolyfillError::Network { .. }), "{error:?}");
+        assert!(error.is_retryable());
+    }
 
     #[test]
     fn retry_after_accepts_seconds_and_every_http_date_format() {

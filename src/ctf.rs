@@ -11,7 +11,7 @@ use alloy_sol_types::{eip712_domain, sol, SolCall, SolStruct};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::errors::{AuthErrorKind, PolyfillError, Result};
+use crate::errors::{PolyfillError, Result};
 use crate::http_config::signed_client_builder;
 use crate::orders::{COLLATERAL_PUSD, CONDITIONAL_TOKENS, POLYGON_CHAIN_ID};
 
@@ -349,21 +349,15 @@ impl CtfClient {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let unauthorized = |kind| PolyfillError::Auth {
-                message: format!("relayer authorization rejected (HTTP {})", status.as_u16()),
-                kind,
-            };
-            let rejection = match status.as_u16() {
-                401 => unauthorized(AuthErrorKind::InvalidCredentials),
-                403 => unauthorized(AuthErrorKind::InsufficientPermissions),
-                // Timeouts (408) and throttling (429) do not prove the relayer dropped the write.
-                code @ (400..=407 | 409..=428 | 430..=499) => {
-                    PolyfillError::api(code, "relayer rejected the submission")
-                },
-                _ => return Err(indeterminate(nonce)),
-            };
+            // Timeouts (408) and throttling (429) do not prove the relayer dropped the write.
+            if !matches!(status.as_u16(), 400..=407 | 409..=428 | 430..=499) {
+                return Err(indeterminate(nonce));
+            }
             self.finish_submission(attempt, None);
-            return Err(rejection);
+            return Err(PolyfillError::rejection(
+                &response,
+                "relayer rejected the submission",
+            ));
         }
         let receipt: RelayerSubmitResponse =
             response.json().await.map_err(|_| indeterminate(nonce))?;
@@ -512,16 +506,10 @@ impl CtfClient {
             .await
             .map_err(|e| PolyfillError::network("nonce RPC failed", e))?;
         if !response.status().is_success() {
-            return Err(PolyfillError::api(
-                response.status().as_u16(),
-                "nonce RPC failed",
-            ));
+            return Err(PolyfillError::rejection(&response, "nonce RPC failed"));
         }
 
-        let rpc: NonceResponse = response
-            .json()
-            .await
-            .map_err(|_| PolyfillError::parse("invalid nonce RPC response", None))?;
+        let rpc: NonceResponse = response.json().await?;
         let invalid_result = || PolyfillError::parse("invalid Safe nonce result", None);
         if rpc.error || rpc.id != 1 || rpc.jsonrpc != "2.0" || !rpc.result.starts_with("0x") {
             return Err(invalid_result());
@@ -602,6 +590,7 @@ impl CtfClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::tests::cut_reply;
     use mockito::{Matcher, Server};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
@@ -979,18 +968,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nonce_reply_lost_mid_body_is_retryable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let a = client(&url, &safe(0xd1));
+        let (nonce, ()) = tokio::join!(a.get_nonce(), cut_reply(&listener, 200));
+        assert!(nonce.unwrap_err().is_retryable());
+    }
+
+    #[tokio::test]
     async fn definite_rejection_releases_nonce_without_replaying_or_leaking_body() {
-        for (tag, status, expected) in [
-            (0xc5, 401, Some(AuthErrorKind::InvalidCredentials)),
-            (0xc6, 403, Some(AuthErrorKind::InsufficientPermissions)),
-            (0xd0, 400, None),
-        ] {
+        for (tag, status) in [(0xc5, 401), (0xc6, 403), (0xd0, 400)] {
             let mut server = Server::new_async().await;
             let rpc = mock_nonce(&mut server, 5, 2).await;
             let rejected = server
                 .mock("POST", "/submit")
                 .match_header("relayer_api_key", "old")
-                .with_status(status)
+                .with_status(status.into())
+                .with_header("retry-after", "7")
                 .with_body("private response")
                 .expect(1)
                 .create_async()
@@ -1007,12 +1002,11 @@ mod tests {
             let error = submit(&a, "5").await.unwrap_err();
             assert!(!error.is_retryable());
             assert!(!format!("{error:?}").contains("private response"));
-            let kind = match error {
-                PolyfillError::Auth { kind, .. } => Some(kind),
-                PolyfillError::Api { status: 400, .. } => None,
-                other => panic!("unexpected rejection: {other:?}"),
-            };
-            assert_eq!(kind, expected);
+            assert!(matches!(
+                error,
+                PolyfillError::Api { status: actual, retry_after: Some(delay), .. }
+                    if actual == status && delay.as_secs() == 7
+            ));
             let b = client(&server.url(), &safe(tag));
             submit(&b, "5").await.unwrap();
             rejected.assert_async().await;

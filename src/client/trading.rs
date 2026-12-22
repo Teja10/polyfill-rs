@@ -1,7 +1,7 @@
 //! Order signing, submission and cancellation.
 
-use super::{redact_error, retry_after, ClobClient};
-use crate::errors::{PolyfillError, Result};
+use super::{redact_error, ClobClient};
+use crate::errors::{retry_after, PolyfillError, Result};
 use crate::types::{
     order_body, CancelResponse, CancelScope, MarketOrderArgs, OrderBookSummary, OrderRules,
     PlacementStatus, Side, SignedOrder, Submission, TimeInForce,
@@ -153,7 +153,7 @@ impl ClobClient {
         };
 
         let status = response.status().as_u16();
-        let hint = retry_after(&response);
+        let hint = retry_after(response.headers());
         let mut submission = match response.bytes().await {
             Ok(body) => classify_submission(&order.id, status, &body),
             // A refusal status is conclusive even if its explanation never arrives.

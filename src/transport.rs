@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
@@ -17,7 +17,7 @@ use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use tracing::{debug, error, info, warn};
 
-use crate::errors::{parse_retry_after, AuthErrorKind, PolyfillError, Result, StreamErrorKind};
+use crate::errors::{retry_after, PolyfillError, Result, StreamErrorKind};
 use crate::stream::{ReconnectConfig, StreamStats};
 use crate::types::SocketClose;
 
@@ -28,33 +28,19 @@ type WsStream =
 
 // Never retain a server's response body, reason phrase, headers or the request URL.
 fn handshake_error(error: WsError) -> PolyfillError {
-    let WsError::Http(response) = error else {
-        return PolyfillError::stream(
-            "WebSocket connection failed",
-            StreamErrorKind::ConnectionFailed,
-        );
+    let message = match error {
+        WsError::Http(response) => {
+            return PolyfillError::Api {
+                status: response.status().as_u16(),
+                message: "WebSocket upgrade rejected".into(),
+                retry_after: retry_after(response.headers()),
+            }
+        },
+        // These hold text from the OS or the TLS library. The others can quote the URL or reply.
+        WsError::Io(_) | WsError::Tls(_) => format!("WebSocket connection failed: {error}"),
+        _ => "WebSocket connection failed".into(),
     };
-    let status = response.status().as_u16();
-    let message = format!("WebSocket upgrade rejected (HTTP {status})");
-    match status {
-        401 => PolyfillError::Auth {
-            message,
-            kind: AuthErrorKind::InvalidCredentials,
-        },
-        403 => PolyfillError::Auth {
-            message,
-            kind: AuthErrorKind::InsufficientPermissions,
-        },
-        429 | 503 => PolyfillError::RateLimit {
-            message,
-            retry_after: response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| parse_retry_after(value, SystemTime::now())),
-        },
-        _ => PolyfillError::stream(message, StreamErrorKind::ConnectionFailed),
-    }
+    PolyfillError::stream(message, StreamErrorKind::ConnectionFailed)
 }
 
 #[derive(Debug)]
@@ -159,8 +145,11 @@ impl WsTransport {
             .await
     }
 
-    /// Connect within `timeout`. Returns an authentication error for HTTP 401/403,
-    /// a retry hint for throttling or unavailability, or a connection error otherwise.
+    /// Connect within `timeout`.
+    ///
+    /// # Errors
+    /// * `Api` with the status and any Retry-After if the server rejects the upgrade.
+    /// * `ConnectionFailed` otherwise. It names the cause of an I/O or TLS failure.
     pub async fn connect_with_timeout(&mut self, timeout: Duration) -> Result<()> {
         info!(?timeout, "Connecting to WebSocket");
         tokio::time::timeout(timeout, self.handshake())
@@ -329,9 +318,9 @@ impl WsTransport {
     /// between calls and resets only once a connection has outlived `heartbeat_timeout`.
     ///
     /// # Errors
-    /// * `Auth` for HTTP 401/403, without further attempts.
-    /// * `RateLimit` or `ConnectionFailed` from the last attempt once attempts run out, or
-    ///   earlier if its Retry-After is too long to schedule.
+    /// * `Api` for HTTP 401/403, without further attempts.
+    /// * The [`Self::connect`] error from the last attempt once attempts run out, or earlier if
+    ///   its Retry-After is too long to schedule.
     pub async fn reconnect(&mut self) -> Result<()> {
         self.disconnect();
         if self
@@ -348,7 +337,7 @@ impl WsTransport {
         );
         for attempt in 1..=self.reconnect_config.max_retries {
             let retry_after = match failure {
-                PolyfillError::RateLimit { retry_after, .. } => retry_after.unwrap_or_default(),
+                PolyfillError::Api { retry_after, .. } => retry_after.unwrap_or_default(),
                 _ => Duration::ZERO,
             };
             let wait = self.backoff.max(retry_after);
@@ -371,7 +360,11 @@ impl WsTransport {
                     self.stats.reconnect_count += 1;
                     return Ok(());
                 },
-                Err(denial @ PolyfillError::Auth { .. }) => return Err(denial),
+                Err(
+                    denial @ PolyfillError::Api {
+                        status: 401 | 403, ..
+                    },
+                ) => return Err(denial),
                 Err(error) => {
                     error!(attempt, "Reconnection attempt failed: {error}");
                     failure = error;
@@ -430,7 +423,7 @@ pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
     use std::future::{pending, ready};
-    use std::sync::Once;
+    use std::sync::{Arc, Mutex, Once};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::tungstenite::http::Response;
@@ -533,7 +526,8 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// Reject one local WebSocket upgrade with `status` and a Retry-After in seconds.
+    /// Reject one local WebSocket upgrade with `status` and a Retry-After in seconds, then wait
+    /// until the client has consumed the rejection and dropped its socket.
     pub(crate) async fn reject_upgrade(listener: &TcpListener, status: u16, delay: u64) {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -545,6 +539,46 @@ pub(crate) mod tests {
              X-Private: untrusted\r\nContent-Length: 14\r\n\r\nuntrusted body"
         );
         socket.write_all(response.as_bytes()).await.unwrap();
+        // The client may reset the connection instead of closing it.
+        let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+    }
+
+    /// Text of the events logged on this thread until it is dropped.
+    pub(crate) struct Logs {
+        text: Arc<Mutex<Vec<u8>>>,
+        _guard: tracing::dispatcher::DefaultGuard,
+    }
+
+    impl Logs {
+        pub(crate) fn capture() -> Self {
+            struct Writer(Arc<Mutex<Vec<u8>>>);
+
+            impl std::io::Write for Writer {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let text = Arc::default();
+            let shared = Arc::clone(&text);
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || Writer(Arc::clone(&shared)))
+                .finish();
+            Self {
+                text,
+                _guard: tracing::subscriber::set_default(subscriber),
+            }
+        }
+
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.text.lock().unwrap().clone()).unwrap()
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -573,24 +607,52 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_retryable_handshakes_keep_a_valid_retry_after() {
-        let reject = |status: u16, value: &str| {
-            let response = Response::builder()
-                .status(status)
-                .header("Retry-After", value)
-                .body(Some(b"untrusted response".to_vec()))
-                .unwrap();
-            handshake_error(WsError::Http(response))
-        };
-        for status in [429, 503] {
+    fn rejected_upgrades_keep_their_status_and_a_valid_retry_after() {
+        for status in [401, 403, 404, 429, 503] {
             for (value, expected) in [("90", Some(Duration::from_secs(90))), ("untrusted", None)] {
+                let response = Response::builder()
+                    .status(status)
+                    .header("Retry-After", value)
+                    .body(Some(b"untrusted response".to_vec()))
+                    .unwrap();
+                let error = handshake_error(WsError::Http(response));
+                assert!(!format!("{error:?}").contains("untrusted"));
                 assert!(matches!(
-                    reject(status, value),
-                    PolyfillError::RateLimit { retry_after, .. } if retry_after == expected
+                    error,
+                    PolyfillError::Api { status: actual, retry_after, .. }
+                        if actual == status && retry_after == expected
                 ));
             }
         }
-        assert!(matches!(reject(403, "90"), PolyfillError::Auth { .. }));
+    }
+
+    #[tokio::test]
+    async fn failed_handshakes_name_io_and_tls_causes_but_not_the_url_or_reply() {
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let error = handshake_error(WsError::Io(refused));
+        assert!(error.to_string().contains("connection refused"), "{error}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for (scheme, names_cause) in [("wss", true), ("ws", false)] {
+            let mut transport = WsTransport::new(&format!("{scheme}://{address}/private"));
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read_exact(&mut [0; 1]).await.unwrap();
+                socket.write_all(b"private reply\r\n\r\n").await.unwrap();
+            };
+            let error = run(server, transport.connect()).await.unwrap_err();
+            let text = error.to_string();
+            assert!(!text.contains("private"), "{text}");
+            assert_eq!(text.contains("connection failed: "), names_cause, "{text}");
+            assert!(matches!(
+                error,
+                PolyfillError::Stream {
+                    kind: StreamErrorKind::ConnectionFailed,
+                    ..
+                }
+            ));
+        }
     }
 
     #[tokio::test]
@@ -633,7 +695,8 @@ pub(crate) mod tests {
         let result = run(reject_upgrade(&listener, 429, 60), transport.reconnect()).await;
         assert!(matches!(
             result,
-            Err(PolyfillError::RateLimit {
+            Err(PolyfillError::Api {
+                status: 429,
                 retry_after: Some(delay),
                 ..
             }) if delay == Duration::from_secs(60)
@@ -641,14 +704,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_returns_rate_limit_when_the_deadline_cannot_be_represented() {
+    async fn reconnect_returns_the_rejection_when_its_retry_cannot_be_scheduled() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()));
         let server = reject_upgrade(&listener, 429, u64::MAX);
         let result = run(server, transport.reconnect()).await;
         assert!(matches!(
             result,
-            Err(PolyfillError::RateLimit {
+            Err(PolyfillError::Api {
+                status: 429,
                 retry_after: Some(delay),
                 ..
             }) if delay == Duration::from_secs(u64::MAX)
@@ -670,13 +734,7 @@ pub(crate) mod tests {
         let client = async {
             let error = transport.reconnect().await.unwrap_err();
             assert!(!format!("{error:?}").contains("untrusted"));
-            assert!(matches!(
-                error,
-                PolyfillError::Auth {
-                    kind: AuthErrorKind::InsufficientPermissions,
-                    ..
-                }
-            ));
+            assert!(matches!(error, PolyfillError::Api { status: 403, .. }));
         };
         run(server, client).await;
     }
