@@ -509,8 +509,8 @@ pub enum TimeInForce {
     },
     /// Rest until about one minute before `expires_at`.
     Gtd {
-        /// Unix seconds, at least 180 in the future at submission. For an effective lifetime
-        /// of N seconds use `now + 60 + N`.
+        /// Unix seconds, not milliseconds, at least 180 in the future at submission. For an
+        /// effective lifetime of N seconds use `now + 60 + N`.
         expires_at: u64,
         /// Reject the order instead of letting it match immediately.
         post_only: bool,
@@ -626,8 +626,12 @@ struct WireOrder<'a> {
     expiration: String,
 }
 
+/// Longest accepted GTD lifetime, 100 years. A deadline in milliseconds always exceeds it.
+const MAX_GTD_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
 /// Build the body submitting `order` for API key `owner` at Unix second `now`. Rejects a GTD
-/// deadline that is too near and a BUY whose cash or share target does not fit its lifetime.
+/// deadline that is too near or not in seconds, and a BUY whose cash or share target does not
+/// fit its lifetime.
 pub(crate) fn order_body<'a>(
     order: &'a SignedOrder,
     owner: &'a str,
@@ -649,10 +653,18 @@ pub(crate) fn order_body<'a>(
             "Immediate buys require cash; resting buys require shares",
         ));
     }
-    if order_type == OrderType::GTD && expires_at.saturating_sub(now) < 180 {
-        return Err(PolyfillError::validation(
-            "GTD expiration must be at least 180 seconds in the future",
-        ));
+    if order_type == OrderType::GTD {
+        let lifetime = expires_at.saturating_sub(now);
+        if lifetime < 180 {
+            return Err(PolyfillError::validation(
+                "GTD expiration must be at least 180 seconds in the future",
+            ));
+        }
+        if lifetime > MAX_GTD_SECS {
+            return Err(PolyfillError::validation(
+                "GTD expiration must be in Unix seconds, not milliseconds",
+            ));
+        }
     }
     Ok(PostOrder {
         order: WireOrder {
@@ -743,6 +755,9 @@ mod signed_order_tests {
             (now + 180).to_string()
         );
         assert!(body(now + 180, false, now + 1).is_err());
+        assert!(body(now + MAX_GTD_SECS, true, now).is_ok());
+        let milliseconds = body((now + 180) * 1000, true, now).map(drop).unwrap_err();
+        assert!(milliseconds.to_string().contains("Unix seconds"));
     }
 
     #[test]
@@ -1123,6 +1138,7 @@ pub enum CancelScope<'a> {
 }
 
 /// Per-order cancellation outcomes; HTTP success alone confirms no individual order.
+#[must_use = "the exchange can refuse to cancel an order; check `outcome` for each ID"]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "CancelReply")]
 pub struct CancelResponse {
