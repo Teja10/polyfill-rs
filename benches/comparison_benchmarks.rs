@@ -1,22 +1,28 @@
+use alloy_primitives::B256;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use polyfill_rs::{OrderArgs, OrderBookImpl, Side};
+use polyfill_rs::{ClobClient, OrderArgs, OrderBookImpl, OrderRules, Route, Side, Wallet};
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use std::str::FromStr;
 
-// Benchmark: Create an order with EIP-712 signature (computational cost only)
+// Benchmark: Build and sign an order with EIP-712 (computational cost only)
 fn benchmark_create_order_eip712(c: &mut Criterion) {
+    let synthetic_key = B256::from([42; 32]).to_string();
+    let client = ClobClient::with_l1_headers("http://localhost", &synthetic_key, Wallet::Eoa)
+        .expect("Synthetic key must be valid");
+    let order_args = OrderArgs::new("12345", dec!(0.75), dec!(100), Side::BUY);
+    let rules = OrderRules {
+        route: Route::V2,
+        tick_size: dec!(0.01),
+        minimum_order_size: dec!(5),
+        builder: B256::ZERO,
+    };
+
     c.bench_function("create_order_eip712_signature", |b| {
         b.iter(|| {
-            // Create order arguments - this benchmarks the computational cost
-            let order_args = OrderArgs::new(
-                "test_token_id",
-                Decimal::from_str("0.75").unwrap(),
-                Decimal::from_str("100.0").unwrap(),
-                Side::BUY,
-            );
-
-            // Simulate the computational work of order creation
-            black_box(order_args)
+            client
+                .create_order(black_box(&order_args), &rules, 1_777_000_000_123)
+                .expect("Benchmark order must be signable")
         })
     });
 }

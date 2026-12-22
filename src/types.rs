@@ -3,22 +3,24 @@
 //! This module defines all the stable public types used throughout the client.
 //! These types are optimized for latency-sensitive trading environments.
 
+use crate::errors::PolyfillError;
 use alloy_primitives::{Address, B256};
 use chrono::{DateTime, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 // ============================================================================
 // FIXED-POINT OPTIMIZATION FOR HOT PATH PERFORMANCE
 // ============================================================================
 //
-// Instead of using rust_decimal::Decimal everywhere (which allocates),
+// Instead of using rust_decimal::Decimal everywhere (which is slower),
 // I've used fixed-point integers for the performance-critical order book operations.
 //
 // Why this matters:
 // - Decimal operations can be 10-100x slower than integer operations
-// - Decimal allocates memory for each calculation
+// - A Decimal takes 16 bytes, a price in ticks takes 4
 // - In an order book like this we process thousands of price updates per second
 // - Most prices can be represented as integer ticks (e.g., $0.6543 = 6543 ticks)
 //
@@ -90,8 +92,14 @@ pub const MAX_QTY: Qty = Qty::MAX / 2; // Leave room for intermediate calculatio
 /// - decimal_to_price(Decimal::from_str("1.0000")) = Ok(10000)
 /// - decimal_to_price(Decimal::from_str("0.00005")) = Ok(1) // Rounds up to min tick
 pub fn decimal_to_price(decimal: Decimal) -> std::result::Result<Price, &'static str> {
+    if decimal < Decimal::ZERO {
+        return Err("Price too large or negative");
+    }
+
     // Convert to fixed-point by multiplying by scale factor
-    let scaled = decimal * Decimal::from(SCALE_FACTOR);
+    let scaled = decimal
+        .checked_mul(Decimal::from(SCALE_FACTOR))
+        .ok_or("Price too large or negative")?;
 
     // Round to nearest integer (this handles tick alignment automatically)
     let rounded = scaled.round();
@@ -131,12 +139,14 @@ pub fn price_to_decimal(ticks: Price) -> Decimal {
 /// - decimal_to_qty(Decimal::from_str("100.0")) = Ok(1000000)
 /// - decimal_to_qty(Decimal::from_str("-50.5")) = Ok(-505000)
 pub fn decimal_to_qty(decimal: Decimal) -> std::result::Result<Qty, &'static str> {
-    let scaled = decimal * Decimal::from(SCALE_FACTOR);
+    let scaled = decimal
+        .checked_mul(Decimal::from(SCALE_FACTOR))
+        .ok_or("Quantity too large")?;
     let rounded = scaled.round();
 
     let as_i64 = rounded.to_i64().ok_or("Quantity too large")?;
 
-    if as_i64.abs() > MAX_QTY {
+    if !(-MAX_QTY..=MAX_QTY).contains(&as_i64) {
         return Err("Quantity exceeds maximum");
     }
 
@@ -150,37 +160,6 @@ pub fn decimal_to_qty(decimal: Decimal) -> std::result::Result<Qty, &'static str
 /// - qty_to_decimal(-505000) = Decimal::from_str("-50.5")
 pub fn qty_to_decimal(units: Qty) -> Decimal {
     Decimal::from(units) / Decimal::from(SCALE_FACTOR)
-}
-
-/// Check if a price is properly tick-aligned
-///
-/// This is used to validate incoming price data. In a well-behaved system,
-/// all prices should already be tick-aligned, but we check anyway to catch
-/// bugs or malicious data.
-///
-/// A price is tick-aligned if it's an exact multiple of the minimum tick size.
-/// Since we use integer ticks internally, this just checks if the price
-/// converts cleanly to our internal representation.
-pub fn is_price_tick_aligned(decimal: Decimal, tick_size_decimal: Decimal) -> bool {
-    // Convert tick size to our internal representation
-    let tick_size_ticks = match decimal_to_price(tick_size_decimal) {
-        Ok(ticks) => ticks,
-        Err(_) => return false,
-    };
-
-    // Convert the price to ticks
-    let price_ticks = match decimal_to_price(decimal) {
-        Ok(ticks) => ticks,
-        Err(_) => return false,
-    };
-
-    // Check if price is a multiple of tick size
-    // If tick_size_ticks is 0, we consider everything aligned (no restrictions)
-    if tick_size_ticks == 0 {
-        return true;
-    }
-
-    price_ticks % tick_size_ticks == 0
 }
 
 /// Exchange venue for orderbook management.
@@ -251,35 +230,6 @@ impl OrderType {
     }
 }
 
-/// Order status in the system
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum OrderStatus {
-    #[serde(rename = "LIVE")]
-    Live,
-    #[serde(rename = "CANCELLED")]
-    Cancelled,
-    #[serde(rename = "FILLED")]
-    Filled,
-    #[serde(rename = "PARTIAL")]
-    Partial,
-    #[serde(rename = "EXPIRED")]
-    Expired,
-}
-
-/// Market snapshot representing current state
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MarketSnapshot {
-    pub token_id: String,
-    pub market_id: String,
-    pub timestamp: DateTime<Utc>,
-    pub bid: Option<Decimal>,
-    pub ask: Option<Decimal>,
-    pub mid: Option<Decimal>,
-    pub spread: Option<Decimal>,
-    pub last_price: Option<Decimal>,
-    pub volume_24h: Option<Decimal>,
-}
-
 /// Order book level (price/size pair) - EXTERNAL API VERSION
 ///
 /// This is what we expose to users and serialize to JSON.
@@ -298,8 +248,8 @@ pub struct BookLevel {
 /// All order book operations use this to avoid Decimal overhead.
 ///
 /// The performance difference is huge:
-/// - BookLevel: ~50ns per operation (Decimal math + allocation)
-/// - FastBookLevel: ~2ns per operation (integer math, no allocation)
+/// - BookLevel: ~50ns per operation (Decimal math)
+/// - FastBookLevel: ~2ns per operation (integer math)
 ///
 /// That's a 25x speedup on the critical path
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,8 +285,8 @@ impl FastBookLevel {
     /// Returns the result scaled appropriately to avoid overflow
     ///
     /// This is much faster than the Decimal equivalent:
-    /// - Decimal: price.mul(size) -> ~20ns + allocation
-    /// - Fixed-point: (price as i64 * size) / SCALE_FACTOR -> ~1ns, no allocation
+    /// - Decimal: price.mul(size) -> ~20ns
+    /// - Fixed-point: (price as i64 * size) / SCALE_FACTOR -> ~1ns
     pub fn notional(self) -> i64 {
         // Convert price to i64 to avoid overflow in multiplication
         let price_i64 = self.price as i64;
@@ -360,10 +310,7 @@ pub struct OrderBook {
     pub sequence: u64,
 }
 
-/// Order book delta for streaming updates - EXTERNAL API VERSION
-///
-/// This is what we receive from WebSocket streams and REST API calls.
-/// It uses Decimal for compatibility with external systems.
+/// Order book delta for streaming updates
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderDelta {
     pub token_id: String,
@@ -372,86 +319,6 @@ pub struct OrderDelta {
     pub price: Decimal,
     pub size: Decimal, // 0 means remove level
     pub sequence: u64,
-}
-
-/// Order book delta for streaming updates - INTERNAL HOT PATH VERSION
-///
-/// This is what we use internally for processing order book updates.
-/// Converting to this format on ingress gives us massive performance gains.
-///
-/// Why the performance matters:
-/// - We might process 10,000+ deltas per second in active markets
-/// - Each delta triggers multiple calculations (spread, impact, etc.)
-/// - Using integers instead of Decimal can make the difference between
-///   keeping up with the market feed vs falling behind
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FastOrderDelta {
-    pub token_id_hash: u64, // Hash of token_id for fast lookup (avoids string comparisons)
-    pub timestamp: DateTime<Utc>,
-    pub side: Side,
-    pub price: Price, // Price in ticks
-    pub size: Qty,    // Size in fixed-point units (0 means remove level)
-    pub sequence: u64,
-}
-
-impl FastOrderDelta {
-    /// Create from external OrderDelta with validation and tick alignment
-    ///
-    /// This is where we enforce tick alignment - if the incoming price
-    /// doesn't align to valid ticks, we either reject it or round it.
-    /// This prevents bad data from corrupting our order book.
-    pub fn from_order_delta(
-        delta: &OrderDelta,
-        tick_size: Option<Decimal>,
-    ) -> std::result::Result<Self, &'static str> {
-        // Validate tick alignment if we have a tick size
-        if let Some(tick_size) = tick_size {
-            if !is_price_tick_aligned(delta.price, tick_size) {
-                return Err("Price not aligned to tick size");
-            }
-        }
-
-        // Convert to fixed-point with validation
-        let price = decimal_to_price(delta.price)?;
-        let size = decimal_to_qty(delta.size)?;
-
-        // Hash the token_id for fast lookups
-        // This avoids string comparisons in the hot path
-        let token_id_hash = {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            delta.token_id.hash(&mut hasher);
-            hasher.finish()
-        };
-
-        Ok(Self {
-            token_id_hash,
-            timestamp: delta.timestamp,
-            side: delta.side,
-            price,
-            size,
-            sequence: delta.sequence,
-        })
-    }
-
-    /// Convert back to external OrderDelta (for API responses)
-    /// We need the original token_id since we only store the hash
-    pub fn to_order_delta(self, token_id: String) -> OrderDelta {
-        OrderDelta {
-            token_id,
-            timestamp: self.timestamp,
-            side: self.side,
-            price: price_to_decimal(self.price),
-            size: qty_to_decimal(self.size),
-            sequence: self.sequence,
-        }
-    }
-
-    /// Check if this delta removes a level (size is zero)
-    pub fn is_removal(self) -> bool {
-        self.size == 0
-    }
 }
 
 /// Trade execution event
@@ -491,26 +358,8 @@ pub struct MarketOrderRequest {
     pub client_id: Option<String>,
 }
 
-/// Order state in the system
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Order {
-    pub id: String,
-    pub token_id: String,
-    pub side: Side,
-    pub price: Decimal,
-    pub original_size: Decimal,
-    pub filled_size: Decimal,
-    pub remaining_size: Decimal,
-    pub status: OrderStatus,
-    pub order_type: OrderType,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub expiration: Option<DateTime<Utc>>,
-    pub client_id: Option<String>,
-}
-
 /// API credentials for authentication
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ApiCredentials {
     #[serde(rename = "apiKey")]
     pub api_key: String,
@@ -518,101 +367,314 @@ pub struct ApiCredentials {
     pub passphrase: String,
 }
 
-/// Configuration for order creation
-#[derive(Debug, Clone)]
-pub struct OrderOptions {
-    pub tick_size: Option<Decimal>,
-    pub neg_risk: Option<bool>,
+impl std::fmt::Debug for ApiCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiCredentials([redacted])")
+    }
+}
+
+/// Exchange that settles a market's orders, fixed by the market protocol.
+/// The protocol is distinct from the exchange's EIP-712 domain version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Protocol `v1`: orders name a CTF token ID.
+    Ctf {
+        /// Whether the market settles on the negative-risk exchange.
+        neg_risk: bool,
+    },
+    /// Protocol `v2`: orders name a position ID.
+    V2,
+}
+
+impl Route {
+    /// Resolve a market protocol `version` and its `neg_risk` flag, which only CTF needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolyfillError::UnsupportedProtocolVersion`] unless `version` is `v1` or `v2`,
+    /// and a validation error for a CTF market without an explicit flag.
+    pub fn from_version(version: &str, neg_risk: Option<bool>) -> Result<Self> {
+        match (version, neg_risk) {
+            ("v1", Some(neg_risk)) => Ok(Self::Ctf { neg_risk }),
+            ("v1", None) => Err(PolyfillError::validation(
+                "CTF market has no negative-risk flag",
+            )),
+            ("v2", _) => Ok(Self::V2),
+            _ => Err(PolyfillError::UnsupportedProtocolVersion(
+                version.to_owned(),
+            )),
+        }
+    }
+}
+
+/// Market settings that an order must follow.
+///
+/// `route` is fixed for a market, but `tick_size` can change while it trades. Update it from each
+/// `tick_size_change` event or from a fresh [`OrderBookSummary::tick_size`]: the exchange rejects
+/// prices off the current tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderRules {
+    /// Exchange that must verify the signature.
+    pub route: Route,
+    /// Price increment.
+    pub tick_size: Decimal,
+    /// Minimum shares per limit order.
+    pub minimum_order_size: Decimal,
+    /// Builder attribution, or `B256::ZERO` for none.
     pub builder: B256,
 }
 
-/// Market order arguments
+/// Arguments for a limit order, which trades a number of shares at `price` or better.
+#[derive(Debug)]
+pub struct OrderArgs {
+    pub token_id: String,
+    /// USD per share, on the market's tick grid.
+    pub price: Decimal,
+    /// Shares, with at most two decimals.
+    pub size: Decimal,
+    pub side: Side,
+}
+
+impl OrderArgs {
+    /// Collect the arguments of a limit order. Signing checks them against the market's rules.
+    pub fn new(token_id: &str, price: Decimal, size: Decimal, side: Side) -> Self {
+        Self {
+            token_id: token_id.to_string(),
+            price,
+            size,
+            side,
+        }
+    }
+}
+
+impl Default for OrderArgs {
+    fn default() -> Self {
+        Self {
+            token_id: "".to_string(),
+            price: Decimal::ZERO,
+            size: Decimal::ZERO,
+            side: Side::BUY,
+        }
+    }
+}
+
+/// Arguments for a BUY that spends a USD amount immediately.
 #[derive(Debug, Clone)]
 pub struct MarketOrderArgs {
     pub token_id: String,
+    /// USD to spend, in whole cents.
     pub amount: Decimal,
+    /// Inclusive ceiling on signed USD per share after rounding, strictly between zero and one.
+    pub max_price: Decimal,
+    /// Smallest USD spend the exchange accepts for this market.
+    pub minimum_market_buy_cash: Decimal,
 }
 
-/// Signed order request ready for submission
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// How long an order may rest. Only resting orders can be post-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeInForce {
+    /// Rest until filled or canceled.
+    Gtc {
+        /// Reject the order instead of letting it match immediately.
+        post_only: bool,
+    },
+    /// Rest until about one minute before `expires_at`.
+    Gtd {
+        /// Unix seconds, not milliseconds, at least 180 in the future at submission. For an
+        /// effective lifetime of N seconds use `now + 60 + N`.
+        expires_at: u64,
+        /// Reject the order instead of letting it match immediately.
+        post_only: bool,
+    },
+    /// Fill completely at once or cancel.
+    Fok,
+    /// Fill what is available at once and cancel the rest.
+    Fak,
+}
+
+/// A signed order. Its fields are read-only because changing one would invalidate the
+/// signature and the ID.
+///
+/// It serializes to the exchange's `order` object without `expiration`, which is not signed
+/// and comes from the [`TimeInForce`] given at submission.
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SignedOrderRequest {
-    pub salt: u64,
-    pub maker: String,
-    pub signer: String,
-    pub token_id: String,
-    pub maker_amount: String,
-    pub taker_amount: String,
-    pub expiration: String,
-    pub side: String,
-    pub signature_type: u8,
-    pub timestamp: String,
-    pub metadata: String,
-    pub builder: String,
-    pub signature: String,
+pub struct SignedOrder {
+    #[serde(skip)]
+    pub(crate) id: String,
+    // The wire amounts alone cannot distinguish cash and share targets.
+    #[serde(skip)]
+    pub(crate) market_buy: bool,
+    pub(crate) salt: u64,
+    pub(crate) maker: String,
+    pub(crate) signer: String,
+    pub(crate) token_id: String,
+    pub(crate) maker_amount: String,
+    pub(crate) taker_amount: String,
+    pub(crate) side: Side,
+    pub(crate) signature_type: u8,
+    pub(crate) timestamp: String,
+    pub(crate) metadata: String,
+    pub(crate) builder: String,
+    pub(crate) signature: String,
 }
 
-/// Signed order request plus the deterministic CLOB V2 order hash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedOrderWithHash {
-    pub order: SignedOrderRequest,
-    pub expected_order_id: String,
+// Whoever holds the signature can submit the order, so keep it out of logs.
+impl std::fmt::Debug for SignedOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedOrder")
+            .field("id", &self.id)
+            .field("maker", &self.maker)
+            .field("signer", &self.signer)
+            .field("signature_type", &self.signature_type)
+            .field("token_id", &self.token_id)
+            .field("side", &self.side)
+            .field("maker_amount", &self.maker_amount)
+            .field("taker_amount", &self.taker_amount)
+            .field("signature", &format_args!("[redacted]"))
+            .finish_non_exhaustive()
+    }
 }
 
-/// Post order wrapper
+impl SignedOrder {
+    /// Return the order ID, known before submission because it is the signed EIP-712 digest.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Return the funding account's checksummed address.
+    pub fn maker(&self) -> &str {
+        &self.maker
+    }
+
+    /// Return the checksummed address the exchange checks the signature against.
+    pub fn signer(&self) -> &str {
+        &self.signer
+    }
+
+    /// Return the CLOB signature code of the funding account.
+    pub fn signature_type(&self) -> u8 {
+        self.signature_type
+    }
+
+    /// Return the signed market asset identifier.
+    pub fn token_id(&self) -> &str {
+        &self.token_id
+    }
+
+    /// Return the signed maker amount in base units.
+    pub fn maker_amount(&self) -> &str {
+        &self.maker_amount
+    }
+
+    /// Return the signed taker amount in base units.
+    pub fn taker_amount(&self) -> &str {
+        &self.taker_amount
+    }
+
+    /// Return the signed side.
+    pub fn side(&self) -> Side {
+        self.side
+    }
+}
+
+/// Body of `POST /order`, borrowing the order it submits.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PostOrder {
-    pub order: SignedOrderRequest,
-    pub owner: String,
-    pub order_type: OrderType,
-    pub defer_exec: bool,
-    pub post_only: bool,
+pub(crate) struct PostOrder<'a> {
+    order: WireOrder<'a>,
+    owner: &'a str,
+    order_type: OrderType,
+    defer_exec: bool,
+    post_only: bool,
 }
 
-impl PostOrder {
-    pub fn new(order: SignedOrderRequest, owner: String, order_type: OrderType) -> Self {
-        Self {
-            order,
-            owner,
-            order_type,
-            defer_exec: false,
-            post_only: false,
-        }
-    }
+#[derive(Debug, Serialize)]
+struct WireOrder<'a> {
+    // Flatten writes the signed fields beside `expiration` in one JSON object.
+    #[serde(flatten)]
+    signed: &'a SignedOrder,
+    expiration: String,
+}
 
-    pub fn with_post_only(
-        order: SignedOrderRequest,
-        owner: String,
-        order_type: OrderType,
-        post_only: bool,
-    ) -> Self {
-        Self {
-            order,
-            owner,
-            order_type,
-            defer_exec: false,
+/// Longest accepted GTD lifetime, 100 years. A deadline in milliseconds always exceeds it.
+const MAX_GTD_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
+/// Build the body submitting `order` for API key `owner` at Unix second `now`. Rejects a GTD
+/// deadline that is too near or not in seconds, and a BUY whose cash or share target does not
+/// fit its lifetime.
+pub(crate) fn order_body<'a>(
+    order: &'a SignedOrder,
+    owner: &'a str,
+    time_in_force: TimeInForce,
+    now: u64,
+) -> Result<PostOrder<'a>> {
+    let (order_type, expires_at, post_only) = match time_in_force {
+        TimeInForce::Gtc { post_only } => (OrderType::GTC, 0, post_only),
+        TimeInForce::Gtd {
+            expires_at,
             post_only,
+        } => (OrderType::GTD, expires_at, post_only),
+        TimeInForce::Fok => (OrderType::FOK, 0, false),
+        TimeInForce::Fak => (OrderType::FAK, 0, false),
+    };
+    let immediate = matches!(order_type, OrderType::FAK | OrderType::FOK);
+    if order.side == Side::BUY && order.market_buy != immediate {
+        return Err(PolyfillError::validation(
+            "Immediate buys require cash; resting buys require shares",
+        ));
+    }
+    if order_type == OrderType::GTD {
+        let lifetime = expires_at.saturating_sub(now);
+        if lifetime < 180 {
+            return Err(PolyfillError::validation(
+                "GTD expiration must be at least 180 seconds in the future",
+            ));
+        }
+        if lifetime > MAX_GTD_SECS {
+            return Err(PolyfillError::validation(
+                "GTD expiration must be in Unix seconds, not milliseconds",
+            ));
         }
     }
+    Ok(PostOrder {
+        order: WireOrder {
+            signed: order,
+            expiration: expires_at.to_string(),
+        },
+        owner,
+        order_type,
+        defer_exec: false,
+        post_only,
+    })
 }
 
-/// Arguments for posting orders via the batch endpoint (`POST /orders`).
-#[derive(Debug, Clone)]
-pub struct PostOrderArgs {
-    pub order: SignedOrderRequest,
-    pub order_type: OrderType,
-    pub post_only: bool,
+/// Placement status of an order the exchange accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementStatus {
+    /// Resting on the book.
+    Live,
+    /// Filled at least in part; any remainder can still be open.
+    Matched,
+    /// Accepted, but held for the market's matching delay. It can still be rejected.
+    Delayed,
 }
 
-impl PostOrderArgs {
-    pub fn new(order: SignedOrderRequest, order_type: OrderType, post_only: bool) -> Self {
-        Self {
-            order,
-            order_type,
-            post_only,
-        }
-    }
+/// What submitting an order established about it.
+#[must_use]
+#[derive(Debug)]
+pub enum Submission {
+    /// The exchange accepted the order under its signed ID.
+    Accepted(PlacementStatus),
+    /// The exchange refused the order, so it does not exist. The error is always
+    /// [`PolyfillError::Api`] with the reply's status, reason and Retry-After; the status is a
+    /// success when only the body refuses. If the error is retryable, so is the order.
+    Rejected(PolyfillError),
+    /// The order may be live. Look it up or cancel it by [`SignedOrder::id`] before signing a
+    /// replacement, even if the error itself is transient. A 404 from the lookup soon after
+    /// submission proves nothing: the exchange may still be processing the order, or holding it
+    /// for the market's taker delay.
+    Unknown(PolyfillError),
 }
 
 #[cfg(test)]
@@ -620,16 +682,17 @@ mod signed_order_tests {
     use super::*;
     use serde_json::json;
 
-    fn signed_order_request() -> SignedOrderRequest {
-        SignedOrderRequest {
+    fn signed_order() -> SignedOrder {
+        SignedOrder {
+            id: "0xid".to_string(),
+            market_buy: false,
             salt: 123,
             maker: "0x0000000000000000000000000000000000000001".to_string(),
             signer: "0x0000000000000000000000000000000000000002".to_string(),
             token_id: "456".to_string(),
             maker_amount: "1000000".to_string(),
             taker_amount: "2000000".to_string(),
-            expiration: "0".to_string(),
-            side: "BUY".to_string(),
+            side: Side::BUY,
             signature_type: 2,
             timestamp: "1710000000000".to_string(),
             metadata: "0x0000000000000000000000000000000000000000000000000000000000000000"
@@ -641,42 +704,58 @@ mod signed_order_tests {
     }
 
     #[test]
-    fn signed_order_request_serializes_v2_wire_body() {
-        let value = serde_json::to_value(signed_order_request()).unwrap();
+    fn debug_output_hides_the_signature() {
+        let text = format!("{:?}", signed_order());
+        assert!(text.contains("0xid") && !text.contains("0xsig"), "{text}");
+    }
 
+    #[test]
+    fn gtd_deadline_needs_180_seconds_at_submission() {
+        let now = 1_800_000_000;
+        let order = signed_order();
+        let body = |expires_at, post_only, now| {
+            let time_in_force = TimeInForce::Gtd {
+                expires_at,
+                post_only,
+            };
+            order_body(&order, "", time_in_force, now)
+        };
+        for expires_at in [0, now + 179] {
+            assert!(body(expires_at, true, now).is_err());
+        }
         assert_eq!(
-            value,
-            json!({
-                "salt": 123,
-                "maker": "0x0000000000000000000000000000000000000001",
-                "signer": "0x0000000000000000000000000000000000000002",
-                "tokenId": "456",
-                "makerAmount": "1000000",
-                "takerAmount": "2000000",
-                "expiration": "0",
-                "side": "BUY",
-                "signatureType": 2,
-                "timestamp": "1710000000000",
-                "metadata": "0x0000000000000000000000000000000000000000000000000000000000000000",
-                "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
-                "signature": "0xsig"
-            })
+            body(now + 180, true, now).unwrap().order.expiration,
+            (now + 180).to_string()
         );
+        assert!(body(now + 180, false, now + 1).is_err());
+        assert!(body(now + MAX_GTD_SECS, true, now).is_ok());
+        let milliseconds = body((now + 180) * 1000, true, now).map(drop).unwrap_err();
+        assert!(milliseconds.to_string().contains("Unix seconds"));
+    }
 
-        assert!(value.get("taker").is_none());
-        assert!(value.get("expiration").is_some());
-        assert!(value.get("nonce").is_none());
-        assert!(value.get("feeRateBps").is_none());
+    #[test]
+    fn untimed_orders_have_no_expiration_and_check_input_denomination() {
+        let mut order = signed_order();
+        for (time_in_force, market_buy) in [
+            (TimeInForce::Gtc { post_only: false }, false),
+            (TimeInForce::Fok, true),
+            (TimeInForce::Fak, true),
+        ] {
+            order.market_buy = market_buy;
+            let body = order_body(&order, "", time_in_force, 100).unwrap();
+            assert_eq!(body.order.expiration, "0");
+            order.market_buy = !market_buy;
+            assert!(order_body(&order, "", time_in_force, 100).is_err());
+        }
     }
 
     #[test]
     fn post_order_serializes_v2_order_body() {
-        let value = serde_json::to_value(PostOrder::new(
-            signed_order_request(),
-            "owner-key".to_string(),
-            OrderType::GTC,
-        ))
-        .unwrap();
+        let order = signed_order();
+        let time_in_force = TimeInForce::Gtc { post_only: false };
+        let value =
+            serde_json::to_value(order_body(&order, "owner-key", time_in_force, 0).unwrap())
+                .unwrap();
 
         assert_eq!(
             value,
@@ -702,47 +781,6 @@ mod signed_order_tests {
                 "postOnly": false
             })
         );
-
-        assert!(value["order"].get("taker").is_none());
-        assert!(value["order"].get("expiration").is_some());
-        assert!(value["order"].get("nonce").is_none());
-        assert!(value["order"].get("feeRateBps").is_none());
-    }
-
-    #[test]
-    fn post_order_serializes_post_only_v2_order_body() {
-        let value = serde_json::to_value(PostOrder::with_post_only(
-            signed_order_request(),
-            "owner-key".to_string(),
-            OrderType::GTC,
-            true,
-        ))
-        .unwrap();
-
-        assert_eq!(
-            value,
-            json!({
-                "order": {
-                    "salt": 123,
-                    "maker": "0x0000000000000000000000000000000000000001",
-                    "signer": "0x0000000000000000000000000000000000000002",
-                    "tokenId": "456",
-                    "makerAmount": "1000000",
-                    "takerAmount": "2000000",
-                    "expiration": "0",
-                    "side": "BUY",
-                    "signatureType": 2,
-                    "timestamp": "1710000000000",
-                    "metadata": "0x0000000000000000000000000000000000000000000000000000000000000000",
-                    "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
-                    "signature": "0xsig"
-                },
-                "owner": "owner-key",
-                "orderType": "GTC",
-                "deferExec": false,
-                "postOnly": true
-            })
-        );
     }
 }
 
@@ -757,9 +795,9 @@ pub struct Market {
     pub active: bool,
     pub closed: bool,
     pub question_id: String,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(with = "market_decimal")]
     pub minimum_order_size: Decimal,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(with = "market_decimal")]
     pub minimum_tick_size: Decimal,
     pub description: String,
     pub category: Option<String>,
@@ -809,46 +847,98 @@ pub struct Token {
     pub winner: bool,
 }
 
-fn required_nullable_string<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)
+// Exact decimals from JSON strings or numbers. serde_json parses a number to f64 before a
+// Decimal field sees it, so read its original text instead.
+mod market_decimal {
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serialize};
+    use serde_json::value::RawValue;
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Decimal, D::Error> {
+        let raw = Box::<RawValue>::deserialize(input)?;
+        let text = raw.get().trim_matches('"');
+        match text.split_once(['e', 'E']) {
+            // from_scientific rounds a mantissa too long for Decimal, so reject it first.
+            Some((mantissa, _)) => {
+                Decimal::from_str_exact(mantissa).and_then(|_| Decimal::from_scientific(text))
+            },
+            None => Decimal::from_str_exact(text),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Decimal,
+        output: S,
+    ) -> Result<S::Ok, S::Error> {
+        RawValue::from_string(value.to_string())
+            .map_err(serde::ser::Error::custom)?
+            .serialize(output)
+    }
 }
 
 /// V2 CLOB market information from `/clob-markets/{condition_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClobMarketDetails {
+    /// Raw market protocol version, required for signing but not for fee queries.
+    #[serde(rename = "v", skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(rename = "c")]
     pub condition_id: String,
-    #[serde(rename = "gst", deserialize_with = "required_nullable_string")]
+    #[serde(rename = "gst")]
     pub game_start_time: Option<String>,
-    #[serde(rename = "r")]
-    pub rewards: ClobRewards,
     #[serde(rename = "t")]
     pub tokens: Vec<ClobToken>,
-    #[serde(rename = "mos", with = "rust_decimal::serde::float")]
+    #[serde(rename = "mos", with = "market_decimal")]
     pub minimum_order_size: Decimal,
-    #[serde(rename = "mts", with = "rust_decimal::serde::float")]
+    #[serde(rename = "mts", with = "market_decimal")]
     pub minimum_tick_size: Decimal,
-    #[serde(rename = "mbf", with = "rust_decimal::serde::float")]
-    pub maker_base_fee: Decimal,
-    #[serde(rename = "tbf", with = "rust_decimal::serde::float")]
-    pub taker_base_fee: Decimal,
     #[serde(rename = "rfqe")]
-    pub rfq_enabled: bool,
-    #[serde(rename = "itode")]
+    pub rfq_enabled: Option<bool>,
+    /// Whether matching taker orders wait first. The exchange omits it when false.
+    #[serde(rename = "itode", default)]
     pub is_taker_order_delay_enabled: bool,
+    /// Whether the market settles on the negative-risk exchange. The exchange omits it when false.
     #[serde(rename = "nr", default)]
     pub neg_risk: bool,
     #[serde(rename = "ibce")]
-    pub is_blockaid_check_enabled: bool,
-    #[serde(rename = "fd")]
-    pub fee_details: ClobFeeDetails,
+    pub is_blockaid_check_enabled: Option<bool>,
+    /// The exchange omits it when the market charges no fees.
+    #[serde(rename = "fd", skip_serializing_if = "Option::is_none")]
+    pub fee_details: Option<ClobFeeDetails>,
     #[serde(rename = "oas")]
-    pub minimum_order_age_seconds: u64,
+    pub minimum_order_age_seconds: Option<u64>,
+}
+
+impl ClobMarketDetails {
+    /// Return the rules for signing `token_id` orders in the requested `condition_id`, without
+    /// builder attribution.
+    ///
+    /// # Errors
+    ///
+    /// Rejects mismatched markets or tokens, and missing or unknown versions.
+    pub fn order_rules(&self, condition_id: &str, token_id: &str) -> Result<OrderRules> {
+        if self.condition_id != condition_id {
+            return Err(PolyfillError::validation(
+                "Market info condition ID mismatch",
+            ));
+        }
+        if !self.tokens.iter().any(|token| token.token_id == token_id) {
+            return Err(PolyfillError::validation(format!(
+                "Token {token_id} is not in market {condition_id}"
+            )));
+        }
+        let version = self
+            .version
+            .as_deref()
+            .ok_or_else(|| PolyfillError::validation("Market info missing protocol version `v`"))?;
+        Ok(OrderRules {
+            route: Route::from_version(version, Some(self.neg_risk))?,
+            tick_size: self.minimum_tick_size,
+            minimum_order_size: self.minimum_order_size,
+            builder: B256::ZERO,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -859,283 +949,62 @@ pub struct ClobToken {
     pub outcome: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClobRewards {
-    #[serde(rename = "mi", with = "rust_decimal::serde::float")]
-    pub min_size: Decimal,
-    #[serde(rename = "ma", with = "rust_decimal::serde::float")]
-    pub max_spread: Decimal,
-    #[serde(rename = "e")]
-    pub event_start_date: Option<String>,
-    #[serde(rename = "moas", with = "rust_decimal::serde::float")]
-    pub max_order_amount_spread: Decimal,
-}
-
+/// CLOB reward rate for a single asset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClobRewardRate {
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(with = "market_decimal")]
     pub reward_rate: Decimal,
     pub asset_address: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Match-time fee schedule. The rate is a decimal fraction, not basis points.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClobFeeDetails {
-    #[serde(rename = "r")]
-    pub fee_rate: u32,
+    #[serde(rename = "r", with = "market_decimal")]
+    pub fee_rate: Decimal,
     #[serde(rename = "e")]
     pub fee_exponent: u32,
-    #[serde(rename = "to")]
+    /// Whether only takers pay. The exchange omits it when false.
+    #[serde(rename = "to", default)]
     pub taker_only: bool,
 }
 
-/// Client configuration for PolyfillClient
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientConfig {
-    /// Base URL for the API
-    pub base_url: String,
-    /// Chain ID for the network
-    pub chain_id: u64,
-    /// Private key for signing (optional)
-    pub private_key: Option<String>,
-    /// API credentials (optional)
-    pub api_credentials: Option<ApiCredentials>,
-    /// Maximum slippage tolerance
-    pub max_slippage: Option<Decimal>,
-    /// Request timeout
-    pub timeout: Option<std::time::Duration>,
-    /// Maximum number of connections
-    pub max_connections: Option<usize>,
+/// Peer-supplied WebSocket close details. A close without a payload has no code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketClose {
+    pub code: Option<u16>,
+    /// Text chosen by the peer. Never log it on an authenticated socket: the peer can echo
+    /// credentials.
+    pub reason: String,
 }
 
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            base_url: "https://clob.polymarket.com".to_string(),
-            chain_id: 137, // Polygon mainnet
-            private_key: None,
-            api_credentials: None,
-            timeout: Some(std::time::Duration::from_secs(30)),
-            max_connections: Some(100),
-            max_slippage: None,
+impl SocketClose {
+    /// Return what the owner of a market subscription should do after this close.
+    ///
+    /// [`CloseDisposition::Resolved`] describes the assets subscribed when the peer closed. An
+    /// asset added while the close was in flight still needs a new subscription.
+    pub fn disposition(&self) -> CloseDisposition {
+        const ALL_RESOLVED: &str = "all subscribed assets resolved";
+        match self.code {
+            Some(1000) if self.reason.trim().eq_ignore_ascii_case(ALL_RESOLVED) => {
+                CloseDisposition::Resolved
+            },
+            Some(1000 | 1001 | 1011 | 1012 | 1013) | None => CloseDisposition::Retry,
+            Some(_) => CloseDisposition::Review,
         }
     }
 }
 
-/// WebSocket authentication for Polymarket API
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WssAuth {
-    /// User's Ethereum address
-    pub address: String,
-    /// EIP-712 signature
-    pub signature: String,
-    /// Unix timestamp
-    pub timestamp: u64,
-    /// Nonce for replay protection
-    pub nonce: String,
+/// Suggested action for the owner of a closed market subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CloseDisposition {
+    /// All subscribed assets resolved; do not resubscribe.
+    Resolved,
+    /// Transient failure or ordinary disconnect; resubscribe with backoff.
+    Retry,
+    /// Other close codes require caller review before opening another socket.
+    Review,
 }
-
-/// WebSocket subscription request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WssSubscription {
-    /// Authentication information
-    pub auth: WssAuth,
-    /// Array of markets (condition IDs) for USER channel
-    pub markets: Option<Vec<String>>,
-    /// Array of asset IDs (token IDs) for MARKET channel
-    pub asset_ids: Option<Vec<String>>,
-    /// Channel type: "USER" or "MARKET"
-    #[serde(rename = "type")]
-    pub channel_type: String,
-}
-
-/// WebSocket message types for streaming
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum StreamMessage {
-    #[serde(rename = "book_update")]
-    BookUpdate { data: OrderDelta },
-    #[serde(rename = "trade")]
-    Trade { data: FillEvent },
-    #[serde(rename = "order_update")]
-    OrderUpdate { data: Order },
-    #[serde(rename = "heartbeat")]
-    Heartbeat { timestamp: DateTime<Utc> },
-    /// User channel events
-    #[serde(rename = "user_order_update")]
-    UserOrderUpdate { data: Order },
-    #[serde(rename = "user_trade")]
-    UserTrade { data: FillEvent },
-    /// Market channel events
-    #[serde(rename = "market_book_update")]
-    MarketBookUpdate { data: OrderDelta },
-    #[serde(rename = "market_trade")]
-    MarketTrade { data: FillEvent },
-}
-
-/// Subscription parameters for streaming
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Subscription {
-    pub token_ids: Vec<String>,
-    pub channels: Vec<String>,
-}
-
-/// WebSocket channel types
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum WssChannelType {
-    #[serde(rename = "USER")]
-    User,
-    #[serde(rename = "MARKET")]
-    Market,
-}
-
-impl WssChannelType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            WssChannelType::User => "USER",
-            WssChannelType::Market => "MARKET",
-        }
-    }
-}
-
-// ============================================================================
-// LIVE DATA WEBSOCKET TYPES (wss://ws-live-data.polymarket.com)
-// ============================================================================
-
-/// Live data feed topics
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LiveTopic {
-    /// Chainlink crypto price feeds
-    Chainlink,
-}
-
-impl LiveTopic {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            LiveTopic::Chainlink => "crypto_prices_chainlink",
-        }
-    }
-}
-
-/// Crypto symbols for price feeds
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(clippy::upper_case_acronyms)]
-pub enum Symbol {
-    BTC,
-    ETH,
-    XRP,
-    SOL,
-}
-
-impl Symbol {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Symbol::BTC => "btc/usd",
-            Symbol::ETH => "eth/usd",
-            Symbol::XRP => "xrp/usd",
-            Symbol::SOL => "sol/usd",
-        }
-    }
-}
-
-/// Live data subscription for wss://ws-live-data.polymarket.com
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LiveDataSubscription {
-    pub topic: String,
-    #[serde(rename = "type")]
-    pub sub_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filters: Option<String>,
-}
-
-impl LiveDataSubscription {
-    /// Create a price feed subscription
-    pub fn price(topic: LiveTopic, symbol: Symbol) -> Self {
-        Self {
-            topic: topic.as_str().to_string(),
-            sub_type: "*".to_string(),
-            filters: Some(format!(r#"{{"symbol":"{}"}}"#, symbol.as_str())),
-        }
-    }
-}
-
-/// Live data subscription request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LiveDataRequest {
-    pub action: String,
-    pub subscriptions: Vec<LiveDataSubscription>,
-}
-
-/// Live data message from WebSocket
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LiveDataMessage {
-    pub topic: String,
-    #[serde(rename = "type")]
-    pub msg_type: String,
-    pub timestamp: u64,
-    pub payload: serde_json::Value,
-}
-
-/// Parsed price update from Chainlink feed
-#[derive(Debug, Clone)]
-pub struct PriceUpdate {
-    pub symbol: Symbol,
-    pub price: f64,
-    pub timestamp: u64,
-}
-
-impl LiveDataMessage {
-    /// Try to parse as a price update
-    pub fn as_price_update(&self) -> Option<PriceUpdate> {
-        let symbol_str = self.payload.get("symbol")?.as_str()?;
-        let symbol = match symbol_str {
-            "btc/usd" => Symbol::BTC,
-            "eth/usd" => Symbol::ETH,
-            "xrp/usd" => Symbol::XRP,
-            "sol/usd" => Symbol::SOL,
-            _ => return None,
-        };
-        let price = self.payload.get("value")?.as_f64()?;
-        Some(PriceUpdate {
-            symbol,
-            price,
-            timestamp: self.timestamp,
-        })
-    }
-}
-
-/// Price quote response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Quote {
-    pub token_id: String,
-    pub side: Side,
-    #[serde(with = "rust_decimal::serde::float")]
-    pub price: Decimal,
-    pub timestamp: DateTime<Utc>,
-}
-
-/// Balance information
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Balance {
-    pub token_id: String,
-    pub available: Decimal,
-    pub locked: Decimal,
-    pub total: Decimal,
-}
-
-/// Performance metrics for monitoring
-#[derive(Debug, Clone)]
-pub struct Metrics {
-    pub orders_per_second: f64,
-    pub avg_latency_ms: f64,
-    pub error_rate: f64,
-    pub uptime_pct: f64,
-}
-
-// Type aliases for common patterns
-pub type TokenId = String;
-pub type OrderId = String;
-pub type MarketId = String;
-pub type ClientId = String;
 
 /// Parameters for querying open orders
 #[derive(Debug, Clone)]
@@ -1207,9 +1076,101 @@ impl TradeParams {
     }
 }
 
+/// Exactly one cancellation target. Only All permits an unfiltered request.
+#[derive(Debug, Clone, Copy)]
+pub enum CancelScope<'a> {
+    /// A single exchange order ID.
+    Order(&'a str),
+    /// A nonempty list of exchange order IDs.
+    Orders(&'a [String]),
+    /// Orders for one condition ID.
+    Market(&'a str),
+    /// Orders for one outcome token ID.
+    Asset(&'a str),
+    /// All open orders for the authenticated account.
+    All,
+}
+
+/// Per-order cancellation outcomes; HTTP success alone confirms no individual order.
+#[must_use = "the exchange can refuse to cancel an order; check `outcome` for each ID"]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "CancelReply")]
+pub struct CancelResponse {
+    /// Order IDs confirmed canceled by the exchange.
+    pub canceled: HashSet<String>,
+    /// Order IDs rejected by the exchange and their reasons.
+    pub not_canceled: HashMap<String, String>,
+}
+
+/// What a cancellation reply says about one order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome<'a> {
+    /// The exchange confirmed the cancellation.
+    Canceled,
+    /// The exchange did not cancel the order, for the given reason.
+    Refused(&'a str),
+    /// The reply does not mention the order, so it may still be live.
+    Unconfirmed,
+}
+
+#[derive(Deserialize)]
+struct CancelReply {
+    canceled: Option<HashSet<String>>,
+    not_canceled: Option<HashMap<String, String>>,
+}
+
+impl TryFrom<CancelReply> for CancelResponse {
+    type Error = &'static str;
+
+    fn try_from(reply: CancelReply) -> std::result::Result<Self, Self::Error> {
+        if reply.canceled.is_none() && reply.not_canceled.is_none() {
+            return Err("expected canceled or not_canceled");
+        }
+        Ok(Self {
+            canceled: reply.canceled.unwrap_or_default(),
+            not_canceled: reply.not_canceled.unwrap_or_default(),
+        })
+    }
+}
+
+impl CancelResponse {
+    /// Return the outcome for `order_id`. A refusal wins over a contradictory confirmation.
+    pub fn outcome(&self, order_id: &str) -> CancelOutcome<'_> {
+        if let Some(reason) = self.not_canceled.get(order_id) {
+            CancelOutcome::Refused(reason)
+        } else if self.canceled.contains(order_id) {
+            CancelOutcome::Canceled
+        } else {
+            CancelOutcome::Unconfirmed
+        }
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::CancelResponse;
+
+    #[test]
+    fn rejects_duplicate_cancellation_outcomes() {
+        for body in [
+            r#"{"canceled":[],"canceled":["a"]}"#,
+            r#"{"not_canceled":{"a":"matched"},"not_canceled":{},"canceled":["a"]}"#,
+        ] {
+            assert!(serde_json::from_str::<CancelResponse>(body).is_err());
+        }
+    }
+}
+
+fn associated_trades<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Open order information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OpenOrder {
+    #[serde(default, deserialize_with = "associated_trades")]
     pub associate_trades: Vec<String>,
     pub id: String,
     pub status: String,
@@ -1218,6 +1179,7 @@ pub struct OpenOrder {
     pub original_size: Decimal,
     pub outcome: String,
     pub maker_address: String,
+    /// API key that placed the order. `Debug` output hides it.
     pub owner: String,
     #[serde(with = "rust_decimal::serde::float")]
     pub price: Decimal,
@@ -1227,117 +1189,43 @@ pub struct OpenOrder {
     pub asset_id: String,
     #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
     pub expiration: u64,
-    #[serde(rename = "type", default)]
+    #[serde(default)]
     pub order_type: OrderType,
     #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
     pub created_at: u64,
 }
 
-/// Balance allowance information
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BalanceAllowance {
-    pub asset_id: String,
-    #[serde(with = "rust_decimal::serde::float")]
-    pub balance: Decimal,
-    #[serde(with = "rust_decimal::serde::float")]
-    pub allowance: Decimal,
-}
-
-/// Parameters for balance allowance queries (from reference implementation)
-#[derive(Default)]
-pub struct BalanceAllowanceParams {
-    pub asset_type: Option<AssetType>,
-    pub token_id: Option<String>,
-    pub signature_type: Option<u8>,
-}
-
-impl BalanceAllowanceParams {
-    pub fn to_query_params(&self) -> Vec<(&str, String)> {
-        let mut params = Vec::with_capacity(3);
-
-        if let Some(x) = &self.asset_type {
-            params.push(("asset_type", x.to_string()));
-        }
-
-        if let Some(x) = &self.token_id {
-            params.push(("token_id", x.to_string()));
-        }
-
-        if let Some(x) = &self.signature_type {
-            params.push(("signature_type", x.to_string()));
-        }
-        params
-    }
-
-    pub fn set_signature_type(&mut self, s: u8) {
-        self.signature_type = Some(s);
-    }
-}
-
-/// Asset type enum for balance allowance queries
-#[allow(clippy::upper_case_acronyms)]
-pub enum AssetType {
-    COLLATERAL,
-    CONDITIONAL,
-}
-
-impl std::fmt::Display for AssetType {
+impl std::fmt::Debug for OpenOrder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AssetType::COLLATERAL => write!(f, "COLLATERAL"),
-            AssetType::CONDITIONAL => write!(f, "CONDITIONAL"),
-        }
+        f.debug_struct("OpenOrder")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("market", &self.market)
+            .field("asset_id", &self.asset_id)
+            .field("outcome", &self.outcome)
+            .field("side", &self.side)
+            .field("price", &self.price)
+            .field("original_size", &self.original_size)
+            .field("size_matched", &self.size_matched)
+            .field("order_type", &self.order_type)
+            .field("expiration", &self.expiration)
+            .field("created_at", &self.created_at)
+            .field("maker_address", &self.maker_address)
+            .field("owner", &format_args!("[redacted]"))
+            .field("associate_trades", &self.associate_trades)
+            .finish()
     }
 }
 
-/// Notification preferences
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NotificationParams {
-    pub signature: String,
-    pub timestamp: u64,
-}
-
-/// Batch midpoint request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchMidpointRequest {
-    pub token_ids: Vec<String>,
-}
-
-/// Batch midpoint response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchMidpointResponse {
-    pub midpoints: std::collections::HashMap<String, Option<Decimal>>,
-}
-
-/// Batch price request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchPriceRequest {
-    pub token_ids: Vec<String>,
-}
-
-/// Price information for a token
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenPrice {
-    pub token_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bid: Option<Decimal>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ask: Option<Decimal>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mid: Option<Decimal>,
-}
-
-/// Batch price response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchPriceResponse {
-    pub prices: Vec<TokenPrice>,
-}
-
-// Additional types for API compatibility with reference implementation
-#[derive(Debug, Deserialize)]
-pub struct ApiKeysResponse {
-    #[serde(rename = "apiKeys")]
-    pub api_keys: Vec<String>,
+/// Asset to read or refresh. Conditional balances require an exact on-chain identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BalanceAsset {
+    /// pUSD collateral.
+    Collateral,
+    /// CTF outcome token ID.
+    Ctf(alloy_primitives::U256),
+    /// Protocol V2 position ID.
+    V2(alloy_primitives::U256),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1360,7 +1248,7 @@ pub struct SpreadResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct TickSizeResponse {
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(deserialize_with = "market_decimal::deserialize")]
     pub minimum_tick_size: Decimal,
 }
 
@@ -1377,6 +1265,9 @@ pub struct BookParams {
 
 #[derive(Debug, Deserialize)]
 pub struct OrderBookSummary {
+    /// Market protocol version. The exchange omits it for CTF (`v1`) books.
+    #[serde(default = "ctf_version")]
+    pub version: String,
     pub market: String,
     pub asset_id: String,
     pub hash: String,
@@ -1384,18 +1275,33 @@ pub struct OrderBookSummary {
     pub timestamp: u64,
     pub bids: Vec<OrderSummary>,
     pub asks: Vec<OrderSummary>,
-    #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
+    #[serde(deserialize_with = "market_decimal::deserialize")]
     pub min_order_size: Decimal,
-    #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
+    #[serde(deserialize_with = "market_decimal::deserialize")]
     pub tick_size: Decimal,
     pub neg_risk: bool,
 }
 
+fn ctf_version() -> String {
+    "v1".to_owned()
+}
+
+impl OrderBookSummary {
+    /// Return the exchange that settles this book's orders.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolyfillError::UnsupportedProtocolVersion`] for an unknown version.
+    pub fn route(&self) -> Result<Route> {
+        Route::from_version(&self.version, Some(self.neg_risk))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct OrderSummary {
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(deserialize_with = "market_decimal::deserialize")]
     pub price: Decimal,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(deserialize_with = "market_decimal::deserialize")]
     pub size: Decimal,
 }
 
@@ -1448,13 +1354,227 @@ pub struct Rewards {
     pub reward_epoch: Option<Decimal>,
 }
 
-// For compatibility with reference implementation
-pub type ClientResult<T> = anyhow::Result<T>;
-
 /// Result type used throughout the client
 pub type Result<T> = std::result::Result<T, crate::errors::PolyfillError>;
 
-// Type aliases for 100% compatibility with baseline implementation
-pub type ApiCreds = ApiCredentials;
-pub type CreateOrderOptions = OrderOptions;
-pub type OrderArgs = OrderRequest;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_disposition_follows_the_code_and_resolution_reason() {
+        for (code, reason, expected) in [
+            (Some(1013), "busy", CloseDisposition::Retry),
+            (Some(1000), "maintenance", CloseDisposition::Retry),
+            (
+                Some(1000),
+                "All subscribed assets resolved",
+                CloseDisposition::Resolved,
+            ),
+            (
+                Some(1013),
+                "All subscribed assets resolved",
+                CloseDisposition::Retry,
+            ),
+            (None, "", CloseDisposition::Retry),
+            (Some(1008), "policy", CloseDisposition::Review),
+        ] {
+            let close = SocketClose {
+                code,
+                reason: reason.into(),
+            };
+            assert_eq!(close.disposition(), expected, "{close:?}");
+        }
+    }
+
+    #[test]
+    fn omitted_taker_delay_means_none() {
+        let mut body: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/clob_market_info_fee_enabled.json"
+        ))
+        .unwrap();
+        body.as_object_mut().unwrap().remove("itode").unwrap();
+        let market: ClobMarketDetails = serde_json::from_str(&body.to_string()).unwrap();
+        assert!(!market.is_taker_order_delay_enabled);
+    }
+
+    #[test]
+    fn open_orders_read_their_type_and_hide_the_api_key() {
+        let order: OpenOrder = serde_json::from_str(
+            r#"{
+                "id":"o","status":"LIVE","market":"m","original_size":"5","outcome":"Yes",
+                "maker_address":"maker","owner":"private-owner","price":"0.45","side":"BUY",
+                "size_matched":"0","asset_id":"t","expiration":"1800000000","created_at":"1",
+                "order_type":"GTD"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(order.order_type, OrderType::GTD);
+        assert_eq!(order.owner, "private-owner");
+        assert!(!format!("{order:?}").contains("private-owner"));
+    }
+
+    #[test]
+    fn live_market_replies_give_order_rules() {
+        // Trimmed from public replies on 2026-12-22. Rewards vary by market and are not read.
+        let market = |fields: &str| -> ClobMarketDetails {
+            serde_json::from_str(&format!(
+                r#"{{"t":[{{"t":"1","o":"Yes"}},{{"t":"2","o":"No"}}],"c":"0xc","mos":5,
+                    "mts":0.001,"ao":true,"aot":"2025-11-05T21:56:57Z",{fields}}}"#
+            ))
+            .unwrap()
+        };
+        for (fields, route) in [
+            (
+                r#""r":{"mi":20,"ma":6.5,"moas":4},"v":"v1""#,
+                Route::Ctf { neg_risk: false },
+            ),
+            (
+                r#""r":{"moas":4},"nr":true,"v":"v1""#,
+                Route::Ctf { neg_risk: true },
+            ),
+            (
+                r#""r":{"e":true,"mi":50,"ma":4.5,"moas":30},"mbf":1000,"tbf":1000,
+                    "fd":{"r":0.05,"e":1,"to":true},"v":"v2""#,
+                Route::V2,
+            ),
+        ] {
+            let rules = market(fields).order_rules("0xc", "1").unwrap();
+            assert_eq!(rules.route, route, "{fields}");
+            assert_eq!(rules.tick_size, Decimal::new(1, 3));
+        }
+    }
+
+    #[test]
+    fn market_decimals_round_trip_quoted_ticks_and_exact_sizes() {
+        let body = include_str!("../tests/fixtures/clob_market_info_fee_enabled.json")
+            .replace("0.001", r#""0.001""#)
+            .replace(r#""mos": 5"#, r#""mos": 3.50000000000000000001"#);
+        let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
+        let encoded = serde_json::to_string(&market).unwrap();
+        let decoded: ClobMarketDetails = serde_json::from_str(&encoded).unwrap();
+
+        let rules = decoded.order_rules("0xcondition", "0xyes").unwrap();
+        assert_eq!(rules.tick_size, Decimal::new(1, 3));
+        assert_eq!(
+            rules.minimum_order_size,
+            Decimal::from_str_exact("3.50000000000000000001").unwrap()
+        );
+    }
+
+    #[test]
+    fn book_decimals_apply_exponents_without_rounding() {
+        let book: OrderBookSummary = serde_json::from_str(
+            r#"{
+                "market":"m","asset_id":"a","hash":"h","timestamp":"1","neg_risk":false,
+                "tick_size":0.01000000000000000001,"min_order_size":"1e-2",
+                "bids":[{"price":"0.05","size":"1.25E+2"}],
+                "asks":[{"price":0.5000e-1,"size":100}]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            book.tick_size,
+            Decimal::from_str_exact("0.01000000000000000001").unwrap()
+        );
+        assert_eq!(book.min_order_size, Decimal::new(1, 2));
+        assert_eq!(book.bids[0].price, Decimal::new(5, 2));
+        assert_eq!(book.bids[0].size, Decimal::from(125));
+        assert_eq!(book.asks[0].price, Decimal::new(5, 2));
+        assert_eq!(book.asks[0].size, Decimal::from(100));
+    }
+
+    #[test]
+    fn book_metadata_accepts_quoted_ticks_and_preserves_numeric_minimums() {
+        let body = r#"{
+            "market":"m","asset_id":"a","hash":"h","timestamp":1,"neg_risk":false,
+            "tick_size":"1e-2","min_order_size":5.00000000000000000001,"bids":[],"asks":[]
+        }"#;
+        let book: OrderBookSummary = serde_json::from_str(body).unwrap();
+        assert_eq!(book.tick_size, Decimal::new(1, 2));
+        assert_eq!(
+            book.min_order_size,
+            Decimal::from_str_exact("5.00000000000000000001").unwrap()
+        );
+
+        let malformed = body.replace("1e-2", "5e");
+        assert!(serde_json::from_str::<OrderBookSummary>(&malformed).is_err());
+    }
+
+    #[test]
+    fn book_levels_reject_inexact_prices_and_sizes() {
+        for body in [
+            r#"{"price":0.500000000000000000000000000001e-1,"size":100}"#,
+            r#"{"price":"0.05","size":"1.1e-28"}"#,
+            r#"{"price":"0.05","size":1e100}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<OrderSummary>(body).is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn fee_rates_reject_malformed_exponents() {
+        for rate in ["5e++2", "5e--2", "5e+", "5e", "5e2e1"] {
+            let body = format!(r#"{{"r":"{rate}","e":1,"to":true}}"#);
+            assert!(
+                serde_json::from_str::<ClobFeeDetails>(&body).is_err(),
+                "{rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn fee_rates_reject_precision_loss_in_numbers_and_strings() {
+        for rate in [
+            "1.1e-28",
+            "1e-29",
+            r#""1.1e-28""#,
+            "0.04999999999999999999999999999",
+            "1.00000000000000000000000000001e-2",
+        ] {
+            let body = format!(r#"{{"r":{rate},"e":1,"to":true}}"#);
+            assert!(
+                serde_json::from_str::<ClobFeeDetails>(&body).is_err(),
+                "{rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_to_price_rejects_tiny_negative() {
+        assert_eq!(
+            decimal_to_price(Decimal::new(-4, 5)),
+            Err("Price too large or negative")
+        );
+    }
+
+    #[test]
+    fn decimal_to_price_clamps_zero_and_tiny_nonnegative_to_minimum() {
+        assert_eq!(decimal_to_price(Decimal::ZERO), Ok(MIN_PRICE_TICKS));
+        assert_eq!(decimal_to_price(Decimal::new(4, 5)), Ok(MIN_PRICE_TICKS));
+    }
+
+    #[test]
+    fn decimal_to_price_rejects_decimal_max() {
+        assert_eq!(
+            decimal_to_price(Decimal::MAX),
+            Err("Price too large or negative")
+        );
+    }
+
+    #[test]
+    fn decimal_to_qty_rejects_decimal_max() {
+        assert_eq!(decimal_to_qty(Decimal::MAX), Err("Quantity too large"));
+    }
+
+    #[test]
+    fn decimal_to_qty_rejects_scaled_i64_min() {
+        let decimal = Decimal::from(i64::MIN) / Decimal::from(SCALE_FACTOR);
+
+        assert_eq!(decimal_to_qty(decimal), Err("Quantity exceeds maximum"));
+    }
+}

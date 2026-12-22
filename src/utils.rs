@@ -4,18 +4,9 @@
 //! operations in trading environments.
 
 use crate::errors::{PolyfillError, Result};
-use ::url::Url;
-use alloy_primitives::{Address, U256};
-use base64::{engine::general_purpose::URL_SAFE, Engine};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
 use rust_decimal::Decimal;
-use serde::Serialize;
-use sha2::Sha256;
-use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-type HmacSha256 = Hmac<Sha256>;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// High-precision timestamp utilities
 pub mod time {
@@ -70,59 +61,6 @@ pub mod time {
     }
 }
 
-/// Cryptographic utilities for signing and authentication
-pub mod crypto {
-    use super::*;
-
-    /// Build HMAC-SHA256 signature for API authentication
-    pub fn build_hmac_signature<T>(
-        secret: &str,
-        timestamp: u64,
-        method: &str,
-        path: &str,
-        body: Option<&T>,
-    ) -> Result<String>
-    where
-        T: ?Sized + Serialize,
-    {
-        let decoded = URL_SAFE
-            .decode(secret)
-            .map_err(|e| PolyfillError::config(format!("Invalid secret format: {}", e)))?;
-
-        let message = match body {
-            None => format!("{timestamp}{method}{path}"),
-            Some(data) => {
-                let json = serde_json::to_string(data)?;
-                format!("{timestamp}{method}{path}{json}")
-            },
-        };
-
-        let mut mac = HmacSha256::new_from_slice(&decoded)
-            .map_err(|e| PolyfillError::internal("HMAC initialization failed", e))?;
-
-        mac.update(message.as_bytes());
-        let result = mac.finalize();
-
-        Ok(URL_SAFE.encode(result.into_bytes()))
-    }
-
-    /// Generate a secure random nonce
-    pub fn generate_nonce() -> U256 {
-        use rand::RngCore;
-        let mut rng = rand::thread_rng();
-        let mut bytes = [0u8; 32];
-        rng.fill_bytes(&mut bytes);
-        U256::from_be_bytes(bytes)
-    }
-
-    /// Generate a secure random salt
-    pub fn generate_salt() -> u64 {
-        use rand::RngCore;
-        let mut rng = rand::thread_rng();
-        rng.next_u64()
-    }
-}
-
 /// Price and size calculation utilities
 pub mod math {
     use super::*;
@@ -130,63 +68,21 @@ pub mod math {
     use rust_decimal::prelude::*;
 
     // ========================================================================
-    // LEGACY DECIMAL FUNCTIONS (for backward compatibility)
-    // ========================================================================
-    //
-    // These are kept for API compatibility, but internally we should use
-    // the fixed-point versions below for better performance.
-
-    /// Round price to tick size (LEGACY - use fixed-point version when possible)
-    #[inline]
-    pub fn round_to_tick(price: Decimal, tick_size: Decimal) -> Decimal {
-        if tick_size.is_zero() {
-            return price;
-        }
-        (price / tick_size).round() * tick_size
-    }
-
-    /// Calculate notional value (price * size) (LEGACY - use fixed-point version when possible)
-    #[inline]
-    pub fn notional(price: Decimal, size: Decimal) -> Decimal {
-        price * size
-    }
-
-    /// Calculate spread as percentage (LEGACY - use fixed-point version when possible)
-    #[inline]
-    pub fn spread_pct(bid: Decimal, ask: Decimal) -> Option<Decimal> {
-        if bid.is_zero() || ask <= bid {
-            return None;
-        }
-        Some((ask - bid) / bid * Decimal::from(100))
-    }
-
-    /// Calculate mid price (LEGACY - use fixed-point version when possible)
-    #[inline]
-    pub fn mid_price(bid: Decimal, ask: Decimal) -> Option<Decimal> {
-        if bid.is_zero() || ask.is_zero() || ask <= bid {
-            return None;
-        }
-        Some((bid + ask) / Decimal::from(2))
-    }
-
-    // ========================================================================
     // HIGH-PERFORMANCE FIXED-POINT FUNCTIONS
     // ========================================================================
     //
     // These functions operate on our internal Price/Qty types and are
-    // optimized for maximum performance. They avoid all Decimal operations
-    // and memory allocations.
+    // optimized for maximum performance. They avoid all Decimal operations.
     //
     // Performance comparison (approximate):
-    // - Decimal operations: 20-100ns + allocation overhead
-    // - Fixed-point operations: 1-5ns, no allocations
+    // - Decimal operations: 20-100ns
+    // - Fixed-point operations: 1-5ns
     //
     // That's a 10-50x speedup on the critical path!
 
     /// Round price to tick size (FAST VERSION)
     ///
-    /// This is much faster than the Decimal version because it's just
-    /// integer division and multiplication.
+    /// Uses only integer division and multiplication.
     ///
     /// Example: round_to_tick_fast(6543, 10) = 6540 (rounds to nearest 10 ticks)
     #[inline]
@@ -205,7 +101,7 @@ pub mod math {
     /// Returns the result in the same scale as our quantities.
     /// This avoids the expensive Decimal multiplication.
     ///
-    /// Example: notional_fast(6543, 1000000) = 6543000000 (representing $654.30)
+    /// Example: notional_fast(6543, 1000000) = 654300 (representing $65.43)
     #[inline]
     pub fn notional_fast(price_ticks: Price, size_units: Qty) -> i64 {
         // Convert price to i64 to avoid overflow
@@ -240,7 +136,6 @@ pub mod math {
     /// Calculate mid price (FAST VERSION)
     ///
     /// Returns the midpoint between bid and ask in ticks.
-    /// Much faster than the Decimal version.
     ///
     /// Example: mid_price_fast(6500, 6700) = Some(6600)
     #[inline]
@@ -325,7 +220,7 @@ pub mod math {
 pub mod retry {
     use super::*;
     use std::future::Future;
-    use tokio::time::{sleep, Duration};
+    use tokio::time::{sleep_until, Duration, Instant};
 
     /// Exponential backoff configuration
     #[derive(Debug, Clone)]
@@ -349,158 +244,143 @@ pub mod retry {
         }
     }
 
-    /// Retry a future with exponential backoff
-    pub async fn with_retry<F, Fut, T>(config: &RetryConfig, mut operation: F) -> Result<T>
+    /// Whether replaying an operation after an ambiguous failure is safe.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OperationSafety {
+        /// A transient failure may be retried.
+        ReadOnly,
+        /// A failed response does not prove the write failed. Never replay it.
+        Write,
+    }
+
+    fn retry_wait(config: &RetryConfig, delay: Duration, hint: Duration) -> Option<Duration> {
+        if hint > config.max_delay {
+            return None;
+        }
+        let backoff = if config.jitter {
+            let jitter = 0.95 + rand::random::<f64>() * 0.1;
+            Duration::from_nanos((delay.as_nanos() as f64 * jitter) as u64)
+        } else {
+            delay
+        };
+        Some(backoff.min(config.max_delay).max(hint))
+    }
+
+    /// Run `operation` under `config`, allowing retries only for `ReadOnly` safety.
+    ///
+    /// Returns the first success or the last error if replay is unsafe, the error is
+    /// permanent, attempts are exhausted, or the suggested wait exceeds `max_delay`.
+    /// Zero attempts returns a configuration error without running the operation.
+    pub async fn with_retry<F, Fut, T>(
+        config: &RetryConfig,
+        safety: OperationSafety,
+        mut operation: F,
+    ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let mut delay = config.initial_delay;
-        let mut last_error = None;
+        if config.max_attempts == 0 {
+            return Err(PolyfillError::config("max_attempts must be positive"));
+        }
+        if safety == OperationSafety::Write {
+            return operation().await;
+        }
 
-        for attempt in 0..config.max_attempts {
-            match operation().await {
-                Ok(result) => return Ok(result),
-                Err(err) => {
-                    last_error = Some(err.clone());
+        let mut delay = config.initial_delay.min(config.max_delay);
+        for _ in 1..config.max_attempts {
+            let err = match operation().await {
+                Err(err) if err.is_retryable() => err,
+                result => return result,
+            };
+            let hint = match &err {
+                PolyfillError::Api { retry_after, .. } => *retry_after,
+                _ => None,
+            };
+            let Some(deadline) = retry_wait(config, delay, hint.unwrap_or_default())
+                .and_then(|wait| Instant::now().checked_add(wait))
+            else {
+                return Err(err);
+            };
+            sleep_until(deadline).await;
+            delay = Duration::from_nanos((delay.as_nanos() as f64 * config.backoff_factor) as u64)
+                .min(config.max_delay);
+        }
+        operation().await
+    }
 
-                    if !err.is_retryable() || attempt == config.max_attempts - 1 {
-                        return Err(err);
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn server_delay_is_a_floor_not_a_replacement_for_backoff() {
+            let config = RetryConfig {
+                jitter: false,
+                ..RetryConfig::default()
+            };
+            let short = Duration::from_secs(1);
+            let long = Duration::from_secs(3);
+            assert_eq!(retry_wait(&config, short, long), Some(long));
+            assert_eq!(retry_wait(&config, long, short), Some(long));
+        }
+
+        #[tokio::test]
+        async fn transient_errors_only_replay_reads() {
+            let config = RetryConfig {
+                initial_delay: Duration::ZERO,
+                jitter: false,
+                ..RetryConfig::default()
+            };
+            for status in [425, 503] {
+                for safety in [OperationSafety::ReadOnly, OperationSafety::Write] {
+                    let mut calls = 0;
+                    let result = with_retry(&config, safety, || {
+                        calls += 1;
+                        std::future::ready(if calls == 1 {
+                            Err(PolyfillError::api(status, "transient"))
+                        } else {
+                            Ok(())
+                        })
+                    })
+                    .await;
+                    match safety {
+                        OperationSafety::ReadOnly => {
+                            result.unwrap();
+                            assert_eq!(calls, 2);
+                        },
+                        OperationSafety::Write => {
+                            assert!(
+                                matches!(result, Err(PolyfillError::Api { status: actual, .. }) if actual == status)
+                            );
+                            assert_eq!(calls, 1);
+                        },
                     }
-
-                    // Add jitter if enabled
-                    let actual_delay = if config.jitter {
-                        let jitter_factor = rand::random::<f64>() * 0.1; // ±10%
-                        let jitter = 1.0 + (jitter_factor - 0.05);
-                        Duration::from_nanos((delay.as_nanos() as f64 * jitter) as u64)
-                    } else {
-                        delay
-                    };
-
-                    sleep(actual_delay).await;
-
-                    // Exponential backoff
-                    delay = std::cmp::min(
-                        Duration::from_nanos(
-                            (delay.as_nanos() as f64 * config.backoff_factor) as u64,
-                        ),
-                        config.max_delay,
-                    );
-                },
+                }
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            PolyfillError::internal(
-                "Retry loop failed",
-                std::io::Error::other("No error captured"),
-            )
-        }))
-    }
-}
-
-/// Address and token ID utilities
-pub mod address {
-    use super::*;
-
-    /// Validate and parse Ethereum address
-    pub fn parse_address(addr: &str) -> Result<Address> {
-        Address::from_str(addr)
-            .map_err(|e| PolyfillError::validation(format!("Invalid address format: {}", e)))
-    }
-
-    /// Validate token ID format
-    pub fn validate_token_id(token_id: &str) -> Result<()> {
-        if token_id.is_empty() {
-            return Err(PolyfillError::validation("Token ID cannot be empty"));
-        }
-
-        // Token IDs should be numeric strings
-        if !token_id.chars().all(|c| c.is_ascii_digit()) {
-            return Err(PolyfillError::validation("Token ID must be numeric"));
-        }
-
-        Ok(())
-    }
-
-    /// Convert token ID to U256
-    pub fn token_id_to_u256(token_id: &str) -> Result<U256> {
-        validate_token_id(token_id)?;
-        U256::from_str_radix(token_id, 10)
-            .map_err(|e| PolyfillError::validation(format!("Invalid token ID: {}", e)))
-    }
-}
-
-/// URL building utilities
-pub mod url {
-    use super::*;
-
-    /// Build API endpoint URL
-    pub fn build_endpoint(base_url: &str, path: &str) -> Result<String> {
-        let base = base_url.trim_end_matches('/');
-        let path = path.trim_start_matches('/');
-        Ok(format!("{}/{}", base, path))
-    }
-
-    /// Add query parameters to URL
-    pub fn add_query_params(mut url: url::Url, params: &[(&str, &str)]) -> url::Url {
-        {
-            let mut query_pairs = url.query_pairs_mut();
-            for (key, value) in params {
-                query_pairs.append_pair(key, value);
-            }
-        }
-        url
-    }
-}
-
-/// Rate limiting utilities
-pub mod rate_limit {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    /// Simple token bucket rate limiter
-    #[derive(Debug)]
-    pub struct TokenBucket {
-        capacity: usize,
-        tokens: Arc<Mutex<usize>>,
-        refill_rate: Duration,
-        last_refill: Arc<Mutex<SystemTime>>,
-    }
-
-    impl TokenBucket {
-        pub fn new(capacity: usize, refill_per_second: usize) -> Self {
-            Self {
-                capacity,
-                tokens: Arc::new(Mutex::new(capacity)),
-                refill_rate: Duration::from_secs(1) / refill_per_second as u32,
-                last_refill: Arc::new(Mutex::new(SystemTime::now())),
-            }
-        }
-
-        /// Try to consume a token, return true if successful
-        pub fn try_consume(&self) -> bool {
-            self.refill();
-
-            let mut tokens = self.tokens.lock().unwrap();
-            if *tokens > 0 {
-                *tokens -= 1;
-                true
-            } else {
-                false
-            }
-        }
-
-        fn refill(&self) {
-            let now = SystemTime::now();
-            let mut last_refill = self.last_refill.lock().unwrap();
-            let elapsed = now.duration_since(*last_refill).unwrap_or_default();
-
-            if elapsed >= self.refill_rate {
-                let tokens_to_add = elapsed.as_nanos() / self.refill_rate.as_nanos();
-                let mut tokens = self.tokens.lock().unwrap();
-                *tokens = std::cmp::min(self.capacity, *tokens + tokens_to_add as usize);
-                *last_refill = now;
+        #[tokio::test]
+        async fn excessive_hints_return_the_original_error_without_replay() {
+            let config = RetryConfig {
+                max_delay: Duration::ZERO,
+                ..RetryConfig::default()
+            };
+            for hint in [Duration::from_secs(1), Duration::MAX] {
+                let mut calls = 0;
+                let result = with_retry(&config, OperationSafety::ReadOnly, || {
+                    calls += 1;
+                    std::future::ready(Err::<(), _>(PolyfillError::Api {
+                        status: 503,
+                        message: "unavailable".into(),
+                        retry_after: Some(hint),
+                    }))
+                })
+                .await;
+                assert_eq!(calls, 1);
+                assert!(
+                    matches!(result, Err(PolyfillError::Api { retry_after: Some(value), .. }) if value == hint)
+                );
             }
         }
     }
@@ -509,26 +389,7 @@ pub mod rate_limit {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_round_to_tick() {
-        use math::round_to_tick;
-
-        let price = Decimal::from_str("0.567").unwrap();
-        let tick = Decimal::from_str("0.01").unwrap();
-        let rounded = round_to_tick(price, tick);
-        assert_eq!(rounded, Decimal::from_str("0.57").unwrap());
-    }
-
-    #[test]
-    fn test_mid_price() {
-        use math::mid_price;
-
-        let bid = Decimal::from_str("0.50").unwrap();
-        let ask = Decimal::from_str("0.52").unwrap();
-        let mid = mid_price(bid, ask).unwrap();
-        assert_eq!(mid, Decimal::from_str("0.51").unwrap());
-    }
+    use std::str::FromStr;
 
     #[test]
     fn test_token_units_conversion() {
@@ -540,16 +401,5 @@ mod tests {
 
         let back = token_units_to_decimal(units);
         assert_eq!(back, amount);
-    }
-
-    #[test]
-    fn test_address_validation() {
-        use address::parse_address;
-
-        let valid = "0x1234567890123456789012345678901234567890";
-        assert!(parse_address(valid).is_ok());
-
-        let invalid = "invalid_address";
-        assert!(parse_address(invalid).is_err());
     }
 }

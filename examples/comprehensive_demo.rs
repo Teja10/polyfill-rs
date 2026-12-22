@@ -3,11 +3,10 @@
 //! This example demonstrates all the major functions and capabilities of the polyfill-rs library:
 //! - Basic client operations and API calls
 //! - Order book management and analytics
-//! - Real-time streaming capabilities
+//! - Streaming update processing
 //! - Trade execution and fill processing
 //! - Utility functions and mathematical operations
 //! - Error handling and retry logic
-//! - Rate limiting and performance optimizations
 
 use polyfill_rs::{
     // Order book management
@@ -18,17 +17,12 @@ use polyfill_rs::{
     // Fill execution
     fill::{FillEngine, FillProcessor},
 
-    // Streaming capabilities
-    stream::{StreamManager, WebSocketStream},
-
     // Types and structures
-    types::*,
+    types::{FillEvent, MarketOrderRequest, OrderDelta, OrderRequest},
 
     // Utility functions
-    utils::{address, crypto, math, rate_limit, retry, time, url},
+    utils::{math, retry, time},
 
-    // Configuration
-    ClientConfig,
     // Core client types
     ClobClient,
     Exchange,
@@ -36,7 +30,6 @@ use polyfill_rs::{
     OrderArgs,
     OrderType,
 
-    PolyfillClient,
     Side,
 };
 
@@ -44,25 +37,18 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::time::Duration;
 use tokio::time::sleep;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 
 /// Comprehensive demo showcasing all polyfill-rs functionality
-#[allow(dead_code)]
 pub struct PolyfillDemo {
     /// Basic HTTP client
     client: ClobClient,
-    /// Advanced client with configuration
-    advanced_client: PolyfillClient,
     /// Order book manager
     book_manager: OrderBookManager,
     /// Fill engine for trade execution
     fill_engine: FillEngine,
     /// Fill processor for handling fills
     fill_processor: FillProcessor,
-    /// Stream manager for real-time data
-    stream_manager: StreamManager,
-    /// Rate limiter
-    rate_limiter: rate_limit::TokenBucket,
     /// Statistics
     stats: DemoStats,
 }
@@ -97,46 +83,24 @@ impl PolyfillDemo {
         // Create basic client
         let client = ClobClient::new("https://clob.polymarket.com");
 
-        // Create advanced client with configuration
-        let _config = ClientConfig {
-            base_url: "https://clob.polymarket.com".to_string(),
-            chain_id: 137,                  // Polygon
-            private_key: None,              // Would be set in production
-            api_credentials: None,          // Would be set in production
-            max_slippage: Some(dec!(0.01)), // 1% max slippage
-            timeout: Some(Duration::from_secs(30)),
-            max_connections: Some(100),
-        };
-
-        let advanced_client = PolyfillClient::new("https://clob.polymarket.com");
-
         // Create order book manager
         let book_manager = OrderBookManager::new(100);
 
         // Create fill engine
         let fill_engine = FillEngine::new(
-            dec!(1.0), // Min fill size
-            dec!(2.0), // Max slippage 2%
-            5,         // 5 bps simulation fee
+            dec!(1.0),  // Min fill size
+            dec!(0.02), // Max slippage 2%
+            5,          // 5 bps simulation fee
         );
 
         // Create fill processor
         let fill_processor = FillProcessor::new(1000);
 
-        // Create stream manager
-        let stream_manager = StreamManager::new();
-
-        // Create rate limiter (100 requests per second)
-        let rate_limiter = rate_limit::TokenBucket::new(100, 100);
-
         Ok(Self {
             client,
-            advanced_client,
             book_manager,
             fill_engine,
             fill_processor,
-            stream_manager,
-            rate_limiter,
             stats: DemoStats::default(),
         })
     }
@@ -200,27 +164,12 @@ impl PolyfillDemo {
                 // Create local order book
                 let mut local_book = OrderBook::new(token_id.to_string(), 50);
 
-                // Apply order book data to local book
-                for (i, bid) in order_book.bids.iter().enumerate() {
-                    local_book.apply_delta(OrderDelta {
-                        token_id: token_id.to_string(),
-                        timestamp: chrono::Utc::now(),
-                        side: Side::BUY,
-                        price: bid.price,
-                        size: bid.size,
-                        sequence: i as u64,
-                    })?;
+                // REST snapshot levels have no per-update sequence.
+                for bid in &order_book.bids {
+                    local_book.apply_level(Side::BUY, bid.price, bid.size)?;
                 }
-
-                for (i, ask) in order_book.asks.iter().enumerate() {
-                    local_book.apply_delta(OrderDelta {
-                        token_id: token_id.to_string(),
-                        timestamp: chrono::Utc::now(),
-                        side: Side::SELL,
-                        price: ask.price,
-                        size: ask.size,
-                        sequence: (order_book.bids.len() + i) as u64,
-                    })?;
+                for ask in &order_book.asks {
+                    local_book.apply_level(Side::SELL, ask.price, ask.size)?;
                 }
 
                 // Get analytics
@@ -249,7 +198,7 @@ impl PolyfillDemo {
                 if let Some(impact) = local_book.calculate_market_impact(Side::BUY, dec!(100.0)) {
                     info!("Market impact for 100 size buy:");
                     info!("  Average price: {}", impact.average_price);
-                    info!("  Impact: {:.2}%", impact.impact_pct);
+                    info!("  Impact: {:.2}%", impact.impact_pct * dec!(100));
                     info!("  Total cost: {}", impact.total_cost);
                 }
 
@@ -344,17 +293,6 @@ impl PolyfillDemo {
 
         info!("Created order args: {:?}", order_args);
 
-        // Create market order request
-        let market_order = MarketOrderRequest {
-            token_id: "12345".to_string(),
-            side: Side::BUY,
-            amount: dec!(100.0),
-            slippage_tolerance: Some(dec!(1.0)), // 1% slippage
-            client_id: Some("demo_market_order".to_string()),
-        };
-
-        info!("Created market order request: {:?}", market_order);
-
         // Create limit order request
         let limit_order = OrderRequest {
             token_id: "12345".to_string(),
@@ -410,7 +348,7 @@ impl PolyfillDemo {
             token_id: "12345".to_string(),
             side: Side::BUY,
             amount: dec!(50.0),
-            slippage_tolerance: Some(dec!(2.0)),
+            slippage_tolerance: Some(dec!(0.02)),
             client_id: Some("demo_market_buy".to_string()),
         };
 
@@ -466,54 +404,21 @@ impl PolyfillDemo {
         info!("  Current timestamp (millis): {}", time::now_millis());
         info!("  Current timestamp (micros): {}", time::now_micros());
 
-        // Math utilities
+        // Math utilities use integer ticks and size units of 0.0001
         info!("Math utilities:");
-        let price = dec!(0.7534);
-        let tick_size = dec!(0.01);
-        let rounded_price = math::round_to_tick(price, tick_size);
         info!(
-            "  Price: {}, Tick size: {}, Rounded: {}",
-            price, tick_size, rounded_price
+            "  0.7534 rounded to a 0.01 tick: {} ticks",
+            math::round_to_tick_fast(7534, 100)
         );
-
-        let notional = math::notional(price, dec!(100.0));
-        info!("  Notional value: {}", notional);
-
-        let spread_pct = math::spread_pct(dec!(0.75), dec!(0.76));
-        info!("  Spread percentage: {:?}", spread_pct);
-
-        let mid_price = math::mid_price(dec!(0.75), dec!(0.76));
-        info!("  Mid price: {:?}", mid_price);
-
-        // Address utilities
-        info!("Address utilities:");
-        let address = "0x1234567890123456789012345678901234567890";
-        match address::parse_address(address) {
-            Ok(addr) => info!("  Parsed address: {:?}", addr),
-            Err(e) => error!("  Failed to parse address: {}", e),
-        }
-
-        let token_id = "12345";
-        match address::validate_token_id(token_id) {
-            Ok(_) => info!("  Valid token ID: {}", token_id),
-            Err(e) => error!("  Invalid token ID: {}", e),
-        }
-
-        // URL utilities
-        info!("URL utilities:");
-        let endpoint = url::build_endpoint("https://api.example.com", "/v1/orders")?;
-        info!("  Built endpoint: {}", endpoint);
-
-        // Rate limiting
-        info!("Rate limiting:");
-        for i in 0..5 {
-            let allowed = self.rate_limiter.try_consume();
-            info!(
-                "  Request {}: {}",
-                i + 1,
-                if allowed { "ALLOWED" } else { "RATE LIMITED" }
-            );
-        }
+        info!(
+            "  Notional value of 100 shares: {} units",
+            math::notional_fast(7534, 1_000_000)
+        );
+        info!(
+            "  Spread: {:?} basis points",
+            math::spread_pct_fast(7500, 7600)
+        );
+        info!("  Mid price: {:?} ticks", math::mid_price_fast(7500, 7600));
 
         Ok(())
     }
@@ -543,7 +448,7 @@ impl PolyfillDemo {
             }
         };
 
-        match retry::with_retry(&retry_config, operation).await {
+        match retry::with_retry(&retry_config, retry::OperationSafety::ReadOnly, operation).await {
             Ok(result) => {
                 info!("Retry operation succeeded: {}", result);
             },
@@ -574,97 +479,51 @@ impl PolyfillDemo {
         Ok(())
     }
 
-    /// Demo 8: Streaming Capabilities (Mock)
-    pub async fn demo_streaming_capabilities(&mut self) -> Result<()> {
-        info!("=== Demo 8: Streaming Capabilities ===");
+    /// Demo 8: Streaming Updates (Mock)
+    pub async fn demo_streaming_updates(&mut self) -> Result<()> {
+        info!("=== Demo 8: Streaming Updates ===");
 
-        // Create a mock WebSocket stream
-        let _stream = WebSocketStream::new("wss://stream.polymarket.com");
+        // Register the book before its first delta.
+        self.book_manager
+            .get_or_create_book(Exchange::Polymarket, "12345")
+            .await;
 
-        info!("Created WebSocket stream");
-
-        // Simulate subscription
-        let subscription = WssSubscription {
-            auth: WssAuth {
-                address: "0x1234567890123456789012345678901234567890".to_string(),
-                signature: "mock_signature".to_string(),
-                timestamp: time::now_secs(),
-                nonce: crypto::generate_nonce().to_string(),
-            },
-            markets: Some(vec!["market1".to_string(), "market2".to_string()]),
-            asset_ids: Some(vec!["12345".to_string(), "67890".to_string()]),
-            channel_type: "USER".to_string(),
+        let delta = OrderDelta {
+            token_id: "12345".to_string(),
+            timestamp: chrono::Utc::now(),
+            side: Side::BUY,
+            price: dec!(0.75),
+            size: dec!(100.0),
+            sequence: 1,
         };
+        info!("Received book update: {:?}", delta);
+        self.stats.stream_messages += 1;
+        if let Err(e) = self
+            .book_manager
+            .apply_delta(Exchange::Polymarket, delta)
+            .await
+        {
+            error!("  Failed to apply book update: {}", e);
+            self.stats.errors += 1;
+        }
 
-        info!("Created subscription: {:?}", subscription);
-
-        // Simulate receiving stream messages
-        let messages = vec![
-            StreamMessage::Heartbeat {
-                timestamp: chrono::Utc::now(),
-            },
-            StreamMessage::BookUpdate {
-                data: OrderDelta {
-                    token_id: "12345".to_string(),
-                    timestamp: chrono::Utc::now(),
-                    side: Side::BUY,
-                    price: dec!(0.75),
-                    size: dec!(100.0),
-                    sequence: 1,
-                },
-            },
-            StreamMessage::Trade {
-                data: FillEvent {
-                    id: "fill1".to_string(),
-                    order_id: "order1".to_string(),
-                    token_id: "12345".to_string(),
-                    side: Side::BUY,
-                    price: dec!(0.75),
-                    size: dec!(50.0),
-                    timestamp: chrono::Utc::now(),
-                    maker_address: alloy_primitives::Address::ZERO,
-                    taker_address: alloy_primitives::Address::ZERO,
-                    fee: dec!(0.375),
-                },
-            },
-        ];
-
-        for message in messages {
-            info!("Received stream message: {:?}", message);
-            self.stats.stream_messages += 1;
-
-            // Process message based on type
-            match &message {
-                StreamMessage::BookUpdate { data } => {
-                    info!("  Processing book update for token: {}", data.token_id);
-                    if let Err(e) = self
-                        .book_manager
-                        .apply_delta(Exchange::Polymarket, data.clone())
-                        .await
-                    {
-                        error!("  Failed to apply book update: {}", e);
-                        self.stats.errors += 1;
-                    }
-                },
-                StreamMessage::Trade { data } => {
-                    info!(
-                        "  Processing trade: {} {} @ {}",
-                        data.side.as_str(),
-                        data.size,
-                        data.price
-                    );
-                    if let Err(e) = self.fill_processor.process_fill(data.clone()) {
-                        error!("  Failed to process fill: {}", e);
-                        self.stats.errors += 1;
-                    }
-                },
-                StreamMessage::Heartbeat { timestamp } => {
-                    debug!("  Received heartbeat at: {}", timestamp);
-                },
-                _ => {
-                    info!("  Unhandled message type");
-                },
-            }
+        let fill = FillEvent {
+            id: "fill1".to_string(),
+            order_id: "order1".to_string(),
+            token_id: "12345".to_string(),
+            side: Side::BUY,
+            price: dec!(0.75),
+            size: dec!(50.0),
+            timestamp: chrono::Utc::now(),
+            maker_address: alloy_primitives::Address::ZERO,
+            taker_address: alloy_primitives::Address::ZERO,
+            fee: dec!(0.375),
+        };
+        info!("Received trade: {:?}", fill);
+        self.stats.stream_messages += 1;
+        if let Err(e) = self.fill_processor.process_fill(fill) {
+            error!("  Failed to process fill: {}", e);
+            self.stats.errors += 1;
         }
 
         Ok(())
@@ -739,7 +598,7 @@ impl PolyfillDemo {
         self.demo_error_handling().await?;
         sleep(Duration::from_millis(500)).await;
 
-        self.demo_streaming_capabilities().await?;
+        self.demo_streaming_updates().await?;
         sleep(Duration::from_millis(500)).await;
 
         self.demo_performance_analytics().await?;

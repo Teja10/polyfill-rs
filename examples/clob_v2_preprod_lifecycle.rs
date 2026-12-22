@@ -1,26 +1,40 @@
-use alloy_primitives::B256;
-use polyfill_rs::errors::OrderErrorKind;
-use polyfill_rs::types::{ApiCredentials, OrderOptions, PostOrder};
-use polyfill_rs::{ClobClient, OrderArgs, OrderType, PolyfillError, Result, Side};
-use serde_json::Value;
-use std::env;
-use std::str::FromStr;
+//! Sign, submit, look up and cancel one live post-only order on the V2 preprod exchange.
+//!
+//! Every setting comes from the environment variables in [`RequiredEnv::load`], and only the
+//! exact preprod host is accepted.
 
-const CHAIN_ID: u64 = 137;
+use std::env::{self, VarError};
+use std::future::Future;
+
+use alloy_primitives::B256;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use polyfill_rs::time::now_millis;
+use polyfill_rs::{
+    ApiCredentials, CancelOutcome, CancelResponse, CancelScope, ClobClient, OpenOrder, OrderArgs,
+    Side, Submission, TimeInForce, Wallet,
+};
+
+const PREPROD_HOST: &str = "https://clob-v2.polymarket.com";
+
+fn preprod_host(host: &str) -> Result<&'static str> {
+    ensure!(
+        host.strip_suffix('/').unwrap_or(host) == PREPROD_HOST,
+        "Blocked: POLYMARKET_CLOB_HOST must be {PREPROD_HOST}"
+    );
+    Ok(PREPROD_HOST)
+}
 
 struct RequiredEnv {
-    host: String,
+    host: &'static str,
     private_key: String,
-    api_key: String,
-    api_secret: String,
-    api_passphrase: String,
+    api_creds: ApiCredentials,
     condition_id: String,
     token_id: String,
 }
 
 impl RequiredEnv {
     fn load() -> Result<Self> {
-        let required_names = [
+        let missing = [
             "POLYMARKET_CLOB_HOST",
             "POLYMARKET_PRIVATE_KEY",
             "POLYMARKET_API_KEY",
@@ -28,158 +42,284 @@ impl RequiredEnv {
             "POLYMARKET_API_PASSPHRASE",
             "POLYMARKET_CONDITION_ID",
             "POLYMARKET_TOKEN_ID",
-        ];
-        let missing = required_names
-            .iter()
-            .filter(|name| matches!(env::var(name), Err(env::VarError::NotPresent)))
-            .copied()
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            return Err(PolyfillError::config(format!(
-                "Blocked: missing required env vars {}",
-                missing.join(", ")
-            )));
-        }
+        ]
+        .into_iter()
+        .filter(|name| matches!(env::var(name), Err(VarError::NotPresent)))
+        .collect::<Vec<_>>();
+        ensure!(
+            missing.is_empty(),
+            "Blocked: missing required env vars {}",
+            missing.join(", ")
+        );
 
+        // A non-Unicode value is part of VarError's message and could be a secret.
+        let required = |name| env::var(name).map_err(|_| anyhow!("Invalid {name}"));
         Ok(Self {
-            host: required_env("POLYMARKET_CLOB_HOST")?,
-            private_key: required_env("POLYMARKET_PRIVATE_KEY")?,
-            api_key: required_env("POLYMARKET_API_KEY")?,
-            api_secret: required_env("POLYMARKET_API_SECRET")?,
-            api_passphrase: required_env("POLYMARKET_API_PASSPHRASE")?,
-            condition_id: required_env("POLYMARKET_CONDITION_ID")?,
-            token_id: required_env("POLYMARKET_TOKEN_ID")?,
+            host: preprod_host(&required("POLYMARKET_CLOB_HOST")?)?,
+            private_key: required("POLYMARKET_PRIVATE_KEY")?,
+            api_creds: ApiCredentials {
+                api_key: required("POLYMARKET_API_KEY")?,
+                secret: required("POLYMARKET_API_SECRET")?,
+                passphrase: required("POLYMARKET_API_PASSPHRASE")?,
+            },
+            condition_id: required("POLYMARKET_CONDITION_ID")?,
+            token_id: required("POLYMARKET_TOKEN_ID")?,
         })
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let required_env = RequiredEnv::load()?;
-    let api_creds = ApiCredentials {
-        api_key: required_env.api_key,
-        secret: required_env.api_secret,
-        passphrase: required_env.api_passphrase,
-    };
+    let required = RequiredEnv::load()?;
     let builder = match env::var("POLYMARKET_BUILDER") {
-        Ok(value) => B256::from_str(&value)
-            .map_err(|e| PolyfillError::config(format!("Invalid POLYMARKET_BUILDER: {}", e)))?,
-        Err(env::VarError::NotPresent) => B256::ZERO,
-        Err(e) => {
-            return Err(PolyfillError::config(format!(
-                "Invalid POLYMARKET_BUILDER: {}",
-                e
-            )))
-        },
+        Ok(value) => value.parse().context("Invalid POLYMARKET_BUILDER")?,
+        Err(VarError::NotPresent) => B256::ZERO,
+        Err(VarError::NotUnicode(_)) => bail!("Invalid POLYMARKET_BUILDER"),
     };
-
     let client = ClobClient::with_l2_headers(
-        &required_env.host,
-        &required_env.private_key,
-        CHAIN_ID,
-        api_creds.clone(),
-    );
+        required.host,
+        &required.private_key,
+        Wallet::Eoa,
+        required.api_creds,
+    )?;
 
-    let market = client
-        .get_clob_market_info(&required_env.condition_id)
-        .await?;
-    if !market
-        .tokens
-        .iter()
-        .any(|token| token.token_id == required_env.token_id)
-    {
-        return Err(PolyfillError::validation(format!(
-            "POLYMARKET_TOKEN_ID {} is not in market {}",
-            required_env.token_id, required_env.condition_id
-        )));
-    }
+    let market = client.get_clob_market_info(&required.condition_id).await?;
+    let mut rules = market.order_rules(&required.condition_id, &required.token_id)?;
+    rules.builder = builder;
     println!(
-        "market-info fetch: condition_id={} tokens={} minimum_tick_size={} minimum_order_size={} neg_risk={}",
+        "market-info fetch: condition_id={} tokens={} rules={rules:?}",
         market.condition_id,
         market.tokens.len(),
-        market.minimum_tick_size,
-        market.minimum_order_size,
-        market.neg_risk
     );
 
-    let order_args = OrderArgs::new(
-        &required_env.token_id,
-        market.minimum_tick_size,
-        market.minimum_order_size,
+    let args = OrderArgs::new(
+        &required.token_id,
+        rules.tick_size,
+        rules.minimum_order_size,
         Side::BUY,
     );
-    let options = OrderOptions {
-        tick_size: Some(market.minimum_tick_size),
-        neg_risk: Some(market.neg_risk),
-        builder,
-    };
-    let signed_order = client.create_order(&order_args, 0, Some(&options)).await?;
-    let body = PostOrder::with_post_only(
-        signed_order.order.clone(),
-        api_creds.api_key.clone(),
-        OrderType::GTC,
-        true,
-    );
-    verify_v2_body(&body)?;
-    println!("V1-field absence check: taker=false nonce=false feeRateBps=false");
+    let order = client.create_order(&args, &rules, now_millis())?;
 
-    let post_response = client
-        .post_order_with_options(signed_order.order, OrderType::GTC, true)
-        .await?;
-    println!("post response: {}", post_response);
+    println!("posting signed order: order_id={}", order.id());
+    let submission = client
+        .submit(&order, TimeInForce::Gtc { post_only: true })
+        .await
+        .context("Order was not sent")?;
+    finish_order(
+        order.id(),
+        submission,
+        |id| client.get_order(id),
+        |id| client.cancel(CancelScope::Order(id)),
+    )
+    .await
+}
 
-    let order_id = post_response
-        .get("orderID")
-        .and_then(Value::as_str)
-        .ok_or_else(|| PolyfillError::parse("Post response missing orderID", None))?;
-
-    match client.get_order(order_id).await {
-        Ok(order) => println!("query response: {:?}", order),
-        Err(error) => {
-            if let Err(cancel_error) = client.cancel(order_id).await {
-                return Err(PolyfillError::order(
-                    format!(
-                        "query failed after post: {}; cleanup cancel failed: {}",
-                        error, cancel_error
-                    ),
-                    OrderErrorKind::CancellationFailed,
-                ));
-            }
-            return Err(error);
+/// Look up an accepted order, then cancel it. The cancellation always runs and always targets
+/// the signed `id`, because the order may be live whatever the exchange replied.
+async fn finish_order<'a, Q, C>(
+    id: &'a str,
+    submission: Submission,
+    query: impl FnOnce(&'a str) -> Q,
+    cancel: impl FnOnce(&'a str) -> C,
+) -> Result<()>
+where
+    Q: Future<Output = polyfill_rs::Result<OpenOrder>>,
+    C: Future<Output = polyfill_rs::Result<CancelResponse>>,
+{
+    let placed = match submission {
+        Submission::Accepted(status) => {
+            println!("post response: order_id={id} status={status:?}");
+            query(id).await.map(drop).context("Lookup failed")
         },
+        Submission::Rejected(error) => Err(error).context("Post rejected"),
+        Submission::Unknown(error) => Err(error).context("Post outcome unknown"),
+    };
+    if placed.is_ok() {
+        println!("query response: order_id={id} confirmed=true");
     }
 
-    let cancel_response = client.cancel(order_id).await?;
-    println!("cancel response: {}", cancel_response);
-
-    Ok(())
-}
-
-fn required_env(name: &str) -> Result<String> {
-    match env::var(name) {
-        Ok(value) => Ok(value),
-        Err(env::VarError::NotPresent) => Err(PolyfillError::config(format!(
-            "Blocked: missing required env var {}",
-            name
-        ))),
-        Err(e) => Err(PolyfillError::config(format!("Invalid {}: {}", name, e))),
+    let canceled = match cancel(id).await {
+        Ok(response) => match response.outcome(id) {
+            CancelOutcome::Canceled => Ok(()),
+            CancelOutcome::Refused(reason) => Err(anyhow!("Cancellation refused: {reason}")),
+            CancelOutcome::Unconfirmed => Err(anyhow!("Cancellation reply omits the order")),
+        },
+        Err(error) => Err(error).context("Cancellation not confirmed"),
+    };
+    if canceled.is_ok() {
+        println!("cancel response: order_id={id} confirmed=true");
     }
+
+    match (placed, canceled) {
+        (Err(placed), Err(canceled)) => Err(anyhow!("{placed:#}; {canceled:#}")),
+        (placed, canceled) => placed.and(canceled),
+    }
+    .with_context(|| format!("Order {id}"))
 }
 
-fn verify_v2_body(body: &PostOrder) -> Result<()> {
-    let value = serde_json::to_value(body)?;
-    let order = value
-        .get("order")
-        .ok_or_else(|| PolyfillError::parse("Serialized PostOrder missing order", None))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polyfill_rs::{ClobMarketDetails, OrderType, PlacementStatus, PolyfillError, Route};
+    use serde::Deserialize;
+    use serde_json::{json, Value};
 
-    for field in ["taker", "nonce", "feeRateBps"] {
-        if order.get(field).is_some() {
-            return Err(PolyfillError::validation(format!(
-                "Serialized V2 order contains removed V1 field {}",
-                field
-            )));
+    #[test]
+    fn only_the_exact_preprod_origin_is_allowed() {
+        for host in [
+            "https://clob-v2.polymarket.com",
+            "https://clob-v2.polymarket.com/",
+        ] {
+            assert_eq!(preprod_host(host).unwrap(), PREPROD_HOST);
+        }
+        for host in [
+            "https://clob.polymarket.com",
+            "http://clob-v2.polymarket.com",
+            "https://clob-v2.polymarket.com.example.org",
+            "https://clob-v2.polymarket.com@other.example",
+            "https://user@clob-v2.polymarket.com",
+            "https://clob-v2.polymarket.com:443",
+            "https://clob-v2.polymarket.com//",
+            "https://clob-v2.polymarket.com/order",
+            "https://clob-v2.polymarket.com?query",
+            "https://clob-v2.polymarket.com#fragment",
+        ] {
+            assert!(preprod_host(host).is_err(), "{host}");
         }
     }
 
-    Ok(())
+    #[tokio::test]
+    async fn unaccepted_posts_cancel_only_the_signed_id_and_still_fail() {
+        for submission in [
+            Submission::Unknown(PolyfillError::parse("lost response", None)),
+            Submission::Rejected(PolyfillError::api(400, "insufficient balance")),
+        ] {
+            let mut target = None;
+            let result = finish_order(
+                "signed",
+                submission,
+                |_| async { panic!("unconfirmed order should not be queried") },
+                |id| {
+                    target = Some(id);
+                    std::future::ready(Ok(CancelResponse {
+                        canceled: [id.to_owned()].into(),
+                        not_canceled: Default::default(),
+                    }))
+                },
+            )
+            .await;
+            assert_eq!(target, Some("signed"));
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_and_cleanup_failures_are_both_reported() {
+        let result = finish_order(
+            "signed",
+            Submission::Accepted(PlacementStatus::Live),
+            |id| async move {
+                assert_eq!(id, "signed");
+                Err(PolyfillError::parse("lookup failed", None))
+            },
+            |id| async move {
+                assert_eq!(id, "signed");
+                Ok(CancelResponse {
+                    canceled: ["unrelated".into()].into(),
+                    not_canceled: [(id.to_owned(), "already filled".into())].into(),
+                })
+            },
+        )
+        .await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("lookup failed"));
+        assert!(message.contains("already filled"));
+    }
+
+    #[tokio::test]
+    async fn successful_lookup_does_not_hide_a_cleanup_transport_failure() {
+        let result = finish_order(
+            "signed",
+            Submission::Accepted(PlacementStatus::Live),
+            |_| async {
+                Ok(OpenOrder {
+                    id: "signed".into(),
+                    status: "LIVE".into(),
+                    market: "market".into(),
+                    original_size: 5.into(),
+                    outcome: "YES".into(),
+                    maker_address: "maker".into(),
+                    owner: "owner".into(),
+                    price: rust_decimal_macros::dec!(0.5),
+                    side: Side::BUY,
+                    size_matched: 0.into(),
+                    asset_id: "asset".into(),
+                    expiration: 0,
+                    created_at: 1,
+                    associate_trades: Vec::new(),
+                    order_type: OrderType::GTC,
+                })
+            },
+            |_| async { Err(PolyfillError::api(503, "unavailable")) },
+        )
+        .await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("Order signed: Cancellation not confirmed"));
+        assert!(message.contains("503"));
+    }
+
+    #[test]
+    fn signing_requires_exact_market_version() {
+        let mut wire: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/clob_market_info_fee_enabled.json"
+        ))
+        .unwrap();
+        wire.as_object_mut().unwrap().remove("v");
+        wire["nr"] = json!(false);
+        let parse = |wire: &Value| {
+            ClobMarketDetails::deserialize(wire)?.order_rules("0xcondition", "0xyes")
+        };
+
+        assert!(matches!(
+            parse(&wire),
+            Err(PolyfillError::Validation { .. })
+        ));
+        wire["v"] = Value::Null;
+        assert!(matches!(
+            parse(&wire),
+            Err(PolyfillError::Validation { .. })
+        ));
+        wire["v"] = json!(2);
+        assert!(ClobMarketDetails::deserialize(&wire).is_err());
+        for version in ["", "V1", "v2 ", "v3"] {
+            wire["v"] = json!(version);
+            assert!(
+                matches!(parse(&wire), Err(PolyfillError::UnsupportedProtocolVersion(value)) if value == version)
+            );
+        }
+        for (version, route) in [("v1", Route::Ctf { neg_risk: false }), ("v2", Route::V2)] {
+            wire["v"] = json!(version);
+            assert_eq!(parse(&wire).unwrap().route, route);
+        }
+    }
+
+    #[test]
+    fn signing_checks_market_membership_and_ctf_exchange() {
+        let mut market: ClobMarketDetails = serde_json::from_str(include_str!(
+            "../tests/fixtures/clob_market_info_fee_enabled.json"
+        ))
+        .unwrap();
+        market.version = Some("v2".into());
+        assert!(market.order_rules("0xother", "0xyes").is_err());
+        assert!(market.order_rules("0xcondition", "0xother").is_err());
+        let rules = market.order_rules("0xcondition", "0xno").unwrap();
+        assert_eq!(rules.route, Route::V2);
+
+        market.version = Some("v1".into());
+        let rules = market.order_rules("0xcondition", "0xno").unwrap();
+        assert_eq!(rules.route, Route::Ctf { neg_risk: false });
+        market.neg_risk = true;
+        let rules = market.order_rules("0xcondition", "0xno").unwrap();
+        assert_eq!(rules.route, Route::Ctf { neg_risk: true });
+    }
 }

@@ -6,41 +6,40 @@
 //! - **Real-time market data streaming** with WebSocket support
 //! - **Trade execution simulation** with slippage protection
 //! - **Comprehensive error handling** with specific error types
-//! - **Rate limiting and retry logic** for robust API interactions
+//! - **Retry logic** for robust API interactions
 //! - **Ethereum integration** with EIP-712 signing support
 //! - **Benchmarking tools** for performance analysis
 //!
 //! # Quick Start
 //!
 //! ```rust,no_run
-//! use polyfill_rs::{ClobClient, OrderArgs, Side};
-//! use rust_decimal::Decimal;
-//! use std::str::FromStr;
+//! use polyfill_rs::{
+//!     time::now_millis, ClobClient, OrderArgs, Side, Submission, TimeInForce, Wallet,
+//! };
+//! use rust_decimal_macros::dec;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Create client (compatible with polymarket-rs-client)
 //!     let mut client = ClobClient::with_l1_headers(
 //!         "https://clob.polymarket.com",
-//!         "your_private_key",
-//!         137,
-//!     );
-//!
-//!     // Get API credentials
-//!     let api_creds = client.create_or_derive_api_key(None).await.unwrap();
+//!         &std::env::var("PRIVATE_KEY")?,
+//!         Wallet::Eoa,
+//!     )?;
+//!     let api_creds = client.create_or_derive_api_key().await?;
 //!     client.set_api_creds(api_creds);
 //!
-//!     // Create and post order
-//!     let order_args = OrderArgs::new(
-//!         "token_id",
-//!         Decimal::from_str("0.75").unwrap(),
-//!         Decimal::from_str("100.0").unwrap(),
-//!         Side::BUY,
-//!     );
+//!     // The route is fixed for a market, but the tick size can change: see `OrderRules`.
+//!     let market = client.get_clob_market_info("condition_id").await?;
+//!     let rules = market.order_rules("condition_id", "token_id")?;
 //!
-//!     let result = client.create_and_post_order(&order_args).await.unwrap();
-//!     println!("Order posted: {:?}", result);
-//!
+//!     let args = OrderArgs::new("token_id", dec!(0.75), dec!(100), Side::BUY);
+//!     let order = client.create_order(&args, &rules, now_millis())?;
+//!     match client.submit(&order, TimeInForce::Gtc { post_only: true }).await? {
+//!         Submission::Accepted(status) => println!("{} is {status:?}", order.id()),
+//!         Submission::Rejected(error) => println!("Rejected: {error}"),
+//!         // The order may be live: look it up or cancel it before replacing it.
+//!         Submission::Unknown(error) => println!("Reconcile {}: {error}", order.id()),
+//!     }
 //!     Ok(())
 //! }
 //! ```
@@ -70,13 +69,6 @@
 
 use tracing::info;
 
-// Global constants
-pub const DEFAULT_CHAIN_ID: u64 = 137; // Polygon
-pub const DEFAULT_BASE_URL: &str = "https://clob.polymarket.com";
-pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
-pub const DEFAULT_MAX_RETRIES: u32 = 3;
-pub const DEFAULT_RATE_LIMIT_RPS: u32 = 100;
-
 // Initialize logging
 pub fn init() {
     tracing_subscriber::fmt::init();
@@ -84,150 +76,102 @@ pub fn init() {
 }
 
 // Re-export main types
+pub use crate::orders::{TradingApproval, Wallet};
 pub use crate::types::{
     ApiCredentials,
-    // Additional compatibility types
-    ApiKeysResponse,
-    AssetType,
-    Balance,
-    BalanceAllowance,
-    BalanceAllowanceParams,
-    BatchMidpointRequest,
-    BatchMidpointResponse,
-    BatchPriceRequest,
-    BatchPriceResponse,
+    BalanceAsset,
     BookParams,
-    ClientConfig,
-    ClientResult,
+    CancelOutcome,
+    CancelResponse,
+    CancelScope,
     ClobFeeDetails,
     ClobMarketDetails,
     ClobRewardRate,
-    ClobRewards,
     ClobToken,
+    CloseDisposition,
     // Exchange enum for multi-venue orderbook management
     Exchange,
     FillEvent,
-    // Live data types
-    LiveDataMessage,
-    LiveDataRequest,
-    LiveDataSubscription,
-    LiveTopic,
     Market,
-    MarketSnapshot,
+    MarketOrderArgs,
     MarketsResponse,
     MidpointResponse,
     NegRiskResponse,
-    NotificationParams,
     OpenOrder,
     OpenOrderParams,
-    Order,
+    OrderArgs,
     OrderBook,
     OrderBookSummary,
     OrderDelta,
     OrderRequest,
-    OrderStatus,
+    OrderRules,
     OrderSummary,
     OrderType,
-    PostOrderArgs,
+    PlacementStatus,
     PriceResponse,
-    PriceUpdate,
     Rewards,
+    Route,
     Side,
-    SignedOrderWithHash,
+    SignedOrder,
     SimplifiedMarket,
     SimplifiedMarketsResponse,
+    SocketClose,
     SpreadResponse,
-    StreamMessage,
-    Symbol,
+    Submission,
     TickSizeResponse,
+    TimeInForce,
     Token,
-    TokenPrice,
     TradeParams,
-    WssAuth,
-    WssChannelType,
-    WssSubscription,
 };
 
 // Re-export client
-pub use crate::client::{ClobClient, PolyfillClient};
-
-// Re-export compatibility types (for easy migration from polymarket-rs-client)
-pub use crate::client::OrderArgs;
+pub use crate::client::ClobClient;
 
 // Re-export error types
 pub use crate::errors::{PolyfillError, Result};
 
 // Re-export advanced components
 pub use crate::book::{OrderBook as OrderBookImpl, OrderBookManager};
-pub use crate::decode::Decoder;
 pub use crate::fill::{
     BookUpdate, FillEngine, FillResult, QueueFillEngine, QueueFillStats, QueuedOrder,
 };
-pub use crate::stream::{
-    BookChange, BookLevel, BookMessage, LiveDataStream, MarketStream, StreamManager,
-    WebSocketStream,
-};
+#[cfg(feature = "stream")]
+pub use crate::stream::{BookChange, BookLevel, BookMessage};
+#[cfg(feature = "stream")]
 pub use crate::transport::{RawMessage, WsTransport};
 
 // Re-export fee estimation
-pub use crate::fees::calculate_taker_fee;
+pub use crate::fees::{calculate_fee, FeeRole};
 
 // Re-export utilities
-pub use crate::utils::{crypto, math, rate_limit, retry, time, url};
+pub use crate::utils::{math, retry, time};
 
 // Module declarations
 pub mod auth;
 pub mod book;
-pub mod buffer_pool;
 pub mod client;
+#[cfg(feature = "stream")]
 pub mod coinbase;
-pub mod connection_manager;
+pub mod ctf;
 pub mod decode;
-pub mod dns_cache;
 pub mod errors;
 pub mod fees;
 pub mod fill;
 pub mod http_config;
 pub mod orders;
+#[cfg(feature = "stream")]
+pub mod polybolt;
+#[cfg(feature = "stream")]
 pub mod stream;
+#[cfg(feature = "stream")]
 pub mod transport;
 pub mod types;
 pub mod utils;
 
-// Benchmarks
-#[cfg(test)]
-mod benches {
-    use crate::{Exchange, OrderBookManager, OrderDelta, Side};
-    use chrono::Utc;
-    use criterion::{criterion_group, criterion_main};
-    use rust_decimal::Decimal;
-    use std::str::FromStr;
-
-    #[allow(dead_code)]
-    fn order_book_benchmark(c: &mut criterion::Criterion) {
-        let book_manager = OrderBookManager::new(100);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(book_manager.get_or_create_book(Exchange::Polymarket, "test_token"));
-
-        c.bench_function("apply_order_delta", |b| {
-            b.iter(|| {
-                let delta = OrderDelta {
-                    token_id: "test_token".to_string(),
-                    timestamp: Utc::now(),
-                    side: Side::BUY,
-                    price: Decimal::from_str("0.75").unwrap(),
-                    size: Decimal::from_str("100.0").unwrap(),
-                    sequence: 1,
-                };
-
-                let _ = rt.block_on(book_manager.apply_delta(Exchange::Polymarket, delta));
-            });
-        });
-    }
-
-    criterion_group!(benches, order_book_benchmark);
-    criterion_main!(benches);
-}
+/// Compiles the README's Rust blocks as doc tests.
+#[cfg(all(doctest, feature = "stream"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,6 @@
 {
   "c": "0xcondition",
-  "gst": "2026-04-27T12:00:00Z",
+  "v": "v2",
   "r": {
     "mi": 10.0,
     "ma": 3.5,
@@ -17,17 +17,14 @@
       "o": "No"
     }
   ],
-  "mos": 5.0,
-  "mts": 0.01,
+  "mos": 5,
+  "mts": 0.001,
   "mbf": 0.0,
   "tbf": 0.0,
-  "rfqe": true,
-  "itode": false,
-  "ibce": true,
+  "itode": true,
   "fd": {
-    "r": 25,
-    "e": 2,
-    "to": false
-  },
-  "oas": 0
+    "r": 0.05,
+    "e": 1,
+    "to": true
+  }
 }

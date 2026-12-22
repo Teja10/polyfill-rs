@@ -97,40 +97,16 @@ fn format_duration(d: Duration) -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Load environment variables from .env file
-    dotenv::dotenv().ok();
-
     println!("🚀 Real-World Polymarket Performance Benchmark");
     println!("==============================================");
     println!("This benchmark measures actual API performance including:");
     println!("- Network latency and I/O");
-    println!("- API authentication overhead");
     println!("- Real market data parsing");
-    println!("- Custodial order operations (via API, not on-chain)");
+    println!("Every request is public, so it needs no API credentials.");
     println!();
 
-    // Check for required environment variables (API credentials only - no private key needed)
-    let api_key = std::env::var("POLYMARKET_API_KEY")
-        .map_err(|_| "POLYMARKET_API_KEY not found in .env file")?;
-    let secret = std::env::var("POLYMARKET_SECRET")
-        .map_err(|_| "POLYMARKET_SECRET not found in .env file")?;
-    let passphrase = std::env::var("POLYMARKET_PASSPHRASE")
-        .map_err(|_| "POLYMARKET_PASSPHRASE not found in .env file")?;
-
-    println!("✅ Loaded API credentials from environment");
-
-    // Create API credentials
-    let api_creds = polyfill_rs::ApiCredentials {
-        api_key,
-        secret,
-        passphrase,
-    };
-
-    // Create client with API credentials only (no private key needed for custodial trading)
-    let mut client = ClobClient::new("https://clob.polymarket.com");
-    client.set_api_creds(api_creds);
-
-    println!("✅ Client configured for custodial API trading");
+    let client = ClobClient::new("https://clob.polymarket.com");
+    let http = client.http_client();
 
     // Note: Pre-warming reduces variance but doesn't improve average speed
     // Using default client (Client::new()) is faster than optimized client
@@ -141,8 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let market_times = measure_multiple_runs("Market Data Fetch", 10, || async {
         // Use raw HTTP call to avoid type parsing issues for benchmarking
-        let response = client
-            .http_client
+        let response = http
             .get(format!(
                 "{}/sampling-markets?next_cursor=MA==",
                 client.base_url
@@ -166,14 +141,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await;
 
-    // Test 2: Authenticated API endpoint (simplified markets)
-    println!("\n📝 Test 2: Authenticated Simplified Markets");
-    println!("============================================");
+    // Test 2: Simplified markets
+    println!("\n📝 Test 2: Simplified Markets");
+    println!("==============================");
 
     let simplified_times = measure_multiple_runs("Simplified Markets", 10, || async {
         // Use raw HTTP call to avoid type parsing issues for benchmarking
-        let response = client
-            .http_client
+        let response = http
             .get(format!(
                 "{}/simplified-markets?next_cursor=MA==",
                 client.base_url
@@ -203,8 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let batch_times = measure_multiple_runs("Batch Market Requests", 3, || async {
         // Make two sequential requests to test connection reuse
-        let response1 = client
-            .http_client
+        let response1 = http
             .get(format!(
                 "{}/sampling-markets?next_cursor=MA==",
                 client.base_url
@@ -219,8 +192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Box::new(std::io::Error::other(e.to_string())) as Box<dyn std::error::Error>
         })?;
 
-        let response2 = client
-            .http_client
+        let response2 = http
             .get(format!(
                 "{}/simplified-markets?next_cursor=MA==",
                 client.base_url
@@ -268,14 +240,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n💡 INTERPRETATION:");
     println!("- These times include network latency (typically 50-200ms)");
-    println!("- All operations use custodial API (no on-chain transactions)");
     println!("- Market data includes JSON parsing and deserialization");
     println!("- Results will vary based on network conditions and API load");
-    println!();
-    println!("📌 NOTE:");
-    println!("- Polymarket uses custodial, off-chain trading");
-    println!("- No Ethereum private key or on-chain signing required");
-    println!("- Only API credentials (key, secret, passphrase) needed");
 
     Ok(())
 }
