@@ -111,8 +111,10 @@ pub struct WsTransport {
     /// Wait before the next reconnect attempt. It outlives each connection, so a server that
     /// accepts and then closes is not retried in a tight loop.
     backoff: Duration,
-    /// Earliest time of the next reconnect attempt, set by a failed `connect` or once `reconnect`
-    /// starts waiting. It outlives each call, or the next one could ignore a Retry-After.
+    /// End of the backoff that `reconnect` is waiting for, so a cancelled call can resume it.
+    backoff_ends: Option<Instant>,
+    /// Latest Retry-After deadline since the last successful handshake. Only that clears it, so
+    /// no later failure can make `reconnect` ignore the server's wait.
     retry_at: Option<Instant>,
 }
 
@@ -128,6 +130,7 @@ impl WsTransport {
             last_activity: None,
             connected_at: None,
             backoff: Duration::ZERO,
+            backoff_ends: None,
             retry_at: None,
         }
     }
@@ -164,12 +167,13 @@ impl WsTransport {
                     StreamErrorKind::ConnectionFailed,
                 ))
             });
-        if let Err(error) = &result {
-            let retry_after = match error {
-                PolyfillError::Api { retry_after, .. } => retry_after.unwrap_or_default(),
-                _ => Duration::ZERO,
-            };
-            self.retry_at = Instant::now().checked_add(self.backoff.max(retry_after));
+        if let Err(PolyfillError::Api {
+            retry_after: Some(wait),
+            ..
+        }) = &result
+        {
+            // `None` sorts before every deadline.
+            self.retry_at = self.retry_at.max(Instant::now().checked_add(*wait));
         }
         result
     }
@@ -182,6 +186,7 @@ impl WsTransport {
         self.pending_close = None;
         self.connection = Some(ws_stream);
         self.connected_at = Some(Instant::now());
+        self.backoff_ends = None;
         self.retry_at = None;
         self.reset_activity();
         info!("Connected to WebSocket");
@@ -324,7 +329,8 @@ impl WsTransport {
     }
 
     /// Replace the socket, making up to `max_retries` attempts. Call this after any connection
-    /// failure, then resubscribe.
+    /// failure, then resubscribe. A refused upgrade is retried whatever its status: the request
+    /// sends no credentials, so a 401 or 403 does not reject any.
     ///
     /// Each attempt first waits for the longer of the backoff and the server's Retry-After, even
     /// if an earlier `connect` or `reconnect` received it. The backoff starts at zero, then goes
@@ -333,9 +339,8 @@ impl WsTransport {
     /// the next call resumes it.
     ///
     /// # Errors
-    /// * `Api` for HTTP 401/403, without further attempts.
-    /// * The [`Self::connect`] error from the last attempt once attempts run out, or earlier if
-    ///   its Retry-After is too long to schedule.
+    /// The [`Self::connect`] error from the last attempt once attempts run out, or earlier if its
+    /// Retry-After is too long to schedule.
     pub async fn reconnect(&mut self) -> Result<()> {
         self.disconnect();
         if self
@@ -351,15 +356,18 @@ impl WsTransport {
             StreamErrorKind::ConnectionFailed,
         );
         for attempt in 1..=self.reconnect_config.max_retries {
-            let Some(retry_at) = self
-                .retry_at
+            let Some(backoff_ends) = self
+                .backoff_ends
                 .or_else(|| Instant::now().checked_add(self.backoff))
             else {
                 return Err(failure);
             };
-            self.retry_at = Some(retry_at);
-            tokio::time::sleep_until(retry_at).await;
-            self.retry_at = None;
+            self.backoff_ends = Some(backoff_ends);
+            let deadline = self
+                .retry_at
+                .map_or(backoff_ends, |at| at.max(backoff_ends));
+            tokio::time::sleep_until(deadline).await;
+            self.backoff_ends = None;
             self.backoff = if self.backoff.is_zero() {
                 self.reconnect_config.base_delay
             } else {
@@ -375,15 +383,17 @@ impl WsTransport {
                     self.stats.reconnect_count += 1;
                     return Ok(());
                 },
-                Err(
-                    denial @ PolyfillError::Api {
-                        status: 401 | 403, ..
-                    },
-                ) => return Err(denial),
                 Err(error) => {
-                    error!(attempt, "Reconnection attempt failed: {error}");
-                    // `connect` leaves no retry time if the wait is too long to schedule.
-                    if self.retry_at.is_none() {
+                    let retry_after = match &error {
+                        PolyfillError::Api { retry_after, .. } => *retry_after,
+                        _ => None,
+                    };
+                    error!(
+                        attempt,
+                        ?retry_after,
+                        "Reconnection attempt failed: {error}"
+                    );
+                    if retry_after.is_some_and(|wait| Instant::now().checked_add(wait).is_none()) {
                         return Err(error);
                     }
                     failure = error;
@@ -540,6 +550,11 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(3), both)
             .await
             .unwrap()
+    }
+
+    /// Accept one local connection and drop it without answering the upgrade.
+    async fn drop_upgrade(listener: &TcpListener) {
+        listener.accept().await.unwrap();
     }
 
     /// Reject one local WebSocket upgrade with `status` and a Retry-After in seconds, then wait
@@ -710,7 +725,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_preserves_retry_after_on_the_last_attempt() {
+    async fn reconnect_logs_and_preserves_retry_after_on_the_last_attempt() {
+        let logs = Logs::capture();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()))
             .with_reconnect_config(ReconnectConfig {
@@ -726,17 +742,31 @@ pub(crate) mod tests {
                 ..
             }) if delay == Duration::from_secs(60)
         ));
+        let text = logs.text();
+        assert!(text.contains("(429)"), "{text}");
+        assert!(text.contains("retry_after=Some(60s)"), "{text}");
     }
 
     #[tokio::test]
     async fn reconnect_waits_for_a_retry_after_from_any_earlier_call() {
-        for call in ["connect", "finished reconnect", "cancelled reconnect"] {
+        for call in [
+            "connect",
+            "second connect",
+            "finished reconnect",
+            "cancelled reconnect",
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let mut transport = WsTransport::new(&url);
             let server = reject_upgrade(&listener, 429, 60);
             match call {
                 "connect" => assert!(run(server, transport.connect()).await.is_err()),
+                // A failure without a hint must not erase the earlier one.
+                "second connect" => {
+                    assert!(run(server, transport.connect()).await.is_err());
+                    let dropped = drop_upgrade(&listener);
+                    assert!(run(dropped, transport.connect()).await.is_err());
+                },
                 "finished reconnect" => {
                     transport.reconnect_config.max_retries = 1;
                     assert!(run(server, transport.reconnect()).await.is_err());
@@ -782,23 +812,24 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_stops_on_a_sanitized_upgrade_denial_after_a_transient_failure() {
+    async fn an_old_backoff_does_not_outlive_a_healthy_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()))
-            .with_reconnect_config(ReconnectConfig {
-                base_delay: Duration::ZERO,
-                ..ReconnectConfig::default()
-            });
-        let server = async {
-            reject_upgrade(&listener, 503, 0).await;
-            reject_upgrade(&listener, 403, 0).await;
+        let mut transport = WsTransport::new(&format!("ws://{}", listener.local_addr().unwrap()));
+        let accepted = || async {
+            accept(&listener).await;
         };
-        let client = async {
-            let error = transport.reconnect().await.unwrap_err();
-            assert!(!format!("{error:?}").contains("untrusted"));
-            assert!(matches!(error, PolyfillError::Api { status: 403, .. }));
-        };
-        run(server, client).await;
+        // Start a backoff that outlasts the healthy connection, then cancel it.
+        transport.backoff = Duration::from_secs(300);
+        assert!(futures::poll!(std::pin::pin!(transport.reconnect())).is_pending());
+        run(accepted(), transport.connect()).await.unwrap();
+
+        tokio::time::pause();
+        let healthy = transport.reconnect_config.heartbeat_timeout + Duration::from_secs(1);
+        tokio::time::advance(healthy).await;
+        tokio::time::resume();
+        let dropped = drop_upgrade(&listener);
+        assert!(run(dropped, transport.connect()).await.is_err());
+        run(accepted(), transport.reconnect()).await.unwrap();
     }
 
     #[test]

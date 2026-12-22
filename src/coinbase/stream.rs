@@ -99,8 +99,9 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 ///   earlier snapshot. Each loss yields this error once and clears the books. Record the gap and
 ///   poll again: the stream backs off, reconnects, resubscribes and delivers a new snapshot.
 /// * Any other error is final, and the next poll returns `None`. The server rejected the first
-///   subscription or `max_retries` resubscriptions in a row, or reconnecting was denied or ran
-///   out of attempts.
+///   subscription or `max_retries` resubscriptions in a row, or reconnecting ran out of attempts.
+///   A refused upgrade uses up one attempt whatever its status: this feed sends no credentials,
+///   so a 401 or 403 is not a verdict on them.
 pub struct CoinbaseStream {
     /// WebSocket transport
     transport: WsTransport,
@@ -163,9 +164,9 @@ impl CoinbaseStream {
         self
     }
 
-    /// Connect to the WebSocket, returning any handshake error. HTTP 401, 403
-    /// and responses with a retry delay stop automatic retries. Honor the
-    /// returned delay before explicitly connecting again.
+    /// Connect to the WebSocket, returning any handshake error. A response with
+    /// a retry delay stops automatic retries. Honor the returned delay before
+    /// explicitly connecting again.
     pub async fn connect(&mut self) -> Result<()> {
         self.invalidate();
         self.connection_state = ConnectionState::Connected;
@@ -173,9 +174,6 @@ impl CoinbaseStream {
             if matches!(
                 error,
                 PolyfillError::Api {
-                    status: 401 | 403,
-                    ..
-                } | PolyfillError::Api {
                     retry_after: Some(_),
                     ..
                 }
@@ -475,6 +473,7 @@ impl Stream for CoinbaseStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::tests::cut_reply;
     use crate::transport::tests::{accept, backpressure_close, reject_upgrade, run, Logs};
     use crate::types::SocketClose;
     use futures::{SinkExt, StreamExt};
@@ -739,14 +738,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_connect_denial_does_not_start_a_reconnect_on_poll() {
-        let (listener, mut stream) = local().await;
-        let result = run(reject_upgrade(&listener, 401, 60), stream.subscribe_batch()).await;
+    async fn denied_upgrades_are_logged_and_retried_like_any_other_refusal() {
+        let (listener, stream) = local().await;
+        let mut stream = stream.with_reconnect_config(ReconnectConfig {
+            max_retries: u32::MAX,
+            base_delay: Duration::ZERO,
+            ..ReconnectConfig::default()
+        });
+        // This reply has no Retry-After, so the stream may reconnect by itself.
+        let result = run(cut_reply(&listener, 403), stream.subscribe_batch()).await;
         assert!(matches!(
             result,
-            Err(PolyfillError::Api { status: 401, .. })
+            Err(PolyfillError::Api { status: 403, .. })
         ));
-        assert!(stream.next().await.is_none());
+
+        let server = async {
+            for status in [401, 403] {
+                reject_upgrade(&listener, status, 0).await;
+            }
+            let mut peer = accept(&listener).await;
+            peer.next().await.unwrap().unwrap();
+            peer.send(Frame::Text(SNAPSHOT.into())).await.unwrap();
+        };
+        let client = async {
+            let logs = Logs::capture();
+            assert!(is_loss(stream.next().await));
+            assert!(is_snapshot(stream.next().await));
+            let text = logs.text();
+            assert!(text.contains("(401)") && text.contains("(403)"), "{text}");
+            assert!(!text.contains("untrusted"), "{text}");
+        };
+        run(server, client).await;
     }
 
     #[tokio::test]
