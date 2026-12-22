@@ -4,7 +4,7 @@
 [![Documentation](https://docs.rs/polyfill-rs/badge.svg)](https://docs.rs/polyfill-rs)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
 
-A high-performance, drop-in replacement for `polymarket-rs-client` with latency-optimized data structures and zero-allocation hot paths.
+A Rust client for the Polymarket CLOB with offline order signing, typed submission outcomes and fixed-point order books.
 
 ## Quick Start
 
@@ -12,14 +12,11 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-polyfill-rs = "0.2.1"
+polyfill-rs = "0.3.0"
 ```
 
-Replace your imports:
-
 ```rust
-// Before: use polymarket_rs_client::{ClobClient, Side, OrderType};
-use polyfill_rs::{ClobClient, Side, OrderType};
+use polyfill_rs::ClobClient;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -30,126 +27,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-**That's it!** Your existing code works unchanged, but now runs significantly faster.
-
 ## Why polyfill-rs?
 
-**100% API Compatible**: Drop-in replacement for `polymarket-rs-client` with identical method signatures
+**Order safety**: signing does no network I/O, and submitting tells you whether the order was accepted, refused or might be live
 
-**Latency Optimized**: Fixed-point arithmetic with cache-friendly data layouts for sub-microsecond order book operations
+**Fixed-point order books**: integer prices and sizes inside, exact decimals at the API
 
-**Market Microstructure Aware**: Handles tick alignment, sequence validation, and market impact calculations with nanosecond precision
+**Typed market rules**: tick size, minimum size and exchange route come from one market lookup and are checked before signing
 
-**Production Hardened**: Designed for co-located environments processing 100k+ market data updates per second
+## Benchmarks
 
-## Performance Comparison
-
-**Real-World API Performance (with network I/O)**
-
-End-to-end performance with Polymarket's API, including network latency, JSON parsing, and decompression:
-
-| Operation | polyfill-rs | polymarket-rs-client | Official Python Client |
-|-----------|-------------|----------------------|------------------------|
-| **Fetch Markets** | **321.6 ms ± 92.9 ms** | 409.3 ms ± 137.6 ms | 1.366 s ± 0.048 s |
-
-
-**Performance vs Competition:**
-- **21.4% faster** than polymarket-rs-client - 87.6ms improvement
-- **32.5% more consistent** than polymarket-rs-client
-- **4.2x faster** than Official Python Client
-
-**Benchmark Methodology:** All benchmarks use identical testing methodology (20 iterations, 100ms delay between requests, /simplified-markets endpoint). Best performance achieved with connection keep-alive enabled. See `examples/final_benchmark.rs` for the benchmark implementation.
-
-**Computational Performance (pure CPU, no I/O)**
-
-| Operation | Performance | Notes |
-|-----------|-------------|-------|
-| **Order Book Updates (1000 ops)** | 159.6 µs ± 32 µs | 6,260 updates/sec, zero-allocation |
-| **Spread/Mid Calculations** | 70 ns ± 77 ns | 14.3M ops/sec, optimized BTreeMap |
-| **JSON Parsing (480KB)** | ~2.3 ms | SIMD-accelerated parsing (1.77x faster than serde_json) |
-
-**Key Performance Optimizations:**
-
-polyfill-rs achieves 21.4% better performance than polymarket-rs-client through several targeted optimizations and infrastructure integration, as verified through side-by-side benchmarking on identical infrastructure. We use simd-json for SIMD-accelerated JSON parsing, which provides a 1.77x speedup over standard serde_json deserialization and saves approximately 1-2ms per request. Our HTTP/2 configuration has been tuned through systematic benchmarking, with a 512KB initial stream window size proving optimal for the typical 469KB payload sizes from Polymarket's API. The client includes integrated DNS caching to eliminate redundant lookups, a connection manager with background keep-alive to maintain warm connections (preventing costly reconnections), and a buffer pool to reduce memory allocation overhead during request processing. These optimizations collectively achieve 321.6ms mean latency compared to polymarket-rs-client's 409.3ms while maintaining production-safe, conservative approaches.
-
-**Performance Breakdown:**
-- Network (DNS/TCP/TLS): ~150ms (optimized with DNS caching and HTTP/2 tuning)
-- Download: ~230ms (improved with 512KB stream window)
-- JSON Parse: ~2.3ms (SIMD-accelerated, 1.77x faster than standard parsing)
-- Payload: 469KB compressed for simplified markets
-
-**Connection Reuse is Critical:**
-- First request: ~500ms (connection establishment)
-- Subsequent requests: ~220-280ms (35.5% faster with connection pooling)
-- Keep client alive between requests for best performance
-
-**Real Performance Factors:**
-- Network latency dominates (200-400ms)
-- Payload size matters (simplified: 480KB, full: 2.4MB)
-- Connection reuse critical for performance
-- Different endpoints serve different use cases
-
-### Benchmarking Methodology
-
-**Side-by-Side Testing:**
-Benchmarks use the same API endpoint (/simplified-markets) and identical testing parameters (20 iterations, 100ms delay between requests). This keeps network conditions and payload shape comparable across runs.
-
-**What We Measure:**
-- Real-world API performance with actual network I/O
-- Statistical analysis with multiple runs (mean ± standard deviation)
-- Connection establishment overhead and warm connection performance
-- Variance analysis to measure consistency
-
-
-**Reproducible Benchmarks:**
 ```bash
-# Run real-world performance benchmarks (requires .env with API credentials)
-cargo run --example performance_benchmark --release
+# Offline: order signing, JSON parsing and order book updates
+cargo bench --bench comparison_benchmarks
 
-# Run comparison against published baseline numbers
-cargo run --example final_benchmark --release
+# Online: REST latency from your machine (the example requires .env with API credentials)
+cargo bench --bench network_benchmarks
+cargo run --example performance_benchmark --release
 ```
 
-All benchmarks use identical testing methodology and are reproducible on any machine with the same network conditions.
+REST latency depends mostly on your network. Create one client and reuse it, because it keeps its connections open between requests.
 
-## Migration from polymarket-rs-client
+## Upgrading from 0.2
 
-**Drop-in replacement in 2 steps:**
+The order API changed, so code written for 0.2 or for `polymarket-rs-client` needs edits:
 
-1. **Update Cargo.toml:**
-   ```toml
-   # Before: polymarket-rs-client = "0.x.x"
-   polyfill-rs = "0.2.1"
-   ```
-
-2. **Update imports:**
-   ```rust
-   // Before: use polymarket_rs_client::{ClobClient, Side, OrderType};
-   use polyfill_rs::{ClobClient, Side, OrderType};
-   ```
+| Before | Now |
+|--------|-----|
+| `with_l1_headers(host, key, chain_id)` then `set_funder(address, type)` | `with_l1_headers(host, key, wallet)?`; only Polygon is supported |
+| `create_or_derive_api_key(nonce)` | `set_credential_nonce(nonce)`, then `create_or_derive_api_key()` |
+| `OrderOptions` with optional fields | `OrderRules`, all fields required; see `ClobMarketDetails::order_rules` |
+| `create_order(&args, expiration, options).await` | `create_order(&args, &rules, now_ms)` |
+| `create_market_order(&args, options).await` | `create_market_order(&args, book, &rules, now_ms)` with a fresh `get_order_book` result |
+| `post_order`, `post_order_with_options`, `create_and_post_order` | `submit(&order, time_in_force)`, returning a `Submission` |
+| `post_orders(&[PostOrderArgs])` | `post_orders(&[(&order, time_in_force)])` |
+| `SignedOrderWithHash { order, expected_order_id }` | `SignedOrder` with `id()` |
+| `cancel(id)`, `cancel_orders`, `cancel_all`, `cancel_market_orders` | `cancel(CancelScope)`, returning a `CancelResponse`; check `outcome(id)` |
+| `get_balance_allowance(params)` | `get_balance_allowance(BalanceAsset)` |
+| `start_keepalive`, `prewarm_connections`, `prewarm_order_submission` | Removed; reuse one client |
 
 ## Usage Examples
 
-**Basic Trading Bot:**
+**Place and cancel an order:**
 ```rust
-use polyfill_rs::{CancelScope, ClobClient, OrderArgs, Side};
+use polyfill_rs::{
+    time::now_millis, CancelOutcome, CancelScope, ClobClient, OrderArgs, Side, Submission,
+    TimeInForce, Wallet,
+};
 use rust_decimal_macros::dec;
 
-let wallet = polyfill_rs::Wallet::Deposit(deposit_address);
-let client = ClobClient::with_l2_headers(host, private_key, chain_id, wallet, api_creds)?;
+let wallet = Wallet::Deposit(deposit_address);
+let client = ClobClient::with_l2_headers(host, private_key, wallet, api_creds)?;
 
-// Validate the token and use the market's version, tick and minimum share size.
+// Fetch the market's exchange route, tick and minimum size once; reuse them for every order.
 let market = client.get_clob_market_info(condition_id).await?;
-let options = market.order_options(condition_id, token_id)?;
-let order_args = OrderArgs::new(token_id, dec!(0.75), dec!(100), Side::BUY);
-let result = client.create_and_post_order(&order_args, &options).await?;
-let order_id = result["orderID"].as_str().filter(|id| !id.is_empty())
-    .ok_or("Order submission not confirmed")?;
+let rules = market.order_rules(condition_id, token_id)?;
 
-// To cancel this order, check the per-order outcome, not just the HTTP status.
-let outcome = client.cancel(CancelScope::Order(order_id)).await?;
-if !outcome.is_canceled(order_id) {
-    return Err(format!("Cancellation not confirmed: {outcome:?}").into());
+// Signing is local. The order ID is known before anything is sent.
+let args = OrderArgs::new(token_id, dec!(0.75), dec!(100), Side::BUY);
+let order = client.create_order(&args, &rules, now_millis())?;
+
+// An error here means nothing was sent.
+match client.submit(&order, TimeInForce::Gtc { post_only: true }).await? {
+    Submission::Accepted(status) => println!("{} is {status:?}", order.id()),
+    Submission::Rejected(reason) => return Err(reason.into()),
+    // The order may be live. Look it up or cancel it before signing a replacement.
+    Submission::Unknown(error) => eprintln!("Reconcile {}: {error}", order.id()),
+}
+
+// HTTP success alone does not confirm a cancellation. Check this order's outcome.
+let reply = client.cancel(CancelScope::Order(order.id())).await?;
+match reply.outcome(order.id()) {
+    CancelOutcome::Canceled => {}
+    CancelOutcome::Refused(reason) => return Err(reason.into()),
+    CancelOutcome::Unconfirmed => return Err("cancellation reply omits the order".into()),
 }
 ```
 
@@ -193,90 +144,22 @@ Order book updates achieve ~10x throughput improvement by eliminating decimal pa
 *Want to see how this works?* Check out `src/book.rs` - every optimization has the commented-out "before" code so you can see exactly what changed and why.
 
 ### Market Impact Engine
-Liquidity-aware execution simulation with configurable market impact models:
+Estimates what an order would cost against the visible book:
 
 ```rust
 let impact = book.calculate_market_impact(Side::BUY, Decimal::from(1000));
 // Returns: VWAP, total cost, basis point impact, liquidity consumption
 ```
 
-Implements linear and square-root market impact models with parameterizable liquidity curves. Includes circuit breakers for adverse selection protection and maximum drawdown controls.
+It walks the book's own levels and returns `None` if they cannot fill the requested size.
 
 ### Market Data Infrastructure
 Public CLOB streams expose market events and peer close details. Your application controls retries and rebuilds its book from fresh snapshots after a disconnect.
 
 ### Protocol Layer
-EIP-712 signature validation, HMAC-SHA256 authentication, and adaptive rate limiting with token bucket algorithms. Request pipelining and connection pooling optimized for co-located deployment patterns.
+EIP-712 order signing and HMAC-SHA256 request authentication. The client never follows redirects and never retries a request by itself. `retry::with_retry` can repeat reads with backoff and refuses to repeat writes.
 
-## Performance Characteristics
-
-Designed for deterministic latency profiles in high-frequency environments:
-
-### Critical Path Optimizations
-
-The library achieves deterministic latency through several fundamental design choices. Fixed-point arithmetic eliminates floating-point pipeline stalls and decimal parsing overhead that would otherwise introduce variable execution times. Lock-free updates using compare-and-swap operations enable concurrent book modifications without mutex contention or priority inversion. Cache-aligned structures maintain 64-byte alignment for optimal L1/L2 cache utilization, ensuring that hot data structures fit within single cache lines. Vectorized operations leverage SIMD-friendly data layouts to enable batch price level processing, allowing modern CPUs to process multiple price levels in parallel.
-
-### Memory Architecture
-
-The memory subsystem is designed around predictable allocation patterns to prevent latency spikes. Pre-allocated pools eliminate garbage collection pressure and allocation latency spikes by maintaining warm buffers ready for immediate use. Configurable book depth limiting prevents memory bloat in illiquid markets where maintaining deep order books provides diminishing returns. Hot data structures are designed with temporal locality in mind, grouping frequently-accessed fields together to maximize cache line efficiency and minimize memory bandwidth consumption.
-
-### Architectural Principles
-
-The library optimizes the precision-performance tradeoff through strategic boundary quantization. At system ingress, all price data converts to fixed-point representation at system boundaries while maintaining tick-aligned precision required by exchange protocols. The critical path operates exclusively on integer arithmetic with branchless comparisons and arithmetic operations in order matching logic, eliminating conditional jumps that would pollute the branch predictor. At system egress, all data converts back to IEEE 754 floating-point representation to ensure API surface compatibility with downstream consumers. This architecture enables deterministic execution with predictable instruction counts for latency-sensitive code paths. Performance-critical sections include cycle count analysis and memory access pattern documentation, with cache miss profiling and branch prediction optimization detailed in inline comments.
-
-
-### Performance Advantages
-
-The library achieves superior performance through multiple orthogonal optimization strategies working in concert. Fixed-point arithmetic enables sub-nanosecond price calculations compared to the overhead of decimal operations, while zero-allocation updates allow order book modifications without triggering memory allocation or garbage collection pauses. Data structures use cache-optimized layouts with careful alignment to maximize CPU cache efficiency and minimize memory bandwidth requirements. Lock-free operations enable concurrent access patterns without mutex contention or context switching overhead. Network optimizations including HTTP/2 multiplexing, connection pooling, TCP_NODELAY for immediate packet transmission, and adaptive timeouts reduce end-to-end latency. Connection pre-warming provides 1.7x faster subsequent requests by maintaining warm TCP connections and pre-resolved DNS entries. Request parallelization achieves 3x speedup when batching operations by maximizing connection utilization and reducing round-trip overhead. Run benchmarks using `cargo bench --bench comparison_benchmarks` to measure these improvements on your hardware.
-
-## Network Optimization Deep Dive
-
-### How We Achieve Superior Network Performance
-
-polyfill-rs implements advanced HTTP client optimizations specifically designed for latency-sensitive trading:
-
-#### **HTTP/2 Connection Management**
-```rust
-// Optimized client with connection pooling
-let client = ClobClient::new_internet("https://clob.polymarket.com");
-
-// Pre-warm connections for 70% faster subsequent requests
-client.prewarm_connections().await?;
-```
-
-- **Connection pooling**: 5-20 persistent connections per host
-- **TCP_NODELAY**: Disables Nagle's algorithm for immediate packet transmission
-- **HTTP/2 multiplexing**: Multiple requests over single connection
-- **Keep-alive optimization**: Reduces connection establishment overhead
-
-#### **Request Batching & Parallelization**
-```rust
-// Sequential requests (slow)
-for token_id in &token_ids {
-    let price = client.get_price(token_id, Side::BUY).await?;
-}
-
-// Parallel requests (200% faster)
-let futures = token_ids.iter().map(|id| client.get_price(id, Side::BUY));
-let prices = futures_util::future::join_all(futures).await;
-```
-
-#### **Adaptive Network Resilience**
-- **Circuit breaker pattern**: Prevents cascade failures during network instability
-- **Adaptive timeouts**: Dynamic timeout adjustment based on network conditions
-- **Connection affinity**: Sticky connections for consistent performance
-- **Automatic retry logic**: Exponential backoff with jitter
-
-### Measured Network Improvements
-
-| Optimization Technique | Performance Gain | Use Case |
-|------------------------|------------------|----------|
-| **Optimized HTTP client** | **11% baseline improvement** | Every API call |
-| **Connection pre-warming** | **70% faster subsequent requests** | Application startup |
-| **Request parallelization** | **200% faster batch operations** | Multi-market data fetching |
-| **Circuit breaker resilience** | **Better uptime during instability** | Production trading systems |
-
-### Environment-Specific Configurations
+## HTTP Client Configurations
 
 ```rust
 // For co-located servers (aggressive settings)
@@ -290,61 +173,53 @@ let client = ClobClient::new("https://clob.polymarket.com");
 ```
 
 **Configuration details:**
-- **Colocated**: 20 connections, 1s timeouts, no compression (CPU optimization)
-- **Internet**: 5 connections, 60s timeouts, full compression (bandwidth optimization)
-- **Standard**: 10 connections, 30s timeouts, balanced settings
-
-## Getting Started
-
-```toml
-[dependencies]
-polyfill-rs = "0.2.1"
-```
+- **Colocated**: 20 idle connections per host, 1s connect and 10s total timeout, no compression
+- **Internet**: 5 idle connections per host, 10s connect and 60s total timeout, gzip
+- **Standard**: 10 idle connections per host, 10s connect and 30s total timeout, gzip
 
 ## Basic Usage
 
-### If You're Coming From polymarket-rs-client
-
-Order creation now requires `&OrderOptions`. Parse the market's Gamma `version` with
-`version.parse::<polyfill_rs::OrderProtocol>()?` and pass it to `OrderOptions::new`.
-Use a `clobTokenIds` entry for `v1` (CTF) or a `positionIds` entry for `v2`.
-Missing or unsupported versions must not fall back to CTF.
+### Wallets and Credentials
 
 ```rust
-use polyfill_rs::{ClobClient, OrderArgs, Side};
-use rust_decimal_macros::dec;
+use polyfill_rs::{ClobClient, Wallet};
 
 // Select Eoa only when the signing key holds the funds itself.
 let mut client = ClobClient::with_l1_headers(
     "https://clob.polymarket.com",
     &std::env::var("PRIVATE_KEY")?,
-    137,
-    polyfill_rs::Wallet::Eoa,
+    Wallet::Eoa,
 )?;
 
 // Nonce defaults to zero. Call set_credential_nonce before changing credential sets.
 let api_creds = client.create_or_derive_api_key().await?;
 client.set_api_creds(api_creds);
-
-let market = client.get_clob_market_info(condition_id).await?;
-let options = market.order_options(condition_id, token_id)?;
-let order_args = OrderArgs::new(token_id, dec!(0.75), dec!(100), Side::BUY);
-let result = client.create_and_post_order(&order_args, &options).await?;
-let order_id = result["orderID"].as_str().filter(|id| !id.is_empty())
-    .ok_or("Order submission not confirmed")?;
 ```
 
-Limit orders use shares. For an immediate BUY, set `options.minimum_market_buy_cash` to
-the applicable USD minimum and pass `MarketOrderArgs { token_id, amount, max_price }` to
-`client.create_market_order(&args, &options).await?`. `amount` is USD in whole cents;
-`max_price` caps signed USD per share after rounding. Submit with `OrderType::FOK` or
-`OrderType::FAK`, not a resting order type.
+### Order Rules
 
-Order creation does not accept or serialize fees. Fee parameters come from
-`client.get_clob_market_info(condition_id).await?.fee_details` and are only needed for local
-estimates; the protocol applies fees when orders match.
+`ClobMarketDetails::order_rules` resolves the exchange route, tick size and minimum shares of a
+market. If you already have them, for example from Gamma, build `OrderRules` yourself and get the
+route from `Route::from_version(version, neg_risk)`. Use a `clobTokenIds` entry for `v1` (CTF) or
+a `positionIds` entry for `v2`. Missing or unsupported versions must not fall back to CTF.
 
-The difference is sub-microsecond order book operations and deterministic latency profiles.
+Limit orders use shares and rest on the book: submit them with `TimeInForce::Gtc` or
+`TimeInForce::Gtd`. An immediate BUY spends USD instead:
+
+```rust
+use polyfill_rs::{MarketOrderArgs, TimeInForce};
+use rust_decimal_macros::dec;
+
+let args = MarketOrderArgs {
+    token_id: token_id.to_owned(),
+    amount: dec!(25),                 // USD, in whole cents
+    max_price: dec!(0.52),            // cap on signed USD per share after rounding
+    minimum_market_buy_cash: dec!(1), // smallest spend this market accepts
+};
+let book = client.get_order_book(token_id).await?;
+let order = client.create_market_order(&args, book, &rules, now_millis())?;
+let submission = client.submit(&order, TimeInForce::Fok).await?;
+```
 
 ### Real-Time Order Book Tracking
 
@@ -514,7 +389,7 @@ The key insight: with fast order book updates, you can check hundreds of tokens 
 
 ### Order Book Depth Settings
 
-The most important performance knob is how many price levels to track:
+`max_depth` sets how many levels per side reads return:
 
 ```rust
 // For most trading bots: 10-50 levels is plenty
@@ -523,11 +398,11 @@ let book_manager = OrderBookManager::new(20);
 // For market making: maybe 100+ levels
 let book_manager = OrderBookManager::new(100);
 
-// For analysis/research: could go higher, but memory usage grows
+// For analysis/research: go higher
 let book_manager = OrderBookManager::new(500);
 ```
 
-Why this matters: Each price level takes memory, but 90% of trading happens in the top 10 levels anyway. More levels = more memory usage for diminishing returns.
+The book keeps deeper levels, so they reappear when better ones are removed. A larger depth makes reads such as `snapshot` copy more levels.
 
 *The code comments in `src/book.rs` explain the memory layout and why we chose these specific data structures for different use cases.*
 
@@ -555,4 +430,4 @@ Automatic tick size validation and price quantization prevent market fragmentati
 *Tick alignment implementation includes detailed analysis of market maker adverse selection and the role of minimum price increments in maintaining orderly markets.*
 
 ### Memory Management
-Bounded memory growth through configurable depth limits and automatic stale data eviction. Memory usage scales linearly with active price levels rather than total market depth, preventing memory exhaustion in volatile market conditions.
+A book's memory grows with the number of active price levels, whatever its `max_depth`. Remove idle books with `cleanup_stale_books`.
