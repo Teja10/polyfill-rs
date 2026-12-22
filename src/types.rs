@@ -492,7 +492,7 @@ pub enum TimeInForce {
 ///
 /// It serializes to the exchange's `order` object without `expiration`, which is not signed
 /// and comes from the [`TimeInForce`] given at submission.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedOrder {
     #[serde(skip)]
@@ -512,6 +512,23 @@ pub struct SignedOrder {
     pub(crate) metadata: String,
     pub(crate) builder: String,
     pub(crate) signature: String,
+}
+
+// Whoever holds the signature can submit the order, so keep it out of logs.
+impl std::fmt::Debug for SignedOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedOrder")
+            .field("id", &self.id)
+            .field("maker", &self.maker)
+            .field("signer", &self.signer)
+            .field("signature_type", &self.signature_type)
+            .field("token_id", &self.token_id)
+            .field("side", &self.side)
+            .field("maker_amount", &self.maker_amount)
+            .field("taker_amount", &self.taker_amount)
+            .field("signature", &format_args!("[redacted]"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl SignedOrder {
@@ -663,6 +680,12 @@ mod signed_order_tests {
                 .to_string(),
             signature: "0xsig".to_string(),
         }
+    }
+
+    #[test]
+    fn debug_output_hides_the_signature() {
+        let text = format!("{:?}", signed_order());
+        assert!(text.contains("0xid") && !text.contains("0xsig"), "{text}");
     }
 
     #[test]
@@ -854,7 +877,8 @@ pub struct ClobMarketDetails {
     pub taker_base_fee: Decimal,
     #[serde(rename = "rfqe")]
     pub rfq_enabled: Option<bool>,
-    #[serde(rename = "itode")]
+    /// Whether matching taker orders wait first. The exchange omits it when false.
+    #[serde(rename = "itode", default)]
     pub is_taker_order_delay_enabled: bool,
     /// CTF exchange selector; omission does not imply the standard exchange.
     #[serde(rename = "nr", skip_serializing_if = "Option::is_none")]
@@ -1138,7 +1162,7 @@ fn associated_trades<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Open order information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OpenOrder {
     #[serde(default, deserialize_with = "associated_trades")]
     pub associate_trades: Vec<String>,
@@ -1149,6 +1173,7 @@ pub struct OpenOrder {
     pub original_size: Decimal,
     pub outcome: String,
     pub maker_address: String,
+    /// API key that placed the order. `Debug` output hides it.
     pub owner: String,
     #[serde(with = "rust_decimal::serde::float")]
     pub price: Decimal,
@@ -1158,10 +1183,32 @@ pub struct OpenOrder {
     pub asset_id: String,
     #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
     pub expiration: u64,
-    #[serde(rename = "type", default)]
+    #[serde(default)]
     pub order_type: OrderType,
     #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
     pub created_at: u64,
+}
+
+impl std::fmt::Debug for OpenOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenOrder")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("market", &self.market)
+            .field("asset_id", &self.asset_id)
+            .field("outcome", &self.outcome)
+            .field("side", &self.side)
+            .field("price", &self.price)
+            .field("original_size", &self.original_size)
+            .field("size_matched", &self.size_matched)
+            .field("order_type", &self.order_type)
+            .field("expiration", &self.expiration)
+            .field("created_at", &self.created_at)
+            .field("maker_address", &self.maker_address)
+            .field("owner", &format_args!("[redacted]"))
+            .field("associate_trades", &self.associate_trades)
+            .finish()
+    }
 }
 
 /// Balance allowance information
@@ -1394,6 +1441,33 @@ mod tests {
             };
             assert_eq!(close.disposition(), expected, "{close:?}");
         }
+    }
+
+    #[test]
+    fn omitted_taker_delay_means_none() {
+        let mut body: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/clob_market_info_fee_enabled.json"
+        ))
+        .unwrap();
+        body.as_object_mut().unwrap().remove("itode").unwrap();
+        let market: ClobMarketDetails = serde_json::from_str(&body.to_string()).unwrap();
+        assert!(!market.is_taker_order_delay_enabled);
+    }
+
+    #[test]
+    fn open_orders_read_their_type_and_hide_the_api_key() {
+        let order: OpenOrder = serde_json::from_str(
+            r#"{
+                "id":"o","status":"LIVE","market":"m","original_size":"5","outcome":"Yes",
+                "maker_address":"maker","owner":"private-owner","price":"0.45","side":"BUY",
+                "size_matched":"0","asset_id":"t","expiration":"1800000000","created_at":"1",
+                "order_type":"GTD"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(order.order_type, OrderType::GTD);
+        assert_eq!(order.owner, "private-owner");
+        assert!(!format!("{order:?}").contains("private-owner"));
     }
 
     #[test]
