@@ -81,12 +81,7 @@ pub use crate::types::{
     ApiCredentials,
     // Additional compatibility types
     ApiKeysResponse,
-    BalanceAllowance,
     BalanceAsset,
-    BatchMidpointRequest,
-    BatchMidpointResponse,
-    BatchPriceRequest,
-    BatchPriceResponse,
     BookParams,
     CancelOutcome,
     CancelResponse,
@@ -105,7 +100,6 @@ pub use crate::types::{
     MarketsResponse,
     MidpointResponse,
     NegRiskResponse,
-    NotificationParams,
     OpenOrder,
     OpenOrderParams,
     Order,
@@ -132,7 +126,6 @@ pub use crate::types::{
     TickSizeResponse,
     TimeInForce,
     Token,
-    TokenPrice,
     TradeParams,
 };
 
@@ -144,7 +137,6 @@ pub use crate::errors::{PolyfillError, Result};
 
 // Re-export advanced components
 pub use crate::book::{OrderBook as OrderBookImpl, OrderBookManager};
-pub use crate::decode::Decoder;
 pub use crate::fill::{
     BookUpdate, FillEngine, FillResult, QueueFillEngine, QueueFillStats, QueuedOrder,
 };
@@ -157,7 +149,7 @@ pub use crate::transport::{RawMessage, WsTransport};
 pub use crate::fees::{calculate_fee, FeeRole};
 
 // Re-export utilities
-pub use crate::utils::{crypto, math, rate_limit, retry, time, url};
+pub use crate::utils::{math, rate_limit, retry, time, url};
 
 // Module declarations
 pub mod auth;

@@ -109,8 +109,7 @@ estimation or simulation. A missing schedule is unknown, not zero. Pass shares, 
 `calculate_fee(shares, price, &schedule, FeeRole::Taker)?`.
 
 API-only users must wrap USDC.e into pUSD through Polymarket's Collateral Onramp before trading.
-This crate exposes the V2 contract addresses only; it does not include an onchain provider or wrap
-helper.
+This crate does not include the onramp address, an onchain provider or a wrap helper.
 
 **High-Frequency Market Making:**
 ```rust

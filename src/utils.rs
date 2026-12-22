@@ -64,27 +64,6 @@ pub mod time {
     }
 }
 
-/// Random values for order signing.
-pub mod crypto {
-    use super::*;
-
-    /// Generate a secure random nonce
-    pub fn generate_nonce() -> U256 {
-        use rand::RngCore;
-        let mut rng = rand::thread_rng();
-        let mut bytes = [0u8; 32];
-        rng.fill_bytes(&mut bytes);
-        U256::from_be_bytes(bytes)
-    }
-
-    /// Generate a secure random salt
-    pub fn generate_salt() -> u64 {
-        use rand::RngCore;
-        let mut rng = rand::thread_rng();
-        rng.next_u64()
-    }
-}
-
 /// Price and size calculation utilities
 pub mod math {
     use super::*;

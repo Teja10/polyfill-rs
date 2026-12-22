@@ -6,6 +6,7 @@
 use crate::errors::{PolyfillError, Result};
 use crate::orders::{order_eip712_domain, Wallet, POLYGON_CHAIN_ID};
 use crate::types::{ApiCredentials, Route};
+use crate::utils::time::now_secs;
 use alloy_primitives::{hex::encode_prefixed, B256, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
@@ -14,7 +15,6 @@ use base64::engine::Engine;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 // Header constants
 const POLY_ADDR_HEADER: &str = "poly_address";
@@ -60,14 +60,6 @@ sol! {
         address verifyingContract;
         bytes32 salt;
     }
-}
-
-/// Get current Unix timestamp in seconds
-pub fn get_current_unix_time_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards")
-        .as_secs()
 }
 
 /// Sign CLOB authentication message using EIP-712
@@ -145,11 +137,6 @@ pub fn sign_order_message(
     Ok((encode_prefixed(digest), signature))
 }
 
-/// Compute the EIP-712 order ID for `order` on `route`.
-pub fn hash_order_message(order: &Order, route: Route) -> B256 {
-    order.eip712_signing_hash(&order_eip712_domain(route))
-}
-
 /// Return the URL-safe L2 signature for `timestamp`, `method`, path and exact transmitted body.
 /// The query in `request_path` is excluded. An empty or malformed Base64 `secret` is an error.
 pub fn build_hmac_signature(
@@ -187,7 +174,7 @@ pub fn build_hmac_signature(
 /// for establishing trusted communication channels with the distributed ledger API.
 pub fn create_l1_headers(signer: &PrivateKeySigner, nonce: U256) -> Result<Headers> {
     // Capture temporal context for replay prevention at protocol boundary
-    let timestamp = get_current_unix_time_secs().to_string();
+    let timestamp = now_secs().to_string();
 
     // Generate EIP-712 compliant signature for cryptographic proof of authority
     let signature = sign_clob_auth_message(signer, timestamp.clone(), nonce)?;
@@ -214,7 +201,7 @@ pub fn create_l2_headers(
 ) -> Result<Headers> {
     // Extract identity from signing authority for header binding
     let address = encode_prefixed(signer.address().as_slice());
-    let timestamp = get_current_unix_time_secs();
+    let timestamp = now_secs();
 
     // Generate cryptographic authenticator using temporal and message context
     let hmac_signature =
@@ -234,12 +221,6 @@ pub fn create_l2_headers(
 mod tests {
     use super::*;
     use alloy_sol_types::SolStruct;
-
-    #[test]
-    fn test_unix_timestamp() {
-        let timestamp = get_current_unix_time_secs();
-        assert!(timestamp > 1_600_000_000); // Should be after 2020
-    }
 
     #[test]
     fn hmac_matches_openssl_over_exact_body_without_query() {
@@ -437,19 +418,5 @@ mod tests {
         assert!(!order_type.contains("expiration"));
         assert!(!order_type.contains("nonce"));
         assert!(!order_type.contains("feeRateBps"));
-    }
-
-    #[test]
-    fn test_timestamp_generation() {
-        let ts1 = get_current_unix_time_secs();
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        let ts2 = get_current_unix_time_secs();
-
-        // Timestamps should be increasing
-        assert!(ts2 >= ts1);
-
-        // Should be reasonable current time (after 2020, before 2030)
-        assert!(ts1 > 1_600_000_000);
-        assert!(ts1 < 1_900_000_000);
     }
 }

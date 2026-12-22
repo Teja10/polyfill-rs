@@ -1247,16 +1247,6 @@ impl std::fmt::Debug for OpenOrder {
     }
 }
 
-/// Balance allowance information
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BalanceAllowance {
-    pub asset_id: String,
-    #[serde(with = "rust_decimal::serde::float")]
-    pub balance: Decimal,
-    #[serde(with = "rust_decimal::serde::float")]
-    pub allowance: Decimal,
-}
-
 /// Asset to read or refresh. Conditional balances require an exact on-chain identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BalanceAsset {
@@ -1266,49 +1256,6 @@ pub enum BalanceAsset {
     Ctf(alloy_primitives::U256),
     /// Protocol V2 position ID.
     V2(alloy_primitives::U256),
-}
-
-/// Notification preferences
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NotificationParams {
-    pub signature: String,
-    pub timestamp: u64,
-}
-
-/// Batch midpoint request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchMidpointRequest {
-    pub token_ids: Vec<String>,
-}
-
-/// Batch midpoint response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchMidpointResponse {
-    pub midpoints: std::collections::HashMap<String, Option<Decimal>>,
-}
-
-/// Batch price request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchPriceRequest {
-    pub token_ids: Vec<String>,
-}
-
-/// Price information for a token
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenPrice {
-    pub token_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bid: Option<Decimal>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ask: Option<Decimal>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mid: Option<Decimal>,
-}
-
-/// Batch price response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchPriceResponse {
-    pub prices: Vec<TokenPrice>,
 }
 
 // Additional types for API compatibility with reference implementation

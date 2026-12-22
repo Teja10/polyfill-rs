@@ -6,6 +6,11 @@
 use reqwest::{Client, ClientBuilder};
 use std::time::Duration;
 
+/// Identify this crate's version and the client `profile` to the server.
+fn user_agent(profile: &str) -> String {
+    format!("polyfill-rs/{} ({profile})", env!("CARGO_PKG_VERSION"))
+}
+
 /// Bound signed requests through body completion and never replay them automatically.
 pub(crate) fn signed_client_builder() -> ClientBuilder {
     ClientBuilder::new()
@@ -35,10 +40,8 @@ pub fn create_optimized_client() -> Result<Client, reqwest::Error> {
         .http2_keep_alive_interval(Duration::from_secs(10))
         .http2_keep_alive_timeout(Duration::from_secs(5))
         .http2_keep_alive_while_idle(true)
-        // Compression - all algorithms enabled by default in reqwest
-        .gzip(true) // Ensure gzip is enabled
-        // User agent for identification
-        .user_agent("polyfill-rs/0.1.1 (high-frequency-trading)")
+        .gzip(true) // The only compression this crate enables
+        .user_agent(user_agent("high-frequency-trading"))
         .build()
 }
 
@@ -66,7 +69,7 @@ pub fn create_colocated_client() -> Result<Client, reqwest::Error> {
         // Disable compression in co-located environments (CPU vs network tradeoff)
         .gzip(false)
         .no_brotli() // Disable brotli compression
-        .user_agent("polyfill-rs/0.1.1 (colocated-hft)")
+        .user_agent(user_agent("colocated-hft"))
         .build()
 }
 
@@ -87,9 +90,8 @@ pub fn create_internet_client() -> Result<Client, reqwest::Error> {
         .tcp_keepalive(Duration::from_secs(120))
         // HTTP/1.1 might be more reliable over internet
         .http1_title_case_headers()
-        // Enable compression (gzip and brotli are enabled by default)
         .gzip(true)
-        .user_agent("polyfill-rs/0.1.1 (internet-trading)")
+        .user_agent(user_agent("internet-trading"))
         .build()
 }
 
@@ -107,8 +109,13 @@ mod tests {
             .create_async()
             .await;
         let location = format!("{}/order", destination.url());
+        let version = env!("CARGO_PKG_VERSION").replace('.', r"\.");
         let redirect = origin
             .mock("POST", "/order")
+            .match_header(
+                "user-agent",
+                mockito::Matcher::Regex(format!("^polyfill-rs/{version} ")),
+            )
             .with_status(307)
             .with_header("location", location.as_str())
             .expect(3)
