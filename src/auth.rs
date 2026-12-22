@@ -171,10 +171,8 @@ pub fn build_hmac_signature(
         .split_once('?')
         .map_or(request_path, |(path, _)| path);
     mac.update(timestamp.to_string().as_bytes());
-    if method.bytes().any(|byte| byte.is_ascii_lowercase()) {
-        mac.update(method.to_ascii_uppercase().as_bytes());
-    } else {
-        mac.update(method.as_bytes());
+    for byte in method.bytes() {
+        mac.update(&[byte.to_ascii_uppercase()]);
     }
     mac.update(path.as_bytes());
     if let Some(bytes) = body {

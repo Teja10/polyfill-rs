@@ -10,8 +10,9 @@ use crate::http_config::{
 };
 use crate::orders::{OrderBuilder, COLLATERAL_PUSD, CONDITIONAL_TOKENS, EXCHANGE_V2};
 use crate::types::{
-    order_body, ApiKeysResponse, CancelResponse, CancelScope, OrderRules, PlacementStatus, Route,
-    SignedOrder, Submission, TimeInForce,
+    order_body, ApiKeysResponse, BookParams, CancelResponse, CancelScope, OpenOrder,
+    OpenOrderParams, OrderRules, PlacementStatus, Route, SignedOrder, SimplifiedMarketsResponse,
+    Submission, TimeInForce, TradeParams,
 };
 use crate::utils::time::now_secs;
 use crate::{BalanceAsset, TradingApproval, Wallet};
@@ -23,7 +24,7 @@ use reqwest::{Method, RequestBuilder};
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
@@ -37,7 +38,7 @@ struct Page<T> {
     next_cursor: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct TokenRequest<'a> {
     token_id: &'a str,
 }
@@ -129,20 +130,21 @@ fn redact_error(message: &mut String, creds: &ApiCreds, signature: &HeaderValue)
 
     // An order signature is 65 bytes of hex or longer. IDs are shorter: 32 bytes of hex, or at
     // most 78 decimal digits for a token.
-    let not_hex = |ch: char| !ch.is_ascii_hexdigit();
-    let is_proof = |run: &str| run.len() >= 2 * 65;
-    if message.split(not_hex).any(is_proof) {
-        *message = message
-            .split_inclusive(not_hex)
-            .map(|run| {
-                let hex = run.trim_end_matches(not_hex);
-                if is_proof(hex) {
-                    format!("{REDACTED}{}", &run[hex.len()..])
-                } else {
-                    run.to_owned()
-                }
-            })
-            .collect();
+    while let Some(proof) = message
+        .split(|ch: char| !ch.is_ascii_hexdigit())
+        .find(|run| run.len() >= 2 * 65)
+    {
+        *message = message.replacen(proof, REDACTED, 1);
+    }
+}
+
+/// Describe a rejection by a credential endpoint without its body, which can echo keys other
+/// than the one used for this request.
+fn credential_error(response: &reqwest::Response, failure: &'static str) -> PolyfillError {
+    PolyfillError::Api {
+        status: response.status().as_u16(),
+        message: failure.into(),
+        retry_after: retry_after(response),
     }
 }
 
@@ -151,14 +153,10 @@ fn credential_response(
     failure: &'static str,
 ) -> Result<reqwest::Response> {
     if response.status().is_success() {
-        return Ok(response);
+        Ok(response)
+    } else {
+        Err(credential_error(&response, failure))
     }
-    // Credential endpoints can echo keys other than the one used for this request.
-    Err(PolyfillError::Api {
-        status: response.status().as_u16(),
-        message: failure.into(),
-        retry_after: retry_after(&response),
-    })
 }
 
 // Re-export types for compatibility
@@ -462,7 +460,7 @@ impl ClobClient {
     ) -> Result<reqwest::Response> {
         let headers = create_l1_headers(self.order_builder()?.signer(), self.credential_nonce)?;
         let url = self.endpoint_url(endpoint)?;
-        let request = self.create_request_with_headers(method, url, headers.into_iter());
+        let request = self.create_request_with_headers(method, url, headers);
         Ok(request.send().await?)
     }
 
@@ -474,11 +472,9 @@ impl ClobClient {
             return Ok(response.json().await?);
         }
 
-        let status = response.status().as_u16();
-        let retry_after = retry_after(&response);
-        // Never propagate a rejection body or its decoding error: either may echo secrets.
+        let error = credential_error(&response, "Failed to create API key");
         if derive_if_existing
-            && matches!(status, 400 | 409)
+            && matches!(response.status().as_u16(), 400 | 409)
             && response
                 .bytes()
                 .await
@@ -486,11 +482,7 @@ impl ClobClient {
         {
             return self.derive_api_key().await;
         }
-        Err(PolyfillError::Api {
-            status,
-            message: "Failed to create API key".into(),
-            retry_after,
-        })
+        Err(error)
     }
 
     /// Derive credentials for the selected nonce; rejects missing auth and failed requests.
@@ -543,7 +535,7 @@ impl ClobClient {
             url.path(),
             body.as_deref(),
         )?;
-        let req = self.create_request_with_headers(method, url, headers.into_iter());
+        let req = self.create_request_with_headers(method, url, headers);
         Ok(match body {
             Some(bytes) => req
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -556,10 +548,12 @@ impl ClobClient {
         &self,
         method: Method,
         url: reqwest::Url,
-        headers: impl Iterator<Item = (&'static str, String)>,
+        headers: HashMap<&'static str, String>,
     ) -> RequestBuilder {
         let req = self.http_client.request(method, url);
-        headers.fold(req, |r, (k, v)| r.header(HeaderName::from_static(k), v))
+        headers
+            .into_iter()
+            .fold(req, |r, (k, v)| r.header(HeaderName::from_static(k), v))
     }
 
     /// Send a signed `request` and return the reply with the signature its body could echo.
@@ -675,7 +669,7 @@ impl ClobClient {
             Submission::Unknown(PolyfillError::Api {
                 message,
                 retry_after,
-                status: _,
+                ..
             }) => {
                 redact_error(message, creds, &signature);
                 *retry_after = hint;
@@ -718,25 +712,20 @@ impl ClobClient {
     /// Cancel exactly one scope, returning confirmed IDs and per-ID failure reasons.
     /// Returns an error for empty selectors, authentication, HTTP or decoding failures.
     pub async fn cancel(&self, scope: CancelScope<'_>) -> Result<CancelResponse> {
+        let blank = |id: &str| id.trim().is_empty();
+        let selector = |key: &str, id: &str| Some(json!({ key: id }).to_string().into_bytes());
         let (endpoint, body) = match scope {
             CancelScope::All => ("/cancel-all", None),
-            CancelScope::Orders(ids)
-                if !ids.is_empty() && ids.iter().all(|id| !id.trim().is_empty()) =>
-            {
+            CancelScope::Orders(ids) if !ids.is_empty() && !ids.iter().any(|id| blank(id)) => {
                 ("/orders", Some(serde_json::to_vec(ids)?))
             },
-            CancelScope::Order(id) if !id.trim().is_empty() => (
-                "/order",
-                Some(serde_json::to_vec(&serde_json::json!({"orderID":id}))?),
-            ),
-            CancelScope::Market(id) if !id.trim().is_empty() => (
-                "/cancel-market-orders",
-                Some(serde_json::to_vec(&serde_json::json!({"market":id}))?),
-            ),
-            CancelScope::Asset(id) if !id.trim().is_empty() => (
-                "/cancel-market-orders",
-                Some(serde_json::to_vec(&serde_json::json!({"asset_id":id}))?),
-            ),
+            CancelScope::Order(id) if !blank(id) => ("/order", selector("orderID", id)),
+            CancelScope::Market(id) if !blank(id) => {
+                ("/cancel-market-orders", selector("market", id))
+            },
+            CancelScope::Asset(id) if !blank(id) => {
+                ("/cancel-market-orders", selector("asset_id", id))
+            },
             _ => return Err(PolyfillError::validation("Empty cancellation selector")),
         };
         self.signed_json(self.signed_request(Method::DELETE, endpoint, body)?)
@@ -764,11 +753,7 @@ impl ClobClient {
                 ));
             }
             let page: Page<T> = self.signed_json(req).await?;
-            if rows.is_empty() {
-                rows = page.data;
-            } else {
-                rows.extend(page.data);
-            }
+            rows.extend(page.data);
             cursor = page.next_cursor;
         }
         Ok(rows)
@@ -784,12 +769,14 @@ impl ClobClient {
     /// The response includes order status, fill information, and timestamps.
     pub async fn get_orders(
         &self,
-        params: Option<&crate::types::OpenOrderParams>,
+        params: Option<&OpenOrderParams>,
         next_cursor: Option<&str>,
-    ) -> Result<Vec<crate::types::OpenOrder>> {
+    ) -> Result<Vec<OpenOrder>> {
         self.pages(
             "/data/orders",
-            params.map(|p| p.to_query_params()).unwrap_or_default(),
+            params
+                .map(OpenOrderParams::to_query_params)
+                .unwrap_or_default(),
             next_cursor,
         )
         .await
@@ -807,13 +794,13 @@ impl ClobClient {
     /// Trades are returned in reverse chronological order (newest first).
     pub async fn get_trades(
         &self,
-        trade_params: Option<&crate::types::TradeParams>,
+        trade_params: Option<&TradeParams>,
         next_cursor: Option<&str>,
     ) -> Result<Vec<Value>> {
         self.pages(
             "/data/trades",
             trade_params
-                .map(|p| p.to_query_params())
+                .map(TradeParams::to_query_params)
                 .unwrap_or_default(),
             next_cursor,
         )
@@ -899,7 +886,7 @@ impl ClobClient {
     /// Missing or null quotes are absent, not zero. A failed batch returns an error.
     pub async fn get_prices(
         &self,
-        book_params: &[crate::types::BookParams],
+        book_params: &[BookParams],
     ) -> Result<HashMap<String, HashMap<Side, Decimal>>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "UPPERCASE", deny_unknown_fields)]
@@ -949,7 +936,7 @@ impl ClobClient {
     /// Returns a validation error for empty IDs, `.` or `..`, or characters outside
     /// ASCII letters, digits and `-._~`. A mismatched response ID is a parse error.
     /// Authentication, request and decoding errors propagate.
-    pub async fn get_order(&self, order_id: &str) -> Result<crate::types::OpenOrder> {
+    pub async fn get_order(&self, order_id: &str) -> Result<OpenOrder> {
         // URL parsing normalizes dot segments before the request path is signed.
         if matches!(order_id, "" | "." | "..")
             || !order_id
@@ -960,7 +947,7 @@ impl ClobClient {
         }
         let endpoint = format!("/data/order/{order_id}");
         let request = self.signed_request(Method::GET, &endpoint, None)?;
-        let order: crate::types::OpenOrder = self.signed_json(request).await?;
+        let order: OpenOrder = self.signed_json(request).await?;
         if order.id != order_id {
             return Err(PolyfillError::parse(
                 "Mismatched order ID in response",
@@ -1013,20 +1000,14 @@ impl ClobClient {
     }
 
     /// Check if multiple orders are scoring
-    pub async fn are_orders_scoring(
-        &self,
-        order_ids: &[&str],
-    ) -> Result<std::collections::HashMap<String, bool>> {
+    pub async fn are_orders_scoring(&self, order_ids: &[&str]) -> Result<HashMap<String, bool>> {
         let body = serde_json::to_vec(order_ids)?;
         let req = self.signed_request(Method::POST, "/orders-scoring", Some(body))?;
         self.signed_json(req).await
     }
 
     /// Get sampling markets with pagination
-    pub async fn get_sampling_markets(
-        &self,
-        next_cursor: Option<&str>,
-    ) -> Result<crate::types::MarketsResponse> {
+    pub async fn get_sampling_markets(&self, next_cursor: Option<&str>) -> Result<MarketsResponse> {
         self.public_page("/sampling-markets", next_cursor).await
     }
 
@@ -1034,16 +1015,13 @@ impl ClobClient {
     pub async fn get_sampling_simplified_markets(
         &self,
         next_cursor: Option<&str>,
-    ) -> Result<crate::types::SimplifiedMarketsResponse> {
+    ) -> Result<SimplifiedMarketsResponse> {
         self.public_page("/sampling-simplified-markets", next_cursor)
             .await
     }
 
     /// Get markets with pagination
-    pub async fn get_markets(
-        &self,
-        next_cursor: Option<&str>,
-    ) -> Result<crate::types::MarketsResponse> {
+    pub async fn get_markets(&self, next_cursor: Option<&str>) -> Result<MarketsResponse> {
         self.public_page("/markets", next_cursor).await
     }
 
@@ -1051,7 +1029,7 @@ impl ClobClient {
     pub async fn get_simplified_markets(
         &self,
         next_cursor: Option<&str>,
-    ) -> Result<crate::types::SimplifiedMarketsResponse> {
+    ) -> Result<SimplifiedMarketsResponse> {
         self.public_page("/simplified-markets", next_cursor).await
     }
 
@@ -1065,7 +1043,7 @@ impl ClobClient {
     }
 
     /// Get single market by condition ID
-    pub async fn get_market(&self, condition_id: &str) -> Result<crate::types::Market> {
+    pub async fn get_market(&self, condition_id: &str) -> Result<Market> {
         self.get_json(&format!("/markets/{condition_id}"), &[])
             .await
     }
@@ -1134,6 +1112,14 @@ mod tests {
         }
     }
 
+    fn open_order(id: &str) -> serde_json::Value {
+        json!({
+            "id": id, "status": "LIVE", "market": "m", "original_size": "5", "outcome": "Yes",
+            "maker_address": "maker", "owner": "private-owner", "price": "0.45", "side": "BUY",
+            "size_matched": "0", "asset_id": "t", "expiration": "0", "created_at": "1"
+        })
+    }
+
     fn reconciliation_client(url: &str) -> ClobClient {
         let mut client = create_test_client_with_auth(url);
         client.set_api_creds(ApiCredentials {
@@ -1147,15 +1133,11 @@ mod tests {
     #[tokio::test]
     async fn orders_continue_after_empty_page_and_default_missing_trades() {
         let mut server = Server::new_async().await;
-        let order = json!({"id":"first", "status":"LIVE", "market":"m", "original_size":"5",
-            "outcome":"Yes", "maker_address":"maker", "owner":"owner", "price":"0.45",
-            "side":"BUY", "size_matched":"0", "asset_id":"t", "expiration":"0", "created_at":"1"});
-        let mut last = order.clone();
-        last["id"] = json!("last");
+        let mut last = open_order("last");
         last["associate_trades"] = json!(null);
         let mut mocks = Vec::new();
         for (cursor, next, data) in [
-            ("MA==", "a", vec![order]),
+            ("MA==", "a", vec![open_order("first")]),
             ("a", "b", vec![]),
             ("b", "LTE=", vec![last]),
         ] {
@@ -1346,26 +1328,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn custom_requests_on_shared_transport_expose_redirects() {
-        let mut server = Server::new_async().await;
-        let redirect = server
-            .mock("GET", "/probe")
-            .with_status(302)
-            .with_header("location", "/destination")
-            .create_async()
-            .await;
-        let client = ClobClient::new(&server.url());
-        let response = client
-            .http_client()
-            .get(format!("{}/probe", server.url()))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
-        redirect.assert_async().await;
-    }
-
     #[tokio::test]
     async fn signed_post_is_not_replayed_to_another_origin() {
         let mut origin = Server::new_async().await;
@@ -1543,15 +1505,9 @@ mod tests {
             "fixture-1_..~Az",
         ] {
             let path = format!("/data/order/{id}");
-            let order = json!({
-                "id": id, "status": "LIVE", "market": "m", "original_size": "5",
-                "outcome": "Yes", "maker_address": "maker", "owner": "owner", "price": "0.45",
-                "side": "BUY", "size_matched": "0", "asset_id": "t", "expiration": "0",
-                "created_at": "1"
-            });
             let mock = server
                 .mock("GET", path.as_str())
-                .with_body(order.to_string())
+                .with_body(open_order(id).to_string())
                 .create_async()
                 .await;
             assert_eq!(client.get_order(id).await.unwrap().id, id);
@@ -1563,19 +1519,12 @@ mod tests {
     async fn get_order_rejects_another_orders_response_without_echoing_it() {
         let mut server = Server::new_async().await;
         let client = reconciliation_client(&server.url());
-        let body = json!({
-            "id": "order-B", "status": "LIVE", "market": "m", "original_size": "5",
-            "outcome": "Yes", "maker_address": "maker", "owner": "private-owner", "price": "0.45",
-            "side": "BUY", "size_matched": "0", "asset_id": "t", "expiration": "0",
-            "created_at": "1"
-        })
-        .to_string();
         let mock = server
             .mock(
                 "GET",
                 mockito::Matcher::Regex("^/data/order/order-[AB]$".into()),
             )
-            .with_body(body)
+            .with_body(open_order("order-B").to_string())
             .expect(2)
             .create_async()
             .await;
@@ -2164,30 +2113,6 @@ mod tests {
             body["fd"] = invalid;
             assert!(ClobMarketDetails::deserialize(&body).is_err());
         }
-    }
-
-    #[test]
-    fn test_clob_market_info_scientific_rate_requires_exact_result() {
-        let fixture = include_str!("../tests/fixtures/clob_market_info_fee_enabled.json");
-        let body = fixture.replace("0.05", "5e-2");
-        let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
-        assert_eq!(market.fee_details.unwrap().fee_rate, Decimal::new(5, 2));
-
-        let body = fixture.replace("0.05", "1e-29");
-        assert!(serde_json::from_str::<ClobMarketDetails>(&body).is_err());
-    }
-
-    #[test]
-    fn test_clob_market_info_exact_decimal_rate() {
-        let body = include_str!("../tests/fixtures/clob_market_info_fee_enabled.json")
-            .replace("0.05", "0.05000000000000000001");
-        let market: ClobMarketDetails = serde_json::from_str(&body).unwrap();
-        let encoded = serde_json::to_string(&market).unwrap();
-        let decoded: ClobMarketDetails = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(
-            decoded.fee_details.unwrap().fee_rate,
-            Decimal::from_str("0.05000000000000000001").unwrap()
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

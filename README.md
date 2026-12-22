@@ -253,8 +253,6 @@ let best_bid = book.best_bid();       // Highest buy price
 let best_ask = book.best_ask();       // Lowest sell price
 ```
 
-The `apply_delta` operation now executes in constant time with predictable cache behavior.
-
 ### Market Impact Analysis
 
 Before you place a big order, you probably want to know what it'll cost you:
@@ -407,8 +405,6 @@ impl SpreadBot {
 
 The key insight: with fast order book updates, you can check hundreds of tokens for opportunities without the library being the bottleneck.
 
-**Pro tip**: The trading strategy examples in the code include detailed comments about market microstructure, order flow, and risk management techniques.
-
 ## Configuration Tips
 
 ### Order Book Depth Settings
@@ -454,8 +450,6 @@ println!("Cleaned up {} stale order books", removed);
 
 ### Market Microstructure Compliance
 Automatic tick size validation and price quantization prevent market fragmentation and ensure exchange compatibility. Sub-tick pricing rejection happens at ingress with zero-cost integer modulo operations.
-
-*Tick alignment implementation includes detailed analysis of market maker adverse selection and the role of minimum price increments in maintaining orderly markets.*
 
 ### Memory Management
 A book's memory grows with the number of active price levels, whatever its `max_depth`. Remove idle books with `cleanup_stale_books`.

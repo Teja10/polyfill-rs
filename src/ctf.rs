@@ -2,19 +2,18 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
-use alloy_primitives::{hex, keccak256, Address, FixedBytes, U256};
-use alloy_signer::Signer;
+use alloy_primitives::{hex::encode_prefixed, Address, Bytes, B256, U256};
+use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use alloy_sol_types::{sol, SolCall};
+use alloy_sol_types::{eip712_domain, sol, SolCall, SolStruct};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::errors::{AuthErrorKind, PolyfillError, Result};
 use crate::http_config::signed_client_builder;
-use crate::orders::{COLLATERAL_PUSD, CONDITIONAL_TOKENS};
+use crate::orders::{COLLATERAL_PUSD, CONDITIONAL_TOKENS, POLYGON_CHAIN_ID};
 
 sol! {
     function splitPosition(
@@ -34,14 +33,52 @@ sol! {
     );
 
     function approve(address spender, uint256 amount);
+
+    struct SafeTx {
+        address to;
+        uint256 value;
+        bytes data;
+        uint8 operation;
+        uint256 safeTxGas;
+        uint256 baseGas;
+        uint256 gasPrice;
+        address gasToken;
+        address refundReceiver;
+        uint256 nonce;
+    }
 }
 
 const RELAYER_SUBMIT: &str = "https://relayer-v2.polymarket.com/submit";
 const POLYGON_RPC: &str = "https://polygon-bor-rpc.publicnode.com";
 const CTF_COLLATERAL_ADAPTER: &str = "0xAdA100Db00Ca00073811820692005400218FcE1f";
 const NEG_RISK_CTF_COLLATERAL_ADAPTER: &str = "0xadA2005600Dec949baf300f4C6120000bDB6eAab";
-const PARENT_COLLECTION_ID: FixedBytes<32> = FixedBytes::ZERO;
-const BINARY_PARTITION: [u64; 2] = [1, 2];
+
+/// Convert whole pUSD to its six-decimal base units.
+fn pusd_units(amount: u64) -> U256 {
+    U256::from(amount) * U256::from(1_000_000)
+}
+
+/// Return the arguments that `splitPosition` and `mergePositions` share, for `amount` whole
+/// pUSD across both outcomes of `condition_id`.
+fn position_args(
+    condition_id: &str,
+    amount: u64,
+) -> Result<(Address, B256, B256, Vec<U256>, U256)> {
+    let condition_id = condition_id
+        .parse()
+        .map_err(|e| PolyfillError::config(format!("invalid condition_id: {e}")))?;
+    let collateral = COLLATERAL_PUSD
+        .parse()
+        .expect("The pUSD constant is a valid address");
+    let partition = vec![U256::from(1), U256::from(2)];
+    Ok((
+        collateral,
+        B256::ZERO,
+        condition_id,
+        partition,
+        pusd_units(amount),
+    ))
+}
 
 // Observations must survive both outstanding submissions and the last client being dropped.
 #[derive(Default)]
@@ -187,11 +224,12 @@ impl CtfClient {
         relayer_api_key_address: String,
         proxy_wallet: String,
     ) -> Result<Self> {
-        let key = private_key.strip_prefix("0x").unwrap_or(private_key);
-        let signer = PrivateKeySigner::from_str(key)
+        let signer: PrivateKeySigner = private_key
+            .parse()
             .map_err(|_| PolyfillError::config("invalid private key"))?;
         let signer_address = signer.address().to_checksum(None);
-        let proxy_wallet = Address::from_str(&proxy_wallet)
+        let proxy_wallet = proxy_wallet
+            .parse()
             .map_err(|_| PolyfillError::config("invalid Safe address"))?;
         let http = signed_client_builder()
             .build()
@@ -214,42 +252,22 @@ impl CtfClient {
         amount: u64,
         neg_risk: bool,
     ) -> Result<(String, String)> {
-        let collateral = Address::from_str(COLLATERAL_PUSD)
-            .map_err(|e| PolyfillError::config(format!("invalid collateral address: {e}")))?;
-        let cond_id = FixedBytes::<32>::from_str(condition_id)
-            .map_err(|e| PolyfillError::config(format!("invalid condition_id: {e}")))?;
-        let partition: Vec<U256> = BINARY_PARTITION.iter().map(|&v| U256::from(v)).collect();
-        let amt = U256::from(amount) * U256::from(1_000_000); // pUSD has 6 decimals
-
-        let call = splitPositionCall {
-            collateralToken: collateral,
-            parentCollectionId: PARENT_COLLECTION_ID,
-            conditionId: cond_id,
-            partition,
-            amount: amt,
-        };
-        let calldata = format!("0x{}", hex::encode(call.abi_encode()));
-
-        let target = if neg_risk {
-            NEG_RISK_CTF_COLLATERAL_ADAPTER
-        } else {
-            CTF_COLLATERAL_ADAPTER
-        };
-
-        Ok((target.to_string(), calldata))
+        let call = splitPositionCall::new(position_args(condition_id, amount)?);
+        Ok((
+            Self::adapter_address(neg_risk).to_owned(),
+            encode_prefixed(call.abi_encode()),
+        ))
     }
 
     /// Encode an ERC20 approve calldata for pUSD.
     pub fn encode_approve(spender: &str, amount: u64) -> Result<String> {
-        let spender_addr = Address::from_str(spender)
-            .map_err(|e| PolyfillError::config(format!("invalid spender address: {e}")))?;
-        let amt = U256::from(amount) * U256::from(1_000_000);
-
         let call = approveCall {
-            spender: spender_addr,
-            amount: amt,
+            spender: spender
+                .parse()
+                .map_err(|e| PolyfillError::config(format!("invalid spender address: {e}")))?,
+            amount: pusd_units(amount),
         };
-        Ok(format!("0x{}", hex::encode(call.abi_encode())))
+        Ok(encode_prefixed(call.abi_encode()))
     }
 
     async fn submission_nonce(&self) -> Result<U256> {
@@ -500,116 +518,52 @@ impl CtfClient {
             ));
         }
 
-        let bytes = response
-            .bytes()
+        let rpc: NonceResponse = response
+            .json()
             .await
             .map_err(|_| PolyfillError::parse("invalid nonce RPC response", None))?;
         let invalid_result = || PolyfillError::parse("invalid Safe nonce result", None);
-        let rpc: NonceResponse = serde_json::from_slice(&bytes).map_err(|e| {
-            if e.is_data() {
-                invalid_result()
-            } else {
-                PolyfillError::parse("invalid nonce RPC response", None)
-            }
-        })?;
         if rpc.error || rpc.id != 1 || rpc.jsonrpc != "2.0" || !rpc.result.starts_with("0x") {
             return Err(invalid_result());
         }
-        let nonce = FixedBytes::<32>::from_str(&rpc.result).map_err(|_| invalid_result())?;
-        Ok(U256::from_be_bytes(nonce.0))
+        let nonce: B256 = rpc.result.parse().map_err(|_| invalid_result())?;
+        Ok(nonce.into())
     }
 
-    /// Sign a Gnosis Safe transaction hash for relayer submission.
-    /// Uses the pre-image: keccak256(0x19 || 0x01 || domainSeparator || safeTxHash)
-    async fn sign_safe_tx(&self, to: &str, data: &str, nonce: U256) -> Result<String> {
-        let to_addr = Address::from_str(to)
-            .map_err(|e| PolyfillError::config(format!("invalid to address: {e}")))?;
-        let data_bytes = hex::decode(data.strip_prefix("0x").unwrap_or(data))
-            .map_err(|e| PolyfillError::config(format!("invalid data hex: {e}")))?;
-
-        // Gnosis Safe domain separator
-        let domain_separator = self.compute_domain_separator(self.proxy_wallet);
-
-        // Safe transaction type hash
-        let safe_tx_hash = self.compute_safe_tx_hash(to_addr, &data_bytes, nonce);
-
-        // EIP-712 encoding: keccak256(0x19 || 0x01 || domainSeparator || safeTxHash)
-        let mut encoded = Vec::with_capacity(66);
-        encoded.push(0x19);
-        encoded.push(0x01);
-        encoded.extend_from_slice(domain_separator.as_slice());
-        encoded.extend_from_slice(safe_tx_hash.as_slice());
-        let struct_hash = keccak256(&encoded);
-
-        // Polymarket signs the struct hash with signMessage (eth_sign / personal_sign)
-        // which prefixes: keccak256("\x19Ethereum Signed Message:\n32" || hash)
-        let mut prefixed = Vec::with_capacity(60);
-        prefixed.extend_from_slice(b"\x19Ethereum Signed Message:\n32");
-        prefixed.extend_from_slice(struct_hash.as_slice());
-        let msg_hash = keccak256(&prefixed);
-
-        let signature = self
+    /// Sign a Safe call to the contract constant `to`, sending no value and refunding no gas.
+    fn sign_safe_tx(&self, to: &str, calldata: Bytes, nonce: U256) -> Result<String> {
+        let transaction = SafeTx {
+            to: to.parse().expect("Contract constants are valid addresses"),
+            value: U256::ZERO,
+            data: calldata,
+            operation: 0,
+            safeTxGas: U256::ZERO,
+            baseGas: U256::ZERO,
+            gasPrice: U256::ZERO,
+            gasToken: Address::ZERO,
+            refundReceiver: Address::ZERO,
+            nonce,
+        };
+        let domain = eip712_domain!(
+            chain_id: POLYGON_CHAIN_ID,
+            verifying_contract: self.proxy_wallet,
+        );
+        // The relayer expects an `eth_sign` signature over the EIP-712 hash, which the Safe
+        // recognizes by a `v` raised from 27/28 to 31/32.
+        let mut signature = self
             .signer
-            .sign_hash(&msg_hash)
-            .await
-            .map_err(|e| PolyfillError::config(format!("signing failed: {e}")))?;
-
-        // Adjust v for Gnosis Safe format
-        let mut sig_bytes = signature.as_bytes().to_vec();
-        let v = sig_bytes[64];
-        sig_bytes[64] = if v < 2 { v + 31 } else { v + 4 };
-
-        Ok(format!("0x{}", hex::encode(&sig_bytes)))
+            .sign_message_sync(transaction.eip712_signing_hash(&domain).as_slice())
+            .map_err(|e| PolyfillError::config(format!("signing failed: {e}")))?
+            .as_bytes();
+        signature[64] += 4;
+        Ok(encode_prefixed(signature))
     }
 
-    fn compute_domain_separator(&self, safe_address: Address) -> FixedBytes<32> {
-        let domain_type_hash =
-            keccak256(b"EIP712Domain(uint256 chainId,address verifyingContract)");
-        let chain_id = U256::from(137u64);
-        let mut padded_addr = [0u8; 32];
-        padded_addr[12..].copy_from_slice(safe_address.as_slice());
-
-        let mut encoded = Vec::with_capacity(96);
-        encoded.extend_from_slice(domain_type_hash.as_slice());
-        encoded.extend_from_slice(&chain_id.to_be_bytes::<32>());
-        encoded.extend_from_slice(&padded_addr);
-        keccak256(&encoded)
-    }
-
-    fn compute_safe_tx_hash(&self, to: Address, data: &[u8], nonce: U256) -> FixedBytes<32> {
-        // SAFE_TX_TYPEHASH = keccak256("SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)")
-        let type_hash = keccak256(b"SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)");
-        let data_hash = keccak256(data);
-        let zero = U256::ZERO;
-        let zero_addr = Address::ZERO;
-
-        let mut padded_to = [0u8; 32];
-        padded_to[12..].copy_from_slice(to.as_slice());
-        let mut padded_gas_token = [0u8; 32];
-        padded_gas_token[12..].copy_from_slice(zero_addr.as_slice());
-        let mut padded_refund = [0u8; 32];
-        padded_refund[12..].copy_from_slice(zero_addr.as_slice());
-
-        let mut encoded = Vec::with_capacity(352);
-        encoded.extend_from_slice(type_hash.as_slice()); // typehash
-        encoded.extend_from_slice(&padded_to); // to
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // value = 0
-        encoded.extend_from_slice(data_hash.as_slice()); // keccak256(data)
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // operation = 0 (CALL)
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // safeTxGas = 0
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // baseGas = 0
-        encoded.extend_from_slice(&zero.to_be_bytes::<32>()); // gasPrice = 0
-        encoded.extend_from_slice(&padded_gas_token); // gasToken = 0x0
-        encoded.extend_from_slice(&padded_refund); // refundReceiver = 0x0
-        encoded.extend_from_slice(&nonce.to_be_bytes::<32>()); // nonce
-
-        keccak256(&encoded)
-    }
-
-    async fn sign_and_submit(&self, to: &str, data: &str) -> Result<RelayerSubmitResponse> {
+    async fn sign_and_submit(&self, to: &str, calldata: Vec<u8>) -> Result<RelayerSubmitResponse> {
+        let data = encode_prefixed(&calldata);
         let nonce = self.submission_nonce().await?;
-        let signature = self.sign_safe_tx(to, data, nonce).await?;
-        self.submit_signed(to, data, nonce, &signature).await
+        let signature = self.sign_safe_tx(to, calldata.into(), nonce)?;
+        self.submit_signed(to, &data, nonce, &signature).await
     }
 
     /// Split `amount_pusd` into complete sets for `condition_id` using the `neg_risk`
@@ -623,8 +577,9 @@ impl CtfClient {
         amount_pusd: u64,
         neg_risk: bool,
     ) -> Result<RelayerSubmitResponse> {
-        let (split_target, split_data) = Self::encode_split(condition_id, amount_pusd, neg_risk)?;
-        self.sign_and_submit(&split_target, &split_data).await
+        let call = splitPositionCall::new(position_args(condition_id, amount_pusd)?);
+        self.sign_and_submit(Self::adapter_address(neg_risk), call.abi_encode())
+            .await
     }
 
     /// Merge `amount` complete sets for `condition_id` back into pUSD using the
@@ -638,24 +593,9 @@ impl CtfClient {
         amount: u64,
         neg_risk: bool,
     ) -> Result<RelayerSubmitResponse> {
-        let collateral = Address::from_str(COLLATERAL_PUSD)
-            .map_err(|e| PolyfillError::config(format!("invalid collateral address: {e}")))?;
-        let cond_id = FixedBytes::<32>::from_str(condition_id)
-            .map_err(|e| PolyfillError::config(format!("invalid condition_id: {e}")))?;
-        let partition: Vec<U256> = BINARY_PARTITION.iter().map(|&v| U256::from(v)).collect();
-        let amt = U256::from(amount) * U256::from(1_000_000);
-
-        let call = mergePositionsCall {
-            collateralToken: collateral,
-            parentCollectionId: PARENT_COLLECTION_ID,
-            conditionId: cond_id,
-            partition,
-            amount: amt,
-        };
-        let data = format!("0x{}", hex::encode(call.abi_encode()));
-        let target = Self::adapter_address(neg_risk);
-
-        self.sign_and_submit(target, &data).await
+        let call = mergePositionsCall::new(position_args(condition_id, amount)?);
+        self.sign_and_submit(Self::adapter_address(neg_risk), call.abi_encode())
+            .await
     }
 }
 
@@ -699,10 +639,10 @@ mod tests {
 
     // Follows sign_and_submit, but with a chosen nonce.
     async fn submit(client: &CtfClient, nonce: &str) -> Result<RelayerSubmitResponse> {
-        let (to, data, nonce) = (CTF_COLLATERAL_ADAPTER, "0x00", parse_nonce(nonce)?);
+        let (to, nonce) = (CTF_COLLATERAL_ADAPTER, parse_nonce(nonce)?);
         client.submission_nonce().await?;
-        let signature = client.sign_safe_tx(to, data, nonce).await?;
-        client.submit_signed(to, data, nonce, &signature).await
+        let signature = client.sign_safe_tx(to, Bytes::from_static(&[0]), nonce)?;
+        client.submit_signed(to, "0x00", nonce, &signature).await
     }
 
     fn assert_uncertain(error: PolyfillError, expected: &str) {
@@ -711,6 +651,26 @@ mod tests {
             error,
             PolyfillError::IndeterminateSubmission { nonce } if nonce == expected
         ));
+    }
+
+    #[test]
+    fn safe_signature_matches_an_independent_vector() {
+        // eth-account 0.13.7: sign_message(encode_defunct(EIP-712 hash of the SafeTx)), v + 4.
+        let call = splitPositionCall::new(position_args(CONDITION, 3).unwrap());
+        let signature = client("http://localhost", &safe(0xab))
+            .sign_safe_tx(
+                CTF_COLLATERAL_ADAPTER,
+                call.abi_encode().into(),
+                U256::from(9),
+            )
+            .unwrap();
+        assert_eq!(
+            signature,
+            concat!(
+                "0x6cabb30bba4969646d190821b33fae79287b2d526fc0404e365c641d1dee1e99",
+                "20f6dea3e5e06b79d38ab33e979fd32efe5902577622ff8a3aff2c835799d05f1f"
+            )
+        );
     }
 
     #[tokio::test]

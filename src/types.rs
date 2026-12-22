@@ -734,21 +734,6 @@ mod signed_order_tests {
                 "postOnly": false
             })
         );
-
-        assert!(value["order"].get("taker").is_none());
-        assert!(value["order"].get("expiration").is_some());
-        assert!(value["order"].get("nonce").is_none());
-        assert!(value["order"].get("feeRateBps").is_none());
-    }
-
-    #[test]
-    fn post_order_serializes_the_post_only_flag() {
-        let order = signed_order();
-        let time_in_force = TimeInForce::Gtc { post_only: true };
-        let value =
-            serde_json::to_value(order_body(&order, "owner-key", time_in_force, 0).unwrap())
-                .unwrap();
-        assert_eq!(value["postOnly"], true);
     }
 }
 

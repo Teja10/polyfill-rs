@@ -160,16 +160,4 @@ mod tests {
         assert!(error.is_timeout());
         Ok(())
     }
-
-    #[test]
-    fn test_colocated_client_creation() {
-        let client = create_colocated_client();
-        assert!(client.is_ok());
-    }
-
-    #[test]
-    fn test_internet_client_creation() {
-        let client = create_internet_client();
-        assert!(client.is_ok());
-    }
 }

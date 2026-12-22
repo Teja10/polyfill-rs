@@ -161,16 +161,6 @@ impl PolyfillError {
     }
 }
 
-/// Parse a trimmed Retry-After HTTP date, returning `None` for malformed values.
-fn parse_retry_date(hint: &str) -> Option<SystemTime> {
-    // All HTTP-date forms end in " HH:MM:SS GMT" or " HH:MM:SS YYYY".
-    // httpdate 1.0.3 does not enforce the space before the RFC 850 clock.
-    if hint.rsplit(' ').nth(1)?.len() != "HH:MM:SS".len() {
-        return None;
-    }
-    httpdate::parse_http_date(hint).ok()
-}
-
 /// Parse a Retry-After header `value` (delay seconds or an HTTP date) relative to `now`.
 ///
 /// Oversized delays saturate so callers can reject them against their retry budget, and an
@@ -181,7 +171,12 @@ pub(crate) fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration
         // Digit-only values can fail to parse only on overflow.
         return Some(value.parse().map_or(Duration::MAX, Duration::from_secs));
     }
-    let date = parse_retry_date(value)?;
+    // All HTTP-date forms end in " HH:MM:SS GMT" or " HH:MM:SS YYYY".
+    // httpdate 1.0.3 does not enforce the space before the RFC 850 clock.
+    if value.rsplit(' ').nth(1)?.len() != "HH:MM:SS".len() {
+        return None;
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
     Some(date.duration_since(now).unwrap_or_default())
 }
 

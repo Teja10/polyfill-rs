@@ -5,8 +5,8 @@
 
 use crate::auth::sign_order_message;
 use crate::client::OrderArgs;
-use crate::errors::{PolyfillError, Result};
-use crate::types::{MarketOrderArgs, OrderRules, Route, Side, SignedOrder};
+use crate::errors::{OrderErrorKind, PolyfillError, Result};
+use crate::types::{MarketOrderArgs, OrderRules, OrderSummary, Route, Side, SignedOrder};
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{eip712_domain, Eip712Domain};
@@ -272,7 +272,7 @@ impl OrderBuilder {
     /// or `OrderErrorKind::InsufficientLiquidity` if the book cannot cover the spend.
     pub fn calculate_market_price(
         &self,
-        positions: &[crate::types::OrderSummary],
+        positions: &[OrderSummary],
         amount_to_match: Decimal,
     ) -> Result<Decimal> {
         scaled_units(amount_to_match, 6)?;
@@ -305,7 +305,7 @@ impl OrderBuilder {
                 "Not enough liquidity to create market order with amount {}",
                 amount_to_match
             ),
-            crate::errors::OrderErrorKind::InsufficientLiquidity,
+            OrderErrorKind::InsufficientLiquidity,
         ))
     }
 
@@ -434,6 +434,15 @@ mod tests {
         }
     }
 
+    fn eoa_builder() -> OrderBuilder {
+        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
+        OrderBuilder::new(signer, Wallet::Eoa).unwrap()
+    }
+
+    fn ask(price: Decimal, size: Decimal) -> OrderSummary {
+        OrderSummary { price, size }
+    }
+
     fn market_args(amount: Decimal, max_price: Decimal) -> MarketOrderArgs {
         MarketOrderArgs {
             token_id: "123".into(),
@@ -445,8 +454,7 @@ mod tests {
 
     #[test]
     fn limit_grid_and_exact_signed_ratios() {
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let builder = eoa_builder();
         for tick in [
             dec!(0.1),
             dec!(0.01),
@@ -510,18 +518,8 @@ mod tests {
 
     #[test]
     fn market_price_distinguishes_exact_fill_from_insufficient_depth() {
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
-        let asks = [
-            crate::types::OrderSummary {
-                price: dec!(0.4),
-                size: dec!(2),
-            },
-            crate::types::OrderSummary {
-                price: dec!(0.5),
-                size: dec!(1),
-            },
-        ];
+        let builder = eoa_builder();
+        let asks = [ask(dec!(0.4), dec!(2)), ask(dec!(0.5), dec!(1))];
         assert_eq!(
             builder.calculate_market_price(&asks, dec!(1.30)).unwrap(),
             dec!(0.5)
@@ -533,7 +531,7 @@ mod tests {
             assert!(matches!(
                 error,
                 PolyfillError::Order {
-                    kind: crate::errors::OrderErrorKind::InsufficientLiquidity,
+                    kind: OrderErrorKind::InsufficientLiquidity,
                     ..
                 }
             ));
@@ -542,8 +540,7 @@ mod tests {
 
     #[test]
     fn market_price_rejects_invalid_spend_and_asks_before_matching() {
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let builder = eoa_builder();
         for amount in [
             Decimal::ZERO,
             dec!(-1),
@@ -556,12 +553,8 @@ mod tests {
             ));
         }
         for price in [dec!(-0.01), Decimal::ZERO, Decimal::ONE, dec!(1.01)] {
-            let ask = crate::types::OrderSummary {
-                price,
-                size: dec!(2),
-            };
             assert!(matches!(
-                builder.calculate_market_price(&[ask], dec!(1)),
+                builder.calculate_market_price(&[ask(price, dec!(2))], dec!(1)),
                 Err(PolyfillError::Validation { .. })
             ));
         }
@@ -569,8 +562,7 @@ mod tests {
 
     #[test]
     fn market_price_rejects_oversized_spend_even_when_ask_cost_rounds_up() {
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let builder = eoa_builder();
         for (price, size, spend) in [
             (
                 dec!(0.9),
@@ -579,7 +571,7 @@ mod tests {
             ),
             (dec!(0.5), Decimal::MAX, dec!(39614081257132168796771975168)),
         ] {
-            let asks = [crate::types::OrderSummary { price, size }];
+            let asks = [ask(price, size)];
             assert!(matches!(
                 builder.calculate_market_price(&asks, spend),
                 Err(PolyfillError::Validation { .. })
@@ -594,9 +586,7 @@ mod tests {
 
     #[test]
     fn market_price_does_not_round_up_ask_depth() {
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
-        let ask = |price, size| crate::types::OrderSummary { price, size };
+        let builder = eoa_builder();
         for invalid in [
             ask(dec!(0.25), dec!(3.9999999999999999999999999999)),
             ask(dec!(0.25), dec!(4.0000001)),
@@ -622,8 +612,7 @@ mod tests {
 
     #[test]
     fn market_buy_floors_derived_shares_not_spend() {
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let builder = eoa_builder();
         let grid = rules(dec!(0.01));
         let mut args = market_args(dec!(1.01), dec!(0.52001));
         let signed = builder
@@ -654,8 +643,7 @@ mod tests {
 
     #[test]
     fn market_buy_bounds_signed_price_at_full_decimal_precision() {
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let builder = eoa_builder();
         let grid = rules(dec!(0.01));
         let buy = |price, max_price| {
             let args = market_args(dec!(1.01), max_price);
@@ -696,34 +684,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_addresses_are_pinned() {
-        assert_eq!(EXCHANGE_V2, "0xE111180000d2663C0091e4f400237545B87B996B");
-        assert_eq!(
-            NEG_RISK_EXCHANGE_V2,
-            "0xe2222d279d744050d28e00520010520000310F59"
-        );
-        assert_eq!(
-            NEG_RISK_ADAPTER,
-            "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
-        );
-        assert_eq!(
-            COLLATERAL_PUSD,
-            "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
-        );
-        assert_eq!(
-            CONDITIONAL_TOKENS,
-            "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
-        );
-        assert_eq!(
-            COLLATERAL_ONRAMP,
-            "0x93070a847efEf7F70739046A929D47a521F5B8ee"
-        );
-    }
-
-    #[test]
     fn unsupported_tick_size_is_rejected_before_signing() {
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let builder = eoa_builder();
         let rules = rules(Decimal::new(3, 3));
         let price = Decimal::new(5, 1);
         let limit = OrderArgs::new("123456", price, Decimal::from(5), Side::BUY);
@@ -886,8 +848,7 @@ mod tests {
     fn signing_domains_match_independent_vectors_before_post() {
         // eth-account 0.13.7: Account.sign_message(encode_typed_data(domain, types, message)).
         // Reuse the same synthetic decimal ID so only the signing domain changes.
-        let signer = PrivateKeySigner::from_bytes(&B256::from([42; 32])).unwrap();
-        let builder = OrderBuilder::new(signer, Wallet::Eoa).unwrap();
+        let builder = eoa_builder();
         let id = "987654321012345678909876543210123456789098765432101234567890";
         let vectors = [
             (

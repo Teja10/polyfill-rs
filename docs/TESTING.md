@@ -63,7 +63,6 @@ POLYMARKET_CLOB_HOST=https://clob-v2.polymarket.com POLYMARKET_PRIVATE_KEY=<priv
 
 Successful output includes these markers:
 - `market-info fetch:`
-- `V1-field absence check:`
 - `post response:`
 - `query response:`
 - `cancel response:`

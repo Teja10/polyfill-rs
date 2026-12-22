@@ -365,10 +365,9 @@ pub mod retry {
                 | PolyfillError::RateLimit { retry_after, .. } => *retry_after,
                 _ => None,
             };
-            let Some(wait) = retry_wait(config, delay, hint.unwrap_or_default()) else {
-                return Err(err);
-            };
-            let Some(deadline) = Instant::now().checked_add(wait) else {
+            let Some(deadline) = retry_wait(config, delay, hint.unwrap_or_default())
+                .and_then(|wait| Instant::now().checked_add(wait))
+            else {
                 return Err(err);
             };
             sleep_until(deadline).await;

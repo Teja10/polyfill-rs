@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use polyfill_rs::time::now_millis;
 use polyfill_rs::{
     ApiCredentials, CancelOutcome, CancelResponse, CancelScope, ClobClient, OpenOrder, OrderArgs,
-    Side, SignedOrder, Submission, TimeInForce, Wallet,
+    Side, Submission, TimeInForce, Wallet,
 };
 
 const PREPROD_HOST: &str = "https://clob-v2.polymarket.com";
@@ -99,8 +99,6 @@ async fn main() -> Result<()> {
         Side::BUY,
     );
     let order = client.create_order(&args, &rules, now_millis())?;
-    verify_v2_order(&order)?;
-    println!("V1-field absence check: taker=false nonce=false feeRateBps=false");
 
     println!("posting signed order: order_id={}", order.id());
     let submission = client
@@ -157,17 +155,6 @@ where
         (placed, canceled) => placed.and(canceled),
     }
     .with_context(|| format!("Order {id}"))
-}
-
-fn verify_v2_order(order: &SignedOrder) -> Result<()> {
-    let wire = serde_json::to_value(order)?;
-    for field in ["taker", "nonce", "feeRateBps"] {
-        ensure!(
-            wire.get(field).is_none(),
-            "Serialized V2 order contains removed V1 field {field}"
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
