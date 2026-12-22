@@ -185,14 +185,7 @@ impl PolyfillError {
         match self {
             PolyfillError::Network { .. } => Some(Duration::from_millis(100)),
             PolyfillError::Api { retry_after, .. } => {
-                let hint = retry_after.as_deref()?.trim();
-                match hint.parse::<u64>() {
-                    Ok(seconds) => Some(Duration::from_secs(seconds)),
-                    Err(err) if err.kind() == &std::num::IntErrorKind::PosOverflow => {
-                        Some(Duration::MAX)
-                    },
-                    Err(_) => retry_date_delay(hint, SystemTime::now()),
-                }
+                parse_retry_after(retry_after.as_deref()?, SystemTime::now())
             },
             PolyfillError::Timeout { .. } => Some(Duration::from_millis(50)),
             PolyfillError::RateLimit { retry_after, .. } => {
@@ -263,8 +256,17 @@ pub(crate) fn parse_retry_date(hint: &str) -> Option<SystemTime> {
     httpdate::parse_http_date(hint).ok()
 }
 
-fn retry_date_delay(hint: &str, now: SystemTime) -> Option<Duration> {
-    let date = parse_retry_date(hint)?;
+/// Parse a Retry-After header `value` (delay seconds or an HTTP date) relative to `now`.
+///
+/// Oversized delays saturate so callers can reject them against their retry budget, and an
+/// expired date means no wait. Returns `None` for malformed values.
+pub(crate) fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        // Digit-only values can fail to parse only on overflow.
+        return Some(value.parse().map_or(Duration::MAX, Duration::from_secs));
+    }
+    let date = parse_retry_date(value)?;
     Some(date.duration_since(now).unwrap_or_default())
 }
 
@@ -516,39 +518,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retry_dates_accept_all_http_formats_and_clamp_expired_dates() {
+    fn retry_after_accepts_seconds_and_every_http_date_format() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
         for hint in [
             "Wed, 01 Jan 2025 00:00:07 GMT",
             "Wednesday, 01-Jan-25 00:00:07 GMT",
             "Wed Jan  1 00:00:07 2025",
         ] {
-            assert_eq!(retry_date_delay(hint, now), Some(Duration::from_secs(7)));
+            assert_eq!(parse_retry_after(hint, now), Some(Duration::from_secs(7)));
         }
-        assert_eq!(
-            retry_date_delay("Tue, 31 Dec 2024 23:59:59 GMT", now),
-            Some(Duration::ZERO)
-        );
-        assert_eq!(retry_date_delay("invalid", now), None);
-        assert_eq!(
-            retry_date_delay("Wednesday, 01-Jan-31T00:00:00 GMT", now),
-            None
-        );
-    }
-
-    #[test]
-    fn retry_seconds_preserve_the_server_floor_even_on_overflow() {
         for (hint, expected) in [
-            (" 7 ", Duration::from_secs(7)),
-            ("18446744073709551616", Duration::MAX),
+            (" 7 ", Some(Duration::from_secs(7))),
+            ("18446744073709551616", Some(Duration::MAX)),
+            ("Tue, 31 Dec 2024 23:59:59 GMT", Some(Duration::ZERO)),
+            ("", None),
+            ("+7", None),
+            ("18446744073709551616-sentinel", None),
+            ("Wednesday, 01-Jan-31T00:00:00 GMT", None),
         ] {
-            let err = PolyfillError::Api {
-                status: 429,
-                message: String::new(),
-                error_code: None,
-                retry_after: Some(hint.to_owned()),
-            };
-            assert_eq!(err.retry_delay(), Some(expected));
+            assert_eq!(parse_retry_after(hint, now), expected, "{hint}");
         }
     }
 
