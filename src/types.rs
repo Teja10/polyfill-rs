@@ -1236,44 +1236,30 @@ impl Default for ClientConfig {
     }
 }
 
-/// L2 credentials for a USER WebSocket subscription. Serialized values are sensitive.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct WssAuth {
-    /// API key issued by the CLOB.
-    #[serde(rename = "apiKey")]
-    pub api_key: String,
-    /// API secret as issued, without decoding.
-    pub secret: String,
-    /// Passphrase associated with the API key.
-    pub passphrase: String,
-}
-
-impl std::fmt::Debug for WssAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WssAuth([redacted])")
-    }
-}
-
-/// WebSocket subscription request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WssSubscription {
-    /// Authentication information
-    pub auth: WssAuth,
-    /// Array of markets (condition IDs) for USER channel
-    pub markets: Option<Vec<String>>,
-    /// Optional asset filter in the authenticated request.
-    pub asset_ids: Option<Vec<String>>,
-    /// Authenticated channel type: "USER".
-    #[serde(rename = "type")]
-    pub channel_type: String,
-}
-
 /// Peer-supplied WebSocket close details. A close without a payload has no code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocketClose {
     pub code: Option<u16>,
-    /// Empty for USER streams because a peer can echo credentials in this field.
+    /// Text chosen by the peer. Never log it on an authenticated socket: the peer can echo
+    /// credentials.
     pub reason: String,
+}
+
+impl SocketClose {
+    /// Return what the owner of a market subscription should do after this close.
+    ///
+    /// [`CloseDisposition::Resolved`] describes the assets subscribed when the peer closed. An
+    /// asset added while the close was in flight still needs a new subscription.
+    pub fn disposition(&self) -> CloseDisposition {
+        const ALL_RESOLVED: &str = "all subscribed assets resolved";
+        match self.code {
+            Some(1000) if self.reason.trim().eq_ignore_ascii_case(ALL_RESOLVED) => {
+                CloseDisposition::Resolved
+            },
+            Some(1000 | 1001 | 1011 | 1012 | 1013) | None => CloseDisposition::Retry,
+            Some(_) => CloseDisposition::Review,
+        }
+    }
 }
 
 /// Suggested action for the owner of a closed market subscription.
@@ -1285,102 +1271,6 @@ pub enum CloseDisposition {
     Retry,
     /// Other close codes require caller review before opening another socket.
     Review,
-}
-
-/// USER orders arrive as exchange notifications or normalized `user_order_update` data.
-/// The exchange may omit status and creation time, so neither is synthesized.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum UserOrder {
-    /// CLOB notification. `timestamp` is the exchange event time in milliseconds.
-    Exchange {
-        id: String,
-        market: String,
-        asset_id: String,
-        side: Side,
-        price: Decimal,
-        original_size: Decimal,
-        size_matched: Decimal,
-        #[serde(rename = "type")]
-        action: String,
-        status: Option<String>,
-        #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
-        timestamp: u64,
-    },
-    /// Fully normalized order supplied by a typed feed.
-    Normalized(Order),
-}
-
-/// Individual maker allocation in a USER trade, not necessarily the subscriber's order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserMakerOrder {
-    pub order_id: String,
-    pub asset_id: String,
-    pub matched_amount: Decimal,
-    pub price: Decimal,
-    pub side: Option<Side>,
-    pub maker_address: Option<String>,
-    pub outcome: Option<String>,
-}
-
-/// USER trade lifecycle notification or normalized `user_trade` data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum UserTrade {
-    /// Exchange event time is in milliseconds. A fee rate is not a paid fee.
-    Exchange {
-        id: String,
-        market: String,
-        asset_id: String,
-        side: Side,
-        price: Decimal,
-        size: Decimal,
-        status: String,
-        taker_order_id: String,
-        trader_side: Option<String>,
-        #[serde(default)]
-        maker_orders: Vec<UserMakerOrder>,
-        fee_rate_bps: Option<Decimal>,
-        transaction_hash: Option<String>,
-        #[serde(deserialize_with = "crate::decode::deserializers::number_from_string")]
-        timestamp: u64,
-    },
-    /// Fully normalized fill supplied by a typed feed.
-    Normalized(FillEvent),
-}
-
-/// WebSocket message types for streaming
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum StreamMessage {
-    /// A market event, including snapshots, price changes, tick changes and resolutions.
-    #[cfg(feature = "stream")]
-    #[serde(rename = "market")]
-    Market { data: crate::stream::BookMessage },
-    /// Final event of this connection. The stream never reconnects implicitly.
-    #[serde(rename = "closed")]
-    Closed {
-        close: SocketClose,
-        disposition: CloseDisposition,
-    },
-    #[serde(rename = "book_update")]
-    BookUpdate { data: OrderDelta },
-    #[serde(rename = "trade")]
-    Trade { data: FillEvent },
-    #[serde(rename = "order_update")]
-    OrderUpdate { data: Order },
-    #[serde(rename = "heartbeat")]
-    Heartbeat { timestamp: DateTime<Utc> },
-    /// User channel events
-    #[serde(rename = "user_order_update")]
-    UserOrderUpdate { data: UserOrder },
-    #[serde(rename = "user_trade")]
-    UserTrade { data: UserTrade },
-    /// Market channel events
-    #[serde(rename = "market_book_update")]
-    MarketBookUpdate { data: OrderDelta },
-    #[serde(rename = "market_trade")]
-    MarketTrade { data: FillEvent },
 }
 
 /// Price quote response
@@ -1814,6 +1704,32 @@ pub type OrderArgs = OrderRequest;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_disposition_follows_the_code_and_resolution_reason() {
+        for (code, reason, expected) in [
+            (Some(1013), "busy", CloseDisposition::Retry),
+            (Some(1000), "maintenance", CloseDisposition::Retry),
+            (
+                Some(1000),
+                "All subscribed assets resolved",
+                CloseDisposition::Resolved,
+            ),
+            (
+                Some(1013),
+                "All subscribed assets resolved",
+                CloseDisposition::Retry,
+            ),
+            (None, "", CloseDisposition::Retry),
+            (Some(1008), "policy", CloseDisposition::Review),
+        ] {
+            let close = SocketClose {
+                code,
+                reason: reason.into(),
+            };
+            assert_eq!(close.disposition(), expected, "{close:?}");
+        }
+    }
 
     #[test]
     fn market_decimals_round_trip_quoted_ticks_and_exact_rewards() {

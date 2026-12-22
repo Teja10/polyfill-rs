@@ -9,7 +9,6 @@ use alloy_primitives::{Address, U256};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
 use std::str::FromStr;
 
 /// Fast string to number deserializers
@@ -364,47 +363,6 @@ impl Decoder<Market> for RawMarketResponse {
             image: String::new(),
             is_50_50_outcome: false,
         })
-    }
-}
-
-/// WebSocket message parsing
-pub fn parse_stream_message(raw: &str) -> Result<StreamMessage> {
-    let value: Value = serde_json::from_str(raw)?;
-
-    let msg_type = value["type"]
-        .as_str()
-        .ok_or_else(|| PolyfillError::parse("Missing message type".to_string(), None))?;
-
-    match msg_type {
-        "book_update" => {
-            let data = value["data"].clone();
-            let delta: OrderDelta = serde_json::from_value(data)?;
-            Ok(StreamMessage::BookUpdate { data: delta })
-        },
-        "trade" => {
-            let data = value["data"].clone();
-            let raw_trade: RawTradeResponse = serde_json::from_value(data)?;
-            let fill = raw_trade.decode()?;
-            Ok(StreamMessage::Trade { data: fill })
-        },
-        "order_update" => {
-            let data = value["data"].clone();
-            let raw_order: RawOrderResponse = serde_json::from_value(data)?;
-            let order = raw_order.decode()?;
-            Ok(StreamMessage::OrderUpdate { data: order })
-        },
-        "heartbeat" => {
-            let timestamp = value["timestamp"]
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(Utc::now);
-            Ok(StreamMessage::Heartbeat { timestamp })
-        },
-        _ => Err(PolyfillError::parse(
-            format!("Unknown message type: {}", msg_type),
-            None,
-        )),
     }
 }
 

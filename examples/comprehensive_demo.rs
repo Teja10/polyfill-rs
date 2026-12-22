@@ -3,7 +3,7 @@
 //! This example demonstrates all the major functions and capabilities of the polyfill-rs library:
 //! - Basic client operations and API calls
 //! - Order book management and analytics
-//! - Real-time streaming capabilities
+//! - Streaming update processing
 //! - Trade execution and fill processing
 //! - Utility functions and mathematical operations
 //! - Error handling and retry logic
@@ -18,20 +18,12 @@ use polyfill_rs::{
     // Fill execution
     fill::{FillEngine, FillProcessor},
 
-    // Streaming capabilities
-    stream::{StreamManager, WebSocketStream},
-
     // Types and structures
-    types::{
-        FillEvent, MarketOrderArgs, MarketOrderRequest, OrderDelta, OrderRequest, StreamMessage,
-        WssAuth, WssSubscription,
-    },
+    types::{FillEvent, MarketOrderArgs, MarketOrderRequest, OrderDelta, OrderRequest},
 
     // Utility functions
     utils::{address, math, rate_limit, retry, time, url},
 
-    // Configuration
-    ClientConfig,
     // Core client types
     ClobClient,
     Exchange,
@@ -47,7 +39,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::time::Duration;
 use tokio::time::sleep;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 
 /// Comprehensive demo showcasing all polyfill-rs functionality
 #[allow(dead_code)]
@@ -62,8 +54,6 @@ pub struct PolyfillDemo {
     fill_engine: FillEngine,
     /// Fill processor for handling fills
     fill_processor: FillProcessor,
-    /// Stream manager for real-time data
-    stream_manager: StreamManager,
     /// Rate limiter
     rate_limiter: rate_limit::TokenBucket,
     /// Statistics
@@ -100,17 +90,6 @@ impl PolyfillDemo {
         // Create basic client
         let client = ClobClient::new("https://clob.polymarket.com");
 
-        // Create advanced client with configuration
-        let _config = ClientConfig {
-            base_url: "https://clob.polymarket.com".to_string(),
-            chain_id: 137,                  // Polygon
-            private_key: None,              // Would be set in production
-            api_credentials: None,          // Would be set in production
-            max_slippage: Some(dec!(0.01)), // 1% max slippage
-            timeout: Some(Duration::from_secs(30)),
-            max_connections: Some(100),
-        };
-
         let advanced_client = PolyfillClient::new("https://clob.polymarket.com");
 
         // Create order book manager
@@ -126,9 +105,6 @@ impl PolyfillDemo {
         // Create fill processor
         let fill_processor = FillProcessor::new(1000);
 
-        // Create stream manager
-        let stream_manager = StreamManager::new();
-
         // Create rate limiter (100 requests per second)
         let rate_limiter = rate_limit::TokenBucket::new(100, 100);
 
@@ -138,7 +114,6 @@ impl PolyfillDemo {
             book_manager,
             fill_engine,
             fill_processor,
-            stream_manager,
             rate_limiter,
             stats: DemoStats::default(),
         })
@@ -560,101 +535,51 @@ impl PolyfillDemo {
         Ok(())
     }
 
-    /// Demo 8: Streaming Capabilities (Mock)
-    pub async fn demo_streaming_capabilities(&mut self) -> Result<()> {
-        info!("=== Demo 8: Streaming Capabilities ===");
-
-        // Create a mock WebSocket stream
-        let _stream = WebSocketStream::new("wss://ws-subscriptions-clob.polymarket.com/ws/user");
-
-        info!("Created WebSocket stream");
-
-        // Simulate subscription
-        let subscription = WssSubscription {
-            auth: WssAuth {
-                api_key: "mock-key".into(),
-                secret: "mock-secret".into(),
-                passphrase: "mock-passphrase".into(),
-            },
-            markets: Some(vec!["market1".to_string(), "market2".to_string()]),
-            asset_ids: None,
-            channel_type: "USER".to_string(),
-        };
-
-        info!("Created {} subscription", subscription.channel_type);
+    /// Demo 8: Streaming Updates (Mock)
+    pub async fn demo_streaming_updates(&mut self) -> Result<()> {
+        info!("=== Demo 8: Streaming Updates ===");
 
         // Register the book before its first delta.
         self.book_manager
             .get_or_create_book(Exchange::Polymarket, "12345")
             .await;
 
-        // Simulate receiving stream messages
-        let messages = vec![
-            StreamMessage::Heartbeat {
-                timestamp: chrono::Utc::now(),
-            },
-            StreamMessage::BookUpdate {
-                data: OrderDelta {
-                    token_id: "12345".to_string(),
-                    timestamp: chrono::Utc::now(),
-                    side: Side::BUY,
-                    price: dec!(0.75),
-                    size: dec!(100.0),
-                    sequence: 1,
-                },
-            },
-            StreamMessage::Trade {
-                data: FillEvent {
-                    id: "fill1".to_string(),
-                    order_id: "order1".to_string(),
-                    token_id: "12345".to_string(),
-                    side: Side::BUY,
-                    price: dec!(0.75),
-                    size: dec!(50.0),
-                    timestamp: chrono::Utc::now(),
-                    maker_address: alloy_primitives::Address::ZERO,
-                    taker_address: alloy_primitives::Address::ZERO,
-                    fee: dec!(0.375),
-                },
-            },
-        ];
+        let delta = OrderDelta {
+            token_id: "12345".to_string(),
+            timestamp: chrono::Utc::now(),
+            side: Side::BUY,
+            price: dec!(0.75),
+            size: dec!(100.0),
+            sequence: 1,
+        };
+        info!("Received book update: {:?}", delta);
+        self.stats.stream_messages += 1;
+        if let Err(e) = self
+            .book_manager
+            .apply_delta(Exchange::Polymarket, delta)
+            .await
+        {
+            error!("  Failed to apply book update: {}", e);
+            self.stats.errors += 1;
+        }
 
-        for message in messages {
-            info!("Received stream message: {:?}", message);
-            self.stats.stream_messages += 1;
-
-            // Process message based on type
-            match &message {
-                StreamMessage::BookUpdate { data } => {
-                    info!("  Processing book update for token: {}", data.token_id);
-                    if let Err(e) = self
-                        .book_manager
-                        .apply_delta(Exchange::Polymarket, data.clone())
-                        .await
-                    {
-                        error!("  Failed to apply book update: {}", e);
-                        self.stats.errors += 1;
-                    }
-                },
-                StreamMessage::Trade { data } => {
-                    info!(
-                        "  Processing trade: {} {} @ {}",
-                        data.side.as_str(),
-                        data.size,
-                        data.price
-                    );
-                    if let Err(e) = self.fill_processor.process_fill(data.clone()) {
-                        error!("  Failed to process fill: {}", e);
-                        self.stats.errors += 1;
-                    }
-                },
-                StreamMessage::Heartbeat { timestamp } => {
-                    debug!("  Received heartbeat at: {}", timestamp);
-                },
-                _ => {
-                    info!("  Unhandled message type");
-                },
-            }
+        let fill = FillEvent {
+            id: "fill1".to_string(),
+            order_id: "order1".to_string(),
+            token_id: "12345".to_string(),
+            side: Side::BUY,
+            price: dec!(0.75),
+            size: dec!(50.0),
+            timestamp: chrono::Utc::now(),
+            maker_address: alloy_primitives::Address::ZERO,
+            taker_address: alloy_primitives::Address::ZERO,
+            fee: dec!(0.375),
+        };
+        info!("Received trade: {:?}", fill);
+        self.stats.stream_messages += 1;
+        if let Err(e) = self.fill_processor.process_fill(fill) {
+            error!("  Failed to process fill: {}", e);
+            self.stats.errors += 1;
         }
 
         Ok(())
@@ -729,7 +654,7 @@ impl PolyfillDemo {
         self.demo_error_handling().await?;
         sleep(Duration::from_millis(500)).await;
 
-        self.demo_streaming_capabilities().await?;
+        self.demo_streaming_updates().await?;
         sleep(Duration::from_millis(500)).await;
 
         self.demo_performance_analytics().await?;

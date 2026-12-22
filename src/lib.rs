@@ -139,13 +139,10 @@ pub use crate::types::{
     SimplifiedMarketsResponse,
     SocketClose,
     SpreadResponse,
-    StreamMessage,
     TickSizeResponse,
     Token,
     TokenPrice,
     TradeParams,
-    WssAuth,
-    WssSubscription,
 };
 
 // Re-export client
@@ -164,9 +161,7 @@ pub use crate::fill::{
     BookUpdate, FillEngine, FillResult, QueueFillEngine, QueueFillStats, QueuedOrder,
 };
 #[cfg(feature = "stream")]
-pub use crate::stream::{
-    BookChange, BookLevel, BookMessage, MarketStream, StreamManager, WebSocketStream,
-};
+pub use crate::stream::{BookChange, BookLevel, BookMessage};
 #[cfg(feature = "stream")]
 pub use crate::transport::{RawMessage, WsTransport};
 
