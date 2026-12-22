@@ -403,7 +403,7 @@ impl Feed {
         }
     }
 
-    async fn open(&mut self, trace_enabled: impl Fn(&str) -> bool) -> Result<(), Error> {
+    async fn open(&mut self) -> Result<(), Error> {
         if let Err(error) = self.socket.handshake().await {
             match error {
                 PolyfillError::Auth { .. } => {
@@ -416,12 +416,13 @@ impl Feed {
             }
             return Err(Error::Disconnected(None));
         }
-        // Tungstenite traces outgoing frames before masking. Recheck before every auth send.
-        if trace_enabled("tungstenite::protocol") || trace_enabled("tungstenite::protocol::frame") {
-            return Err(Error::WireTraceEnabled);
-        }
-        let disconnected = |_| Error::Disconnected(None);
-        self.socket.send(&self.auth).await.map_err(disconnected)?;
+        self.socket
+            .send_private(&self.auth)
+            .await
+            .map_err(|error| match error {
+                PolyfillError::Config { .. } => Error::WireTraceEnabled,
+                _ => Error::Disconnected(None),
+            })?;
         let text = self.receive().await?;
         let ack: Message<'_> = serde_json::from_str(&text).map_err(|_| Error::Protocol(None))?;
         match (ack.op.as_deref(), ack.rid.as_deref()) {
@@ -439,7 +440,7 @@ impl Feed {
             self.socket
                 .send(&series.channel.subscription())
                 .await
-                .map_err(disconnected)?;
+                .map_err(|_| Error::Disconnected(None))?;
         }
         self.connection += 1;
         self.subscribed_at = Instant::now();
@@ -485,8 +486,7 @@ impl Feed {
                     Rejection::ChainlinkKeyRequired,
                 ));
             }
-            let trace_enabled = |target: &str| log::log_enabled!(target: target, log::Level::Trace);
-            match timeout(SETUP, self.open(trace_enabled)).await {
+            match timeout(SETUP, self.open()).await {
                 Ok(result) => result?,
                 Err(_) => return Err(self.timeout_error().await),
             }
@@ -627,7 +627,7 @@ pub fn subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::tests::reject_upgrade;
+    use crate::transport::tests::{reject_upgrade, WireTrace};
     use futures::{SinkExt, StreamExt};
     use serde_json::Value;
     use tokio::net::{TcpListener, TcpStream};
@@ -810,7 +810,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wire_trace_blocks_auth_without_retrying_or_changing_global_logging() {
+    async fn wire_trace_blocks_auth_without_retrying() {
         for (target, blocked) in [
             ("tungstenite::protocol", true),
             ("tungstenite::protocol::frame", true),
@@ -833,7 +833,8 @@ mod tests {
                 }
             };
             let client = async move {
-                let result = feed.open(|name| name == target).await;
+                let _trace = WireTrace::enable(target);
+                let result = feed.open().await;
                 if blocked {
                     let error = result.unwrap_err();
                     assert_eq!(error, Error::WireTraceEnabled);
