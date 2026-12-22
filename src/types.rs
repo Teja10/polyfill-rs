@@ -955,39 +955,6 @@ pub struct ClobFeeDetails {
     pub taker_only: bool,
 }
 
-/// Client configuration for PolyfillClient
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientConfig {
-    /// Base URL for the API
-    pub base_url: String,
-    /// Chain ID for the network
-    pub chain_id: u64,
-    /// Private key for signing (optional)
-    pub private_key: Option<String>,
-    /// API credentials (optional)
-    pub api_credentials: Option<ApiCredentials>,
-    /// Maximum slippage tolerance
-    pub max_slippage: Option<Decimal>,
-    /// Request timeout
-    pub timeout: Option<std::time::Duration>,
-    /// Maximum number of connections
-    pub max_connections: Option<usize>,
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            base_url: "https://clob.polymarket.com".to_string(),
-            chain_id: 137, // Polygon mainnet
-            private_key: None,
-            api_credentials: None,
-            timeout: Some(std::time::Duration::from_secs(30)),
-            max_connections: Some(100),
-            max_slippage: None,
-        }
-    }
-}
-
 /// Peer-supplied WebSocket close details. A close without a payload has no code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocketClose {

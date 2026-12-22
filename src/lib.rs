@@ -91,7 +91,6 @@ pub use crate::types::{
     CancelOutcome,
     CancelResponse,
     CancelScope,
-    ClientConfig,
     ClobFeeDetails,
     ClobMarketDetails,
     ClobRewardRate,

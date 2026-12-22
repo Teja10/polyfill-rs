@@ -162,7 +162,7 @@ impl PolyfillError {
 }
 
 /// Parse a trimmed Retry-After HTTP date, returning `None` for malformed values.
-pub(crate) fn parse_retry_date(hint: &str) -> Option<SystemTime> {
+fn parse_retry_date(hint: &str) -> Option<SystemTime> {
     // All HTTP-date forms end in " HH:MM:SS GMT" or " HH:MM:SS YYYY".
     // httpdate 1.0.3 does not enforce the space before the RFC 850 clock.
     if hint.rsplit(' ').nth(1)?.len() != "HH:MM:SS".len() {
@@ -318,71 +318,6 @@ impl From<tokio_tungstenite::tungstenite::Error> for PolyfillError {
             format!("WebSocket error: {err}"),
             StreamErrorKind::ConnectionLost,
         )
-    }
-}
-
-// Manual Clone implementation since Box<dyn Error> doesn't implement Clone
-impl Clone for PolyfillError {
-    fn clone(&self) -> Self {
-        match self {
-            Self::UnsupportedProtocolVersion(version) => {
-                Self::UnsupportedProtocolVersion(version.clone())
-            },
-            PolyfillError::Network { message, source: _ } => PolyfillError::Network {
-                message: message.clone(),
-                source: None,
-            },
-            PolyfillError::Api {
-                status,
-                message,
-                retry_after,
-            } => PolyfillError::Api {
-                status: *status,
-                message: message.clone(),
-                retry_after: *retry_after,
-            },
-            Self::IndeterminateSubmission { nonce } => Self::IndeterminateSubmission {
-                nonce: nonce.clone(),
-            },
-            PolyfillError::Auth { message, kind } => PolyfillError::Auth {
-                message: message.clone(),
-                kind: kind.clone(),
-            },
-            PolyfillError::Order { message, kind } => PolyfillError::Order {
-                message: message.clone(),
-                kind: kind.clone(),
-            },
-            PolyfillError::MarketData { message, kind } => PolyfillError::MarketData {
-                message: message.clone(),
-                kind: kind.clone(),
-            },
-            PolyfillError::Config { message } => PolyfillError::Config {
-                message: message.clone(),
-            },
-            PolyfillError::Parse { message, source: _ } => PolyfillError::Parse {
-                message: message.clone(),
-                source: None,
-            },
-            Self::Timeout => Self::Timeout,
-            PolyfillError::RateLimit {
-                message,
-                retry_after,
-            } => PolyfillError::RateLimit {
-                message: message.clone(),
-                retry_after: *retry_after,
-            },
-            PolyfillError::Stream { message, kind } => PolyfillError::Stream {
-                message: message.clone(),
-                kind: kind.clone(),
-            },
-            PolyfillError::Validation { message } => PolyfillError::Validation {
-                message: message.clone(),
-            },
-            PolyfillError::Internal { message, source: _ } => PolyfillError::Internal {
-                message: message.clone(),
-                source: None,
-            },
-        }
     }
 }
 
