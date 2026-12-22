@@ -64,11 +64,14 @@ fn classify_submission(id: &str, status: u16, body: &[u8]) -> Submission {
                 (true, _, _) => unknown(),
             }
         },
-        // The exchange answers 404 for any error containing "not found", whatever its cause.
-        (400..=403 | 405..=407 | 409..=499, reply) => {
+        // The exchange answers 401 for any error containing "unauthorized" and 404 for any
+        // containing "not found", whatever their cause.
+        (400 | 402 | 403 | 405..=407 | 409..=499, reply) => {
             refused(reply.ok().and_then(|reply| reply.error))
         },
-        // Timeouts, server errors and redirects do not say whether the order was placed.
+        // Timeouts and redirects do not say whether the order was placed. The documentation calls
+        // some 5xx replies refusals, such as `order timed out`. They stay unknown on purpose:
+        // that costs one lookup, while a wrong refusal could duplicate the order.
         _ => unknown(),
     }
 }
@@ -449,7 +452,8 @@ mod tests {
                 Some(Err("order expired while held for the market's taker delay")),
             ),
             (404, r#"{"error":"market not found"}"#, None),
-            (401, "plain text", Some(Err("plain text"))),
+            (401, r#"{"error":"Unauthorized"}"#, None),
+            (403, "plain text", Some(Err("plain text"))),
             (408, r#"{"error":"no"}"#, None),
             (425, "", Some(Err(""))),
             (429, r#"{"error":"no"}"#, Some(Err("no"))),

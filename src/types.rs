@@ -671,7 +671,9 @@ pub enum Submission {
     /// success when only the body refuses. If the error is retryable, so is the order.
     Rejected(PolyfillError),
     /// The order may be live. Look it up or cancel it by [`SignedOrder::id`] before signing a
-    /// replacement, even if the error itself is transient.
+    /// replacement, even if the error itself is transient. A 404 from the lookup soon after
+    /// submission proves nothing: the exchange may still be processing the order, or holding it
+    /// for the market's taker delay.
     Unknown(PolyfillError),
 }
 

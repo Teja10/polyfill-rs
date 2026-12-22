@@ -203,9 +203,12 @@ impl ClobClient {
     /// # Errors
     ///
     /// Returns a validation error for empty IDs, `.` or `..`, or characters outside
-    /// ASCII letters, digits and `-._~`. Returns [`PolyfillError::Api`] with status 404 if the
-    /// account has no such order. A mismatched response ID is a parse error.
+    /// ASCII letters, digits and `-._~`. A mismatched response ID is a parse error.
     /// Authentication, request and decoding errors propagate.
+    ///
+    /// Returns [`PolyfillError::Api`] with status 404 if the exchange does not know the order.
+    /// Soon after submission that proves nothing, because the exchange may still be processing
+    /// or holding the order. Look again before signing a replacement.
     pub async fn get_order(&self, order_id: &str) -> Result<OpenOrder> {
         // URL parsing normalizes dot segments before the request path is signed.
         if matches!(order_id, "" | "." | "..")
